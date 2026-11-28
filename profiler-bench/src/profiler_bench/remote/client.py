@@ -72,7 +72,7 @@ class RestDatabricksClient:
     def upload_file(self, local_path: Path, volume_path: str) -> None:
         data = Path(local_path).read_bytes()
         parent = str(Path(volume_path).parent).replace("\\", "/")
-        self._mkdirs(parent)
+        self._mkdirs_recursive(parent)
         self._put_bytes(f"/api/2.0/fs/files{volume_path}", data, overwrite=True)
 
     def download_file(self, volume_path: str, local_path: Path) -> None:
@@ -153,8 +153,22 @@ class RestDatabricksClient:
             if "already exists" not in str(error).lower():
                 raise
 
-    def _mkdirs(self, directory: str) -> None:
-        self._json("PUT", f"/api/2.0/fs/directories{directory}", body={})
+    def _mkdirs_recursive(self, directory: str) -> None:
+        """Creates each nested path under an existing volume (Files API forbids a request body)."""
+        parts = [part for part in directory.strip("/").split("/") if part]
+        # /Volumes/<catalog>/<schema>/<volume>/...
+        if len(parts) < 4 or parts[0] != "Volumes":
+            raise Unavailable(f"expected a /Volumes/<catalog>/<schema>/<volume>/... path, got {directory!r}")
+        for index in range(5, len(parts) + 1):
+            self._mkdir("/" + "/".join(parts[:index]))
+
+    def _mkdir(self, directory: str) -> None:
+        try:
+            self._json("PUT", f"/api/2.0/fs/directories{directory}", body=None)
+        except Unavailable as error:
+            if "already exists" in str(error).lower() or "RESOURCE_ALREADY_EXISTS" in str(error):
+                return
+            raise
 
     def _put_bytes(self, path: str, data: bytes, *, overwrite: bool) -> None:
         url = self.host + path + ("?overwrite=true" if overwrite else "")
