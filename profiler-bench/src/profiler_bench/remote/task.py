@@ -1,0 +1,163 @@
+"""Cluster-side fidelity cell entrypoint (installed via the profiler-bench wheel)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import tempfile
+import traceback
+from pathlib import Path
+from typing import Any
+
+from profiler_bench.catalog import REAL_DATASETS
+from profiler_bench.remote.config import (
+    BACKEND_DATABRICKS,
+    REMOTE_REAL_SUBSET_CAP,
+    REMOTE_REAL_SUBSET_METHOD,
+)
+from profiler_bench.remote.environment import package_versions, remote_fidelity_environment
+from profiler_bench.runner.fidelity_run import score_one_seed
+from profiler_bench.runner.fidelity_worker import _atomic_write_json, _reset_spark_between_seeds, _snapshot_spark_conf
+from profiler_bench.runner.scorer import scorer_from_spec
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Scores one (role, dataset) cell and writes one atomic JSON result per seed."""
+    parser = argparse.ArgumentParser(prog="profiler-bench-fidelity-task")
+    parser.add_argument("--cell-json", type=Path, required=True, help="Cell specification on a UC volume.")
+    args = parser.parse_args(argv)
+    cell = json.loads(Path(args.cell_json).read_text())
+    result_dir = Path(str(cell["result_dir"]))
+    result_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        records, reported = _run_cell(cell)
+        for record in records:
+            _write_seed_result(result_dir, record)
+        summary = {
+            "ok": all(record.get("ok") for record in records),
+            "experiment_id": cell["experiment_id"],
+            "role": cell["role"],
+            "dataset": cell["dataset"],
+            "tier": cell["tier"],
+            "seeds": [record.get("seed") for record in records],
+            "environment": reported,
+            "records": records,
+        }
+        _atomic_write_json(result_dir / "cell_result.json", summary)
+        return 0 if summary["ok"] else 1
+    except Exception as error:
+        failure = {
+            "ok": False,
+            "experiment_id": cell.get("experiment_id"),
+            "role": cell.get("role"),
+            "dataset": cell.get("dataset"),
+            "tier": cell.get("tier"),
+            "error_class": type(error).__name__,
+            "error": str(error),
+            "traceback": traceback.format_exc(),
+        }
+        _atomic_write_json(result_dir / "cell_result.json", failure)
+        for seed in list(cell.get("seeds") or []):
+            record = {
+                "kind": "fidelity",
+                "role": cell.get("role"),
+                "dataset": cell.get("dataset"),
+                "tier": cell.get("tier"),
+                "seed": seed,
+                "ok": False,
+                "error_class": type(error).__name__,
+                "error": str(error),
+                "backend": BACKEND_DATABRICKS,
+                "experiment_id": cell.get("experiment_id"),
+            }
+            _write_seed_result(result_dir, record)
+        return 1
+
+
+def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from pyspark.sql import SparkSession  # noqa: PLC0415
+
+    spark = SparkSession.builder.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    reported = _reported_environment(spark, cell)
+    with tempfile.TemporaryDirectory(prefix="rsi-remote-cache-") as tmp:
+        cache_dir = Path(tmp) / "cache"
+        real_root = Path(tmp) / "real"
+        cache_dir.mkdir()
+        real_root.mkdir()
+        os.environ["PROFILER_BENCH_CACHE"] = str(cache_dir)
+        if str(cell["dataset"]) in REAL_DATASETS:
+            from profiler_bench.remote.real_data import materialize_remote_parts  # noqa: PLC0415
+
+            materialize_remote_parts(REAL_DATASETS[str(cell["dataset"])], spark, real_root)
+        scorer_spec = dict(cell["scorer"])
+        scorer_spec["cache_dir"] = str(cache_dir)
+        scorer_spec["real_root"] = str(real_root)
+        scorer = scorer_from_spec(scorer_spec)
+        conf_snapshot = _snapshot_spark_conf(spark)
+        records: list[dict[str, Any]] = []
+        seeds = [int(seed) for seed in cell["seeds"]]
+        for index, seed in enumerate(seeds):
+            record = score_one_seed(
+                role=str(cell["role"]),
+                dataset=str(cell["dataset"]),
+                tier=str(cell["tier"]),
+                seed=seed,
+                profile=dict(cell["profile"]),
+                scorer=scorer,
+                dataset_seed=int(cell.get("dataset_seed", 0)),
+            )
+            record["backend"] = BACKEND_DATABRICKS
+            record["environment"] = reported
+            record["experiment_id"] = cell["experiment_id"]
+            record["build"] = {
+                "role": cell["build"].get("role"),
+                "commit": cell["build"].get("commit"),
+                "profiler_src_hash": cell["build"].get("profiler_src_hash"),
+            }
+            record["harness"] = {
+                "harness_hash": cell["harness"].get("harness_hash"),
+                "metrics_config_hash": cell["harness"].get("metrics_config_hash"),
+            }
+            record["real_subset"] = {"cap": REMOTE_REAL_SUBSET_CAP, "method": REMOTE_REAL_SUBSET_METHOD}
+            records.append(record)
+            if index + 1 < len(seeds):
+                _reset_spark_between_seeds(spark, conf_snapshot)
+        return records, reported
+
+
+def _reported_environment(spark: object, cell: dict[str, Any]) -> dict[str, Any]:
+    remote = dict(cell.get("remote") or {})
+    sc = spark.sparkContext  # type: ignore[attr-defined]
+    java = "missing"
+    try:
+        jvm = getattr(sc, "_jvm", None)
+        java = str(jvm.System.getProperty("java.version")) if jvm is not None else "missing"
+    except Exception:
+        java = "missing"
+    reported = {
+        "python": platform.python_version(),
+        "java": java,
+        "scala": getattr(sc, "version", "missing"),
+        "spark": getattr(sc, "version", "missing"),
+        "spark_version_pin": remote.get("spark_version"),
+        **package_versions(),
+    }
+    return remote_fidelity_environment(
+        spark_version=str(remote.get("spark_version") or ""),
+        node_type_id=str(remote.get("node_type_id") or ""),
+        spark_conf={"spark.sql.session.timeZone": "UTC"},
+        reported=reported,
+    )
+
+
+def _write_seed_result(result_dir: Path, record: dict[str, Any]) -> None:
+    seed = record["seed"]
+    path = result_dir / f"fidelity-{record['role']}-{record['dataset']}-{record['tier']}-seed-{seed}.json"
+    _atomic_write_json(path, record)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

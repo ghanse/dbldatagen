@@ -53,6 +53,9 @@ build-backend = "hatchling.build"
 path = "src/profiler_bench/__init__.py"
 pattern = "__version__ = \"(?P<version>[^\"]+)\""
 
+[project.scripts]
+profiler-bench-fidelity-task = "profiler_bench.remote.task:main"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/profiler_bench"]
 
@@ -87,7 +90,11 @@ indent-style = "space"
 [tool.pytest.ini_options]
 minversion = "6.0"
 addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not slow"]
-markers = ["slow: m-tier generation (excluded by default; run with -m slow)"]
+markers = [
+    "slow: m-tier generation (excluded by default; run with -m slow)",
+    "network: warehouse export tests (opt in: -m network)",
+    "databricks: remote fidelity smoke against a workspace (opt in: -m databricks)",
+]
 testpaths = ["tests"]
 filterwarnings = [
     "error",

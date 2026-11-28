@@ -100,6 +100,12 @@ def _add_compare_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Measure the baseline build fresh instead of reusing cached baseline samples.",
     )
+    parser.add_argument(
+        "--fidelity-backend",
+        choices=("local", "databricks"),
+        default="local",
+        help="Where to score fidelity cells: local Spark (default) or Databricks job clusters.",
+    )
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -147,6 +153,7 @@ def _run(args: argparse.Namespace) -> int:
                 baseline_cache=not args.no_baseline_cache,
                 stage=stage,
                 suite=suite,
+                fidelity_backend=getattr(args, "fidelity_backend", "local"),
             )
         )
     verdict = json.loads((path / "verdict.json").read_text())

@@ -148,6 +148,9 @@ def score_one_seed(
         applicability = {} if scores.structure is not None else {"structure_status": "not_applicable"}
         if scores.privacy_status is not None:
             applicability["privacy_status"] = scores.privacy_status
+        from profiler_bench.remote.config import BACKEND_LOCAL  # noqa: PLC0415
+        from profiler_bench.remote.environment import local_fidelity_environment  # noqa: PLC0415
+
         return {
             "kind": "fidelity",
             "role": role,
@@ -155,6 +158,8 @@ def score_one_seed(
             "tier": tier,
             "seed": seed,
             "ok": True,
+            "backend": BACKEND_LOCAL,
+            "environment": local_fidelity_environment(),
             "reconstruction": scores.reconstruction,
             "structure": scores.structure,
             **applicability,
@@ -170,6 +175,8 @@ def score_one_seed(
             "metrics_config_hash": scores.metrics_config_hash,
         }
     except Exception as error:
+        from profiler_bench.remote.config import BACKEND_LOCAL  # noqa: PLC0415
+
         return {
             "kind": "fidelity",
             "role": role,
@@ -177,6 +184,7 @@ def score_one_seed(
             "tier": tier,
             "seed": seed,
             "ok": False,
+            "backend": BACKEND_LOCAL,
             "error_class": type(error).__name__,
             "error": str(error),
         }

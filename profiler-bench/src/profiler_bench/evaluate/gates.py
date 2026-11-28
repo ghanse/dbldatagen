@@ -55,6 +55,29 @@ class GateResult:
         }
 
 
+def _fidelity_backend_guard(fidelity_records: Sequence[dict[str, Any]], run: dict[str, Any]) -> GateResult:
+    """Fails when local and Databricks fidelity samples are mixed in one experiment."""
+    from profiler_bench.remote.environment import refuse_backend_mix  # noqa: PLC0415
+
+    expected = str(run.get("fidelity_backend") or "local")
+    reason = refuse_backend_mix(list(fidelity_records), expected)
+    if reason is None:
+        return GateResult(
+            name="fidelity_backend",
+            passed=True,
+            status="pass",
+            reason="backend_consistent",
+            detail={"fidelity_backend": expected},
+        )
+    return GateResult(
+        name="fidelity_backend",
+        passed=False,
+        status="fail",
+        reason="backend_mix" if "mix" in reason else "backend_mismatch",
+        detail={"fidelity_backend": expected, "error": reason},
+    )
+
+
 def evaluate_gates(
     *,
     speed_records: Sequence[dict[str, Any]],
@@ -82,6 +105,7 @@ def evaluate_gates(
     fidelity_records = [record for record in fidelity_records if record.get("dataset") not in real]
 
     gates: list[GateResult] = []
+    gates.append(_fidelity_backend_guard(fidelity_records + real_fidelity, run))
     expected = expected_sample_keys(run)
     gates.append(_sample_completeness(speed_records, fidelity_records, expected))
     gates.append(_privacy_guard(fidelity_records, expected))

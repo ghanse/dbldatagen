@@ -104,9 +104,18 @@ def _is_complete(records: list[Any], components: dict[str, Any]) -> bool:
 ENVIRONMENT_PACKAGES = ("pyspark", "numpy", "pandas", "scikit-learn", "pyarrow")
 
 
-def environment(*, java: bool) -> dict[str, str]:
-    """Returns the Python and library versions, plus the Java version when `java` is set."""
-    versions = {"python": platform.python_version()}
+def environment(
+    *,
+    java: bool,
+    backend: str = "local",
+    remote: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Returns the Python and library versions, plus backend identity for cache keys.
+
+    Local and Databricks fidelity environments must never share a cache entry. When `backend` is
+    `databricks`, `remote` should carry the pinned DBR version, node type, and effective Spark conf.
+    """
+    versions: dict[str, Any] = {"backend": backend, "python": platform.python_version()}
     for package in ENVIRONMENT_PACKAGES:
         try:
             versions[package] = version(package)
@@ -114,6 +123,10 @@ def environment(*, java: bool) -> dict[str, str]:
             versions[package] = "missing"
     if java:
         versions["java"] = java_version()
+    if backend == "databricks" and remote:
+        versions["spark_version"] = remote.get("spark_version")
+        versions["node_type_id"] = remote.get("node_type_id")
+        versions["spark_conf"] = dict(remote.get("spark_conf") or {})
     return versions
 
 

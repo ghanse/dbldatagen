@@ -463,16 +463,43 @@ scores) are reused for any proposal type. Speed entries (all N baseline samples 
 only for accuracy proposals; speed and data-volume proposals always time both builds fresh in the same run, with
 rotated order. Keys cover the baseline `profiler/src` hash, harness hash, sampling-policy hash, metrics config hash, dataset,
 tier, dataset seed, Spark config hash, the catalog generator fingerprint and instance content hash (or the pinned
-hashes and split method of a real dataset), and the Python, PySpark, NumPy, pandas, scikit-learn, and pyarrow versions. Speed keys add
-the Java version, sample count, and machine; fidelity keys add the sampler seeds and scorer. Any mismatch, corrupt
-file, or failed sample recomputes. Gate thresholds are excluded from the sampling-policy hash, so cached samples can be
-reevaluated under new gates; sample counts, seeds, tiers, dataset seed, and Spark configuration remain key inputs. Writes
-use an fcntl lock with atomic replace. `run.json` records `baseline_cached`,
-`baseline_cache_parts` (whether speed caching was allowed and whether speed or fidelity came from the cache),
-`baseline_cache_sources`, and `baseline_cache_hits`. Pass `--no-baseline-cache` to measure the baseline fresh. The
-candidate role never reads the cache, including in control runs. `--control` runs the baseline against itself. Unmeasured privacy checks keep the
-sample successful with `privacy_passed=false` and are listed in `privacy_unmeasured`, so the evaluator's hard guard
-rejects them. Tests can explicitly inject a `FakeScorer`; command-line runs never use it.
+hashes and split method of a real dataset), and the Python, PySpark, NumPy, pandas, scikit-learn, and pyarrow versions
+plus the fidelity **backend** (`local` or `databricks`). Speed keys add the Java version, sample count, and machine;
+fidelity keys add the sampler seeds and scorer. Databricks fidelity keys also record the pinned DBR version, node type,
+and Spark conf. Local and remote samples never share a cache entry or an experiment; the evaluator's `fidelity_backend`
+gate rejects a mix. Any mismatch, corrupt file, or failed sample recomputes. Gate thresholds are excluded from the
+sampling-policy hash, so cached samples can be reevaluated under new gates; sample counts, seeds, tiers, dataset seed,
+and Spark configuration remain key inputs. Writes use an fcntl lock with atomic replace. `run.json` records
+`baseline_cached`, `baseline_cache_parts` (whether speed caching was allowed and whether speed or fidelity came from the
+cache), `baseline_cache_sources`, and `baseline_cache_hits`. Pass `--no-baseline-cache` to measure the baseline fresh.
+The candidate role never reads the cache, including in control runs. `--control` runs the baseline against itself.
+Unmeasured privacy checks keep the sample successful with `privacy_passed=false` and are listed in `privacy_unmeasured`,
+so the evaluator's hard guard rejects them. Tests can explicitly inject a `FakeScorer`; command-line runs never use it.
+
+### Remote fidelity backend (Databricks)
+
+`--fidelity-backend local|databricks` (default `local`) keeps speed on the Mac and optionally scores fidelity on the
+FEVM workspace. With `databricks`, the runner builds profiler and profiler-bench wheels from each role's worktree,
+uploads them to `/Volumes/gh_ws_001_catalog/profiler_bench/wheels/<experiment_id>/<role>/`, and submits one multi-task
+job run (`runs/submit`) with one task per fidelity cell (build × dataset; all K seeds in one Spark session). Each task
+gets its own single-node job cluster: DBR `18.x-scala2.13` (pinned), node `i3.xlarge` (configurable via
+`policy.remote.node_type_id`), `SPOT_WITH_FALLBACK`, Job Compute policy. Concurrency is capped at
+`policy.remote.max_concurrent_clusters` (default **24**) by client-side task dependency waves. Synthetic catalog data is
+regenerated on the cluster; real datasets are read from workspace tables and given the same root-entity 3-way split as
+local, without the 50k subset cap (`real_subset.method=none`). Results land under
+`/Volumes/gh_ws_001_catalog/profiler_bench/runs/<experiment_id>/...` and are downloaded into the local experiment dir
+after identity checks. `run.json` records `fidelity_backend`, `remote.cluster_count`, and `remote.cluster_minutes`.
+Schema/volumes are created if absent. Cleanup of wheels/results older than N days is **explicit only**:
+
+```bash
+export PROFILER_BENCH_DATABRICKS_PROFILE=fevm-gh-ws-001   # unset stale DATABRICKS_WORKSPACE_ID if needed
+uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi run \
+  --fidelity-backend databricks --baseline . --candidate . --control \
+  --policy profiler-bench/policies/default.json --experiment-id remote-demo --suite synthetic
+uv run --package dbldatagen-profiler-bench python -m profiler_bench.remote cleanup --older-than-days 14 --yes
+```
+
+To raise or lower the cluster cap, edit `remote.max_concurrent_clusters` in `profiler-bench/policies/default.json`.
 
 `profiler_bench.evaluate` applies `profiler-bench/policies/default.json`. Policy 3.0.0 judges accuracy proposals
 **discriminator first** (`accuracy_metric: discriminator`): improvement is the baseline minus candidate discriminator
@@ -606,4 +633,6 @@ make bench-lint    # black, ruff, mypy
 ```
 
 Tests marked `network` export one tiny real table from a warehouse. They are skipped unless selected with
-`-m network`, and skip themselves when `PROFILER_BENCH_DATABRICKS_WAREHOUSE_ID` is unset.
+`-m network`, and skip themselves when `PROFILER_BENCH_DATABRICKS_WAREHOUSE_ID` is unset. Tests marked `databricks`
+run a tiny end-to-end remote fidelity smoke against the configured profile (`PROFILER_BENCH_DATABRICKS_PROFILE`);
+opt in with `-m databricks`.

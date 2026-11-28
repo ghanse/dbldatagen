@@ -13,6 +13,7 @@ from typing import Any
 from profiler_bench.catalog import DATASETS, REAL_DATASETS, Unavailable
 from profiler_bench.catalog.real import PARTS, SPLIT, SPLIT_REPORT, materialize_part, split_dir
 from profiler_bench.evaluate.evaluate import evaluate_experiment
+from profiler_bench.remote.config import REMOTE_REAL_SUBSET_CAP, REMOTE_REAL_SUBSET_METHOD
 from profiler_bench.runner.baseline_cache import config_hash, dataset_identity, environment, load_entry, store_entry
 from profiler_bench.runner.fidelity_run import DEFAULT_FIDELITY_CELL_TIMEOUT_S, paired_seeds, run_fidelity_samples
 from profiler_bench.runner.identity import (
@@ -54,6 +55,7 @@ class ExperimentConfig:
         baseline_cache_dir: Baseline cache location; defaults to `profiler/rsi/experiments/.cache/baseline`.
         stage: `official` (default) or `screen` (tier-r screening; accuracy proposals only; synthetic only).
         suite: `synthetic` (the catalog generators), `real` (the real datasets, a holdout check), or `all`.
+        fidelity_backend: `local` (default) or `databricks` (remote fidelity cells; speed stays local).
     """
 
     experiment_id: str
@@ -74,6 +76,7 @@ class ExperimentConfig:
     baseline_cache_dir: Path | None = None
     stage: str = "official"
     suite: str = "synthetic"
+    fidelity_backend: str = "local"
 
 
 SUITES = ("synthetic", "real", "all")
@@ -165,9 +168,39 @@ def _resolve_stage_policy(config: ExperimentConfig) -> tuple[str, dict[str, Any]
     return stage, policy
 
 
+def _resolve_experiment(config: ExperimentConfig) -> tuple[str, dict[str, Any], str]:
+    """Returns `(stage, policy, fidelity_backend)` after validating stage and backend."""
+    stage, policy = _resolve_stage_policy(config)
+    fidelity_backend = str(config.fidelity_backend or "local")
+    if fidelity_backend not in {"local", "databricks"}:
+        raise ValueError(f"unknown fidelity_backend {fidelity_backend!r}; expected 'local' or 'databricks'")
+    return stage, policy, fidelity_backend
+
+
+def _speed_plan(
+    config: ExperimentConfig, policy: dict[str, Any], stage: str, datasets: Sequence[str]
+) -> tuple[list[str], str, dict[str, int], dict[str, Any], str]:
+    """Returns `(speed_tiers, fidelity_tier, speed_n, proposal, proposal_type)`."""
+    speed_tiers = (
+        list(config.speed_tiers) if config.speed_tiers is not None else list(policy.get("speed_tiers", ["s", "m"]))
+    )
+    fidelity_tier = str(policy.get("fidelity_tier", "s"))
+    if fidelity_tier not in speed_tiers:
+        speed_tiers = [*speed_tiers, fidelity_tier]
+    proposal = config.proposal or {"type": "accuracy", "targets": list(datasets)}
+    proposal_type = str(proposal.get("type", "accuracy"))
+    if stage == "screen" and proposal_type != "accuracy":
+        raise ValueError("screening stage supports accuracy proposals only")
+    all_speed_n = effective_speed_samples(policy, proposal_type)
+    speed_n = {tier: all_speed_n.get(tier, 0) for tier in speed_tiers}
+    if speed_n[fidelity_tier] < 1:
+        raise ValueError(f"fidelity tier {fidelity_tier!r} needs at least one speed sample for its profile")
+    return speed_tiers, fidelity_tier, speed_n, proposal, proposal_type
+
+
 def run_experiment(config: ExperimentConfig) -> Path:
     """Runs the experiment and returns the experiment directory path."""
-    stage, policy = _resolve_stage_policy(config)
+    stage, policy, fidelity_backend = _resolve_experiment(config)
     repo_root = (config.repo_root or Path(__file__).resolve().parents[4]).resolve()
     out = experiment_dir(config.experiment_id, repo_root)
     if out.exists():
@@ -182,22 +215,8 @@ def run_experiment(config: ExperimentConfig) -> Path:
     recording_root = Path(harness.harness_root)
 
     datasets, real_requested = suite_datasets(config.suite, config.datasets)
-    speed_tiers = (
-        list(config.speed_tiers) if config.speed_tiers is not None else list(policy.get("speed_tiers", ["s", "m"]))
-    )
-    fidelity_tier = str(policy.get("fidelity_tier", "s"))
-    if fidelity_tier not in speed_tiers:
-        speed_tiers = [*speed_tiers, fidelity_tier]
-
-    proposal = config.proposal or {"type": "accuracy", "targets": datasets}
+    speed_tiers, fidelity_tier, speed_n, proposal, proposal_type = _speed_plan(config, policy, stage, datasets)
     (out / "proposal.json").write_text(json.dumps(proposal, indent=2, sort_keys=True) + "\n")
-    proposal_type = str(proposal.get("type", "accuracy"))
-    if stage == "screen" and proposal_type != "accuracy":
-        raise ValueError("screening stage supports accuracy proposals only")
-    all_speed_n = effective_speed_samples(policy, proposal_type)
-    speed_n = {tier: all_speed_n.get(tier, 0) for tier in speed_tiers}
-    if speed_n[fidelity_tier] < 1:
-        raise ValueError(f"fidelity tier {fidelity_tier!r} needs at least one speed sample for its profile")
     dataset_seed = int(policy.get("dataset_seed", 0))
     fidelity_parallelism = int(policy.get("fidelity_parallelism", 1))
     real_root = config.cache_dir
@@ -233,6 +252,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
         scorer=scorer_baseline,
         cache_speed=proposal_type == "accuracy",
         catalog_root=config.cache_dir,
+        fidelity_backend=fidelity_backend,
     )
 
     real_meta = {
@@ -253,6 +273,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
         "speed_samples_effective": speed_n,
         "fidelity_tier": fidelity_tier,
         "fidelity_spark": fidelity_spark,
+        "fidelity_backend": fidelity_backend,
         "fidelity_parallelism": fidelity_parallelism,
         "fidelity_cell_timeout_s": float(config.fidelity_cell_timeout_s),
         "fidelity_model_source": "harness",
@@ -296,7 +317,9 @@ def run_experiment(config: ExperimentConfig) -> Path:
     (samples_dir / "profile_determinism.json").write_text(json.dumps(determinism, indent=2, sort_keys=True) + "\n")
     _store_misses(cache_root, speed_keys, speed_hits, speed_records, config.experiment_id)
 
-    fidelity_records = run_fidelity_samples(
+    fidelity_records, remote_cost = _run_fidelity(
+        config=config,
+        fidelity_backend=fidelity_backend,
         speed_records=speed_records,
         scorer_baseline=scorer_baseline,
         scorer_candidate=scorer_candidate,
@@ -306,17 +329,85 @@ def run_experiment(config: ExperimentConfig) -> Path:
         dataset_seed=dataset_seed,
         fidelity_spark=fidelity_spark,
         cache_dir=out / "cache",
-        harness_hash=harness.harness_hash,
-        metrics_config_hash=harness.metrics_config_hash,
-        cell_timeout_s=float(config.fidelity_cell_timeout_s),
-        parallelism=fidelity_parallelism,
-        cached_baseline={dataset: entry["records"] for (dataset, _), entry in fidelity_hits.items()},
+        harness=harness,
+        baseline=baseline,
+        candidate=candidate,
+        fidelity_parallelism=fidelity_parallelism,
+        fidelity_hits=fidelity_hits,
         real_root=real_root,
     )
+    if remote_cost:
+        run_meta["remote"] = remote_cost
+        (out / "run.json").write_text(json.dumps(run_meta, indent=2, sort_keys=True, default=str) + "\n")
     _store_misses(cache_root, fidelity_keys, fidelity_hits, fidelity_records, config.experiment_id, speed_records)
 
     evaluate_experiment(out)
     return out
+
+
+def _run_fidelity(
+    *,
+    config: ExperimentConfig,
+    fidelity_backend: str,
+    speed_records: Sequence[dict[str, Any]],
+    scorer_baseline: Scorer,
+    scorer_candidate: Scorer,
+    datasets: Sequence[str],
+    policy: dict[str, Any],
+    samples_dir: Path,
+    dataset_seed: int,
+    fidelity_spark: dict[str, Any],
+    cache_dir: Path,
+    harness: HarnessIdentity,
+    baseline: BuildIdentity,
+    candidate: BuildIdentity,
+    fidelity_parallelism: int,
+    fidelity_hits: dict[Any, dict[str, Any]],
+    real_root: Path | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Dispatches local or Databricks fidelity and returns `(records, remote_cost_or_none)`."""
+    cached_baseline = {dataset: entry["records"] for (dataset, _), entry in fidelity_hits.items()}
+    if fidelity_backend == "databricks":
+        from profiler_bench.remote.run import run_remote_fidelity  # noqa: PLC0415
+
+        records, cost = run_remote_fidelity(
+            speed_records=speed_records,
+            scorer_baseline=scorer_baseline,
+            scorer_candidate=scorer_candidate,
+            datasets=datasets,
+            policy=policy,
+            samples_dir=samples_dir,
+            dataset_seed=dataset_seed,
+            fidelity_spark=fidelity_spark,
+            cache_dir=cache_dir,
+            harness=harness,
+            baseline=baseline,
+            candidate=candidate,
+            experiment_id=config.experiment_id,
+            baseline_worktree=config.baseline_worktree,
+            candidate_worktree=config.baseline_worktree if config.control else config.candidate_worktree,
+            control=config.control,
+            cached_baseline=cached_baseline,
+        )
+        return records, cost
+    records = run_fidelity_samples(
+        speed_records=speed_records,
+        scorer_baseline=scorer_baseline,
+        scorer_candidate=scorer_candidate,
+        datasets=datasets,
+        policy=policy,
+        samples_dir=samples_dir,
+        dataset_seed=dataset_seed,
+        fidelity_spark=fidelity_spark,
+        cache_dir=cache_dir,
+        harness_hash=harness.harness_hash,
+        metrics_config_hash=harness.metrics_config_hash,
+        cell_timeout_s=float(config.fidelity_cell_timeout_s),
+        parallelism=fidelity_parallelism,
+        cached_baseline=cached_baseline,
+        real_root=real_root,
+    )
+    return records, None
 
 
 def _baseline_cache_state(
@@ -334,6 +425,7 @@ def _baseline_cache_state(
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
+    fidelity_backend: str = "local",
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[tuple[str, str], dict[str, Any]],
@@ -356,6 +448,7 @@ def _baseline_cache_state(
                     scorer=scorer,
                     cache_speed=cache_speed,
                     catalog_root=catalog_root,
+                    fidelity_backend=fidelity_backend,
                 )
                 for names, tiers in ((datasets, speed_n), (real_datasets, real_speed_n))
             ]
@@ -385,11 +478,13 @@ def _cache_keys(
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
+    fidelity_backend: str = "local",
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
     """Returns baseline cache key components for every cacheable speed and fidelity case `(dataset, tier)`.
 
     Speed cases are cacheable only when `cache_speed` is set (accuracy proposals); other proposal
-    types time both builds fresh in the same run.
+    types time both builds fresh in the same run. Fidelity keys include the backend so local and
+    Databricks samples never share a cache entry.
     """
     dataset_seed = int(policy.get("dataset_seed", 0))
     common = {
@@ -419,20 +514,40 @@ def _cache_keys(
         if cache_speed
         else {}
     )
-    fidelity = {
-        (dataset, fidelity_tier): {
+    remote = dict(policy.get("remote") or {}) if fidelity_backend == "databricks" else None
+    fidelity_env = environment(
+        java=False,
+        backend=fidelity_backend,
+        remote=(
+            {
+                "spark_version": remote.get("spark_version"),
+                "node_type_id": remote.get("node_type_id"),
+                "spark_conf": {"spark.sql.session.timeZone": "UTC"},
+            }
+            if remote is not None
+            else None
+        ),
+    )
+    fidelity = {}
+    for dataset in datasets:
+        identity = dataset_identity(dataset, fidelity_tier, dataset_seed, catalog_root)
+        if fidelity_backend == "databricks" and dataset in REAL_DATASETS:
+            identity = {
+                **identity,
+                "real_subset_cap": REMOTE_REAL_SUBSET_CAP,
+                "real_subset_method": REMOTE_REAL_SUBSET_METHOD,
+            }
+        fidelity[(dataset, fidelity_tier)] = {
             **common,
-            **dataset_identity(dataset, fidelity_tier, dataset_seed, catalog_root),
+            **identity,
             "kind": "fidelity",
             "dataset": dataset,
             "tier": fidelity_tier,
             "sampler_seeds": paired_seeds(int(policy.get("fidelity_seeds", 5))),
             "spark_hash": config_hash(fidelity_spark),
             "scorer_hash": config_hash(_scorer_fingerprint(scorer)),
-            "environment": environment(java=False),
+            "environment": fidelity_env,
         }
-        for dataset in datasets
-    }
     return speed, fidelity
 
 

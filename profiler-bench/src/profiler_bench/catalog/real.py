@@ -347,7 +347,8 @@ def _subset_meta_matches(target: Path, tier: str) -> bool:
     """Returns whether a cached real instance was built with the current subset cap and method.
 
     Full exports have no subset metadata. Tier-s materializations without a recorded cap (pre-50k
-    caches) or with a different cap/method must be rematerialized.
+    caches) or with a different cap/method must be rematerialized. Remote Databricks parts record
+    `subset_method=none` with a null cap (whole export, same 3-way split) and are accepted as intact.
     """
     if tier == "full":
         return True
@@ -355,6 +356,8 @@ def _subset_meta_matches(target: Path, tier: str) -> bool:
         meta = json.loads((target / META_FILE).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError):
         return False
+    if meta.get("subset_method") == "none" and meta.get("subset_cap") is None:
+        return True
     return bool(meta.get("subset_cap") == REAL_SUBSET_CAP and meta.get("subset_method") == REAL_SUBSET_METHOD)
 
 

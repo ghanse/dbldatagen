@@ -1,0 +1,70 @@
+"""Load real datasets from workspace tables on a Databricks cluster."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+from pyspark.sql import SparkSession
+
+from profiler_bench.catalog.real import (
+    PARTS,
+    SPLIT,
+    SPLIT_REPORT,
+    RealDataset,
+    _write,
+    part_dir,
+    split,
+    split_dir,
+    split_report,
+)
+from profiler_bench.remote.config import REMOTE_REAL_SUBSET_CAP, REMOTE_REAL_SUBSET_METHOD
+
+
+def read_export_tables(dataset: RealDataset, spark: SparkSession) -> dict[str, pa.Table]:
+    """Reads every declared source table into Arrow (whole export, no warehouse API)."""
+    tables: dict[str, pa.Table] = {}
+    for spec in dataset.tables:
+        frame = spark.table(spec.source)
+        # toArrow is available on DBR 13+; fall back to pandas for older runtimes.
+        if hasattr(frame, "toArrow"):
+            tables[spec.name] = frame.toArrow()
+        else:
+            tables[spec.name] = pa.Table.from_pandas(frame.toPandas(), preserve_index=False)
+    return tables
+
+
+def materialize_remote_parts(dataset: RealDataset, spark: SparkSession, root: Path) -> dict[str, Any]:
+    """Writes full-export benchmark parts under `root` (no 50k subset) and returns the split report.
+
+    Layout matches `catalog.real.materialize_part` so the existing scorer can load via `real_root`.
+    """
+    export_tables = read_export_tables(dataset, spark)
+    parts = split(dataset, export_tables)
+    report = split_report(dataset, export_tables)
+    for part_name, tables in parts.items():
+        target = part_dir(dataset, "s", part_name, root)
+        if target.exists():
+            continue
+        _write(
+            target,
+            tables,
+            dataset.manifest("s", tables),
+            extra_meta={
+                "subset_cap": REMOTE_REAL_SUBSET_CAP,
+                "subset_method": REMOTE_REAL_SUBSET_METHOD,
+                "backend": "databricks",
+                "split": SPLIT,
+            },
+        )
+    report_path = split_dir(dataset, root) / SPLIT_REPORT
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {
+        "parts": list(PARTS),
+        "subset_cap": REMOTE_REAL_SUBSET_CAP,
+        "subset_method": REMOTE_REAL_SUBSET_METHOD,
+        "split_report": report,
+    }
