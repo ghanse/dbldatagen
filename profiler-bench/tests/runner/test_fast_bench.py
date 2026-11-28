@@ -244,6 +244,7 @@ def test_cache_misses_on_each_key_component(tmp_path: Path, field: str, value: o
 
 def test_environment_records_python_libraries_and_java() -> None:
     assert set(baseline_cache.environment(java=False)) == {
+        "backend",
         "python",
         "pyspark",
         "numpy",
@@ -251,6 +252,7 @@ def test_environment_records_python_libraries_and_java() -> None:
         "scikit-learn",
         "pyarrow",
     }
+    assert baseline_cache.environment(java=False)["backend"] == "local"
     assert "java" in baseline_cache.environment(java=True)
 
 
@@ -490,7 +492,11 @@ def test_environment_change_misses_cache(
 ) -> None:
     _run(setup, "first")
     real = baseline_cache.environment
-    monkeypatch.setattr(experiment, "environment", lambda *, java: {**real(java=java), "numpy": "0.0"})
+    monkeypatch.setattr(
+        experiment,
+        "environment",
+        lambda *, java, backend="local", remote=None: {**real(java=java, backend=backend, remote=remote), "numpy": "0.0"},
+    )
     speed_log.clear()
     run = _run(setup, "new-numpy")
     assert run["baseline_cached"] is False

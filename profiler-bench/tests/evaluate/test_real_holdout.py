@@ -98,6 +98,7 @@ def test_synthetic_verdict_has_no_holdout_gate() -> None:
     verdict = _verdict(suite="synthetic")
     assert verdict["verdict"] == "accepted"
     assert [g["name"] for g in verdict["gates"]] == [
+        "fidelity_backend",
         "sample_completeness",
         "privacy",
         "control",

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from profiler_bench.evaluate.gates import evaluate_gates
 from profiler_bench.remote.config import BACKEND_DATABRICKS, BACKEND_LOCAL
 
 
-def _record(backend: str, role: str = "baseline", seed: int = 0) -> dict[str, object]:
+def _record(backend: str, role: str = "baseline", seed: int = 0) -> dict[str, Any]:
     return {
         "kind": "fidelity",
         "role": role,
@@ -32,28 +34,29 @@ def _record(backend: str, role: str = "baseline", seed: int = 0) -> dict[str, ob
 
 
 def test_evaluator_refuses_backend_mix() -> None:
-    run = {
+    policy: dict[str, Any] = {
+        "fidelity_seeds": 1,
+        "accuracy_metric": "discriminator",
+        "accuracy": {"ci_lower_must_exceed": 0.0, "max_dataset_regression": 0.01, "max_structure_regression": 0.02},
+        "discriminator": {
+            "min_mean_improvement": 0.01,
+            "min_target_improvement": 0.02,
+            "ci_lower_must_exceed": 0.0,
+            "max_dataset_regression": 0.02,
+            "max_group_regression": 0.02,
+            "guard_groups": ["keys", "foreign_keys", "constraints"],
+            "noise_floor": 0.005,
+        },
+        "privacy": {"hard_guard": True},
+        "bootstrap": {"samples": 100, "seed": 0, "confidence": 0.95},
+    }
+    run: dict[str, Any] = {
         "fidelity_backend": "local",
         "datasets": ["numeric"],
         "speed_tiers": ["s"],
         "fidelity_tier": "s",
         "speed_samples_effective": {"s": 0},
-        "policy": {
-            "fidelity_seeds": 1,
-            "accuracy_metric": "discriminator",
-            "accuracy": {"ci_lower_must_exceed": 0.0, "max_dataset_regression": 0.01, "max_structure_regression": 0.02},
-            "discriminator": {
-                "min_mean_improvement": 0.01,
-                "min_target_improvement": 0.02,
-                "ci_lower_must_exceed": 0.0,
-                "max_dataset_regression": 0.02,
-                "max_group_regression": 0.02,
-                "guard_groups": ["keys", "foreign_keys", "constraints"],
-                "noise_floor": 0.005,
-            },
-            "privacy": {"hard_guard": True},
-            "bootstrap": {"samples": 100, "seed": 0, "confidence": 0.95},
-        },
+        "policy": policy,
         "control": False,
         "baseline": {"profiler_src_hash": "a"},
         "candidate": {"profiler_src_hash": "b"},
@@ -65,7 +68,7 @@ def test_evaluator_refuses_backend_mix() -> None:
     verdict = evaluate_gates(
         speed_records=[],
         fidelity_records=fidelity,
-        policy=run["policy"],
+        policy=policy,
         proposal={"type": "accuracy", "targets": ["numeric"]},
         run=run,
     )

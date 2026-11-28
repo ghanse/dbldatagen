@@ -60,6 +60,7 @@ def test_scorer_exception_is_a_failed_sample(tmp_path: Path) -> None:
         "tier": "xs",
         "seed": 0,
         "ok": False,
+        "backend": "local",
         "error_class": "ValueError",
         "error": "scoring failed",
     }

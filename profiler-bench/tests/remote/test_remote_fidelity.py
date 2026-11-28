@@ -117,7 +117,7 @@ def test_run_remote_fidelity_with_fake_client(tmp_path: Path) -> None:
     remote = _remote()
     client = FakeDatabricksClient()
     seeds = [0, 1]
-    profile = {"tables": {}}
+    profile: dict[str, Any] = {"tables": {}}
     build = BuildIdentity(
         role="baseline",
         worktree=str(tmp_path),

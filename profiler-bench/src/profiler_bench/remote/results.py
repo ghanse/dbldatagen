@@ -54,7 +54,8 @@ def validate_record(
     if record.get("seed") != seed:
         raise ResultValidationError(f"seed mismatch: expected {seed!r}, got {record.get('seed')!r}")
     backend = record.get("backend")
-    env = record.get("environment") if isinstance(record.get("environment"), dict) else {}
+    raw_env = record.get("environment")
+    env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
     if backend not in (None, BACKEND_DATABRICKS) and env.get("backend") != BACKEND_DATABRICKS:
         raise ResultValidationError(f"expected databricks backend, got {backend!r}")
     if build_hash is not None:
