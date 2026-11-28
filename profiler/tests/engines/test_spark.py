@@ -386,14 +386,14 @@ def test_string_top_values_are_exact_k_safe_and_deterministic(spark: SparkSessio
 
 
 def test_string_top_values_honor_custom_k_cap_and_tie_order(spark: SparkSession) -> None:
-    values = [f"value-{index:02d}" for index in range(32) for _ in range(3)]
+    values = [f"value-{index:02d}" for index in range(64) for _ in range(3)]
     frame = spark.createDataFrame([(value,) for value in values], "category string")
 
     stats = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=3)).tables[0].columns[0].string
 
     assert stats is not None and stats.top_values is not None
-    assert [item.value for item in stats.top_values] == [f"value-{index:02d}" for index in range(32)]
-    assert all(item.frequency == pytest.approx(3 / 96) for item in stats.top_values)
+    assert [item.value for item in stats.top_values] == [f"value-{index:02d}" for index in range(64)]
+    assert all(item.frequency == pytest.approx(3 / 192) for item in stats.top_values)
 
 
 def test_qualifying_quasi_identifier_emits_top_values(spark: SparkSession) -> None:
@@ -428,13 +428,45 @@ def test_top_values_require_90_percent_coverage(spark: SparkSession, common: int
     assert (top_values.top_values is not None) is emitted
 
 
-def test_high_dimensional_string_literals_are_suppressed_as_a_linkage_set(spark: SparkSession) -> None:
-    schema = ", ".join(f"c{index} string" for index in range(17))
-    frame = spark.createDataFrame([tuple(f"value-{index}" for index in range(17))] * 10, schema)
+def test_high_dimensional_string_literals_are_limited_by_linkage_budget(spark: SparkSession) -> None:
+    schema = ", ".join(f"c{index} string" for index in range(20))
+    rows = [tuple(f"value-{(row // (2 ** (index % 10))) & 1}" for index in range(20)) for row in range(1024)]
+    frame = spark.createDataFrame(rows, schema)
 
     columns = profile_dataframe("t", frame).tables[0].columns
 
-    assert all(column.string is not None and column.string.top_values is None for column in columns)
+    emitted = [column.name for column in columns if column.string is not None and column.string.top_values is not None]
+    assert emitted == [f"c{index}" for index in range(6)]
+
+
+def test_linkage_budget_prefers_highest_coverage_then_schema_order(spark: SparkSession) -> None:
+    rows = [
+        (
+            f"common-{row % 2}" if row < 90 else f"rare-{row}",
+            str(row % 4),
+            str((row // 4) % 4),
+        )
+        for row in range(100)
+    ]
+    frame = spark.createDataFrame(rows, "lower_coverage string, first string, second string")
+
+    columns = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10)).tables[0].columns
+
+    emitted = [column.name for column in columns if column.string is not None and column.string.top_values is not None]
+    assert emitted == ["lower_coverage", "first"]
+
+
+def test_linkage_selection_is_exact_and_deterministic() -> None:
+    found = {
+        "c0": [("a", 45), ("b", 45)],
+        "c1": [(str(index), 25) for index in range(4)],
+        "c2": [(str(index), 25) for index in range(4)],
+    }
+    values = {"__row_count": 100, "c0_non_null": 100, "c1_non_null": 100, "c2_non_null": 100}
+
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10)
+
+    assert list(selected) == ["c1", "c0"]
 
 
 @pytest.mark.parametrize(

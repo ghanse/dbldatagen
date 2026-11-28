@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from math import isfinite
 from typing import Any
 
@@ -70,8 +71,7 @@ _QUANTILE_GRID = (0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
 _TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
-_MAX_TOP_VALUES = 32
-_MAX_LITERAL_STRING_COLUMNS = 16
+_MAX_TOP_VALUES = 64
 _MAX_CATEGORICAL_DISTINCT = 64
 _MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
 _MIN_CATEGORICAL_COVERAGE_DENOMINATOR = 10
@@ -638,31 +638,62 @@ def _with_value_counts(
         and isinstance(data_type, _string_types())
         and int(values[f"{prefix}_distinct"]) <= _MAX_CATEGORICAL_DISTINCT
     ]
-    if len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
-        string_columns = []
     if string_columns:
-        entries = F.explode(
-            F.array(*(F.struct(F.lit(prefix).alias("p"), column.alias("v")) for prefix, column in string_columns))
-        )
-        string_counts = (
-            df.select(entries.alias("e"))
-            .select("e.*")
-            .where(F.col("v").isNotNull())
-            .groupBy("p", "v")
-            .count()
-            .where(F.col("count") >= privacy.min_value_count)
-        )
+        string_rows: list[Any] = []
         rank = Window.partitionBy("p").orderBy(F.desc("count"), F.asc("v"))
-        string_rows = (
-            string_counts.withColumn("rank", F.row_number().over(rank))
-            .where(F.col("rank") <= _MAX_TOP_VALUES)
-            .collect()
-        )
+        for start in range(0, len(string_columns), _AGGREGATE_COLUMNS_PER_CHUNK):
+            chunk = string_columns[start : start + _AGGREGATE_COLUMNS_PER_CHUNK]
+            entries = F.explode(
+                F.array(*(F.struct(F.lit(prefix).alias("p"), column.alias("v")) for prefix, column in chunk))
+            )
+            string_counts = (
+                df.select(entries.alias("e"))
+                .select("e.*")
+                .where(F.col("v").isNotNull())
+                .groupBy("p", "v")
+                .count()
+                .where(F.col("count") >= privacy.min_value_count)
+            )
+            string_rows.extend(
+                string_counts.withColumn("rank", F.row_number().over(rank))
+                .where(F.col("rank") <= _MAX_TOP_VALUES)
+                .collect()
+            )
         found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
         for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
             found[row["p"]].append((row["v"], row["count"]))
-        result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in found.items()})
+        # Independently sampling many categorical marginals can recreate identifying
+        # row combinations even when every atom is k-safe. Rank useful columns by
+        # exact k-safe coverage (schema order breaks ties), then admit a column only
+        # while the Cartesian product of emitted cardinalities fits within the
+        # table's row_count / k anonymity buckets.
+        selected = _select_linkage_safe_top_values(found, values, privacy.min_value_count)
+        result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in selected.items()})
     return result
+
+
+def _select_linkage_safe_top_values(
+    found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any], k: int
+) -> dict[str, list[tuple[str, int]]]:
+    """Selects categorical marginals under a deterministic table-level linkage budget."""
+    candidates = [
+        (prefix, pairs, sum(count for _, count in pairs), int(values[f"{prefix}_non_null"]))
+        for prefix, pairs in found.items()
+        if pairs
+        and int(values[f"{prefix}_non_null"]) > 0
+        and sum(count for _, count in pairs) * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR
+        >= int(values[f"{prefix}_non_null"]) * _MIN_CATEGORICAL_COVERAGE_NUMERATOR
+    ]
+    candidates.sort(key=lambda item: (-Fraction(item[2], item[3]), int(item[0][1:])))
+    combination_budget = int(values["__row_count"]) // k
+    combinations = 1
+    selected: dict[str, list[tuple[str, int]]] = {}
+    for prefix, pairs, _, _ in candidates:
+        cardinality = len(pairs)
+        if combinations * cardinality <= combination_budget:
+            selected[prefix] = pairs
+            combinations *= cardinality
+    return selected
 
 
 def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[ValueFrequency] | None:
