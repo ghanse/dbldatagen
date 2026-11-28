@@ -93,6 +93,10 @@ _MAX_PEARSON_CORRELATION = 0.999
 # Keep wide-table aggregate plans small enough for Spark to optimize and codegen
 # efficiently. Each chunk is evaluated independently in schema order.
 _AGGREGATE_COLUMNS_PER_CHUNK = 25
+# Pair projections tolerate more expressions than the general aggregate plan.
+# At the 50-column cap, 300 pairs needs five scans instead of 49 while staying
+# below the method-size failures seen with a single 1,225-pair projection.
+_PAIR_COUNT_PAIRS_PER_CHUNK = 300
 
 
 def profile_tables(
@@ -883,17 +887,21 @@ def _collect_string_pair_counts(
     if not pair_names:
         return result
     rows: list[Any] = []
-    for start in range(0, len(pair_names), _AGGREGATE_COLUMNS_PER_CHUNK):
-        chunk = pair_names[start : start + _AGGREGATE_COLUMNS_PER_CHUNK]
-        entries = F.explode(
-            F.array(
-                *(
-                    F.struct(F.lit(index).alias("p"), buckets[left].alias("l"), buckets[right].alias("r"))
-                    for index, (left, right) in enumerate(chunk, start=start)
+    pair_df = df.persist()
+    try:
+        for start in range(0, len(pair_names), _PAIR_COUNT_PAIRS_PER_CHUNK):
+            chunk = pair_names[start : start + _PAIR_COUNT_PAIRS_PER_CHUNK]
+            entries = F.explode(
+                F.array(
+                    *(
+                        F.struct(F.lit(index).alias("p"), buckets[left].alias("l"), buckets[right].alias("r"))
+                        for index, (left, right) in enumerate(chunk, start=start)
+                    )
                 )
             )
-        )
-        rows.extend(df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect())
+            rows.extend(pair_df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect())
+    finally:
+        pair_df.unpersist()
     for row in sorted(rows, key=lambda item: (item["p"], item["l"], item["r"])):
         pair = pair_names[int(row["p"])]
         result[pair][(int(row["l"]), int(row["r"]))] = int(row["count"])

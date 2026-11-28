@@ -620,7 +620,7 @@ def test_pair_count_collection_chunks_projections(spark: SparkSession, monkeypat
     )
     found = {f"c{index}": [("0", 50), ("1", 50)] for index in range(3)}
     values = {"__row_count": 100, **{f"c{index}_non_null": 100 for index in range(3)}}
-    monkeypatch.setattr(spark_engine, "_AGGREGATE_COLUMNS_PER_CHUNK", 1)
+    monkeypatch.setattr(spark_engine, "_PAIR_COUNT_PAIRS_PER_CHUNK", 1)
 
     counts = spark_engine._collect_string_pair_counts(
         frame,
@@ -631,6 +631,7 @@ def test_pair_count_collection_chunks_projections(spark: SparkSession, monkeypat
 
     assert list(counts) == [("c0", "c1"), ("c0", "c2"), ("c1", "c2")]
     assert all(sum(pair.values()) == 100 for pair in counts.values())
+    assert not frame.is_cached
 
 
 def test_narrow_linkage_selection_is_unlimited() -> None:
