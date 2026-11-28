@@ -439,34 +439,115 @@ def test_high_dimensional_string_literals_are_limited_by_linkage_budget(spark: S
     assert emitted == [f"c{index}" for index in range(6)]
 
 
-def test_linkage_budget_prefers_highest_coverage_then_schema_order(spark: SparkSession) -> None:
+def test_narrow_retail_customers_keep_all_rsi_0009_top_values(spark: SparkSession) -> None:
     rows = [
         (
-            f"common-{row % 2}" if row < 90 else f"rare-{row}",
-            str(row % 4),
-            str((row // 4) % 4),
+            f"country-{row % 5}",
+            f"region-{row % 10}",
+            f"segment-{row % 4}",
         )
-        for row in range(100)
+        for row in range(250)
     ]
-    frame = spark.createDataFrame(rows, "lower_coverage string, first string, second string")
+    frame = spark.createDataFrame(rows, "country string, region string, segment string")
 
     columns = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10)).tables[0].columns
 
     emitted = [column.name for column in columns if column.string is not None and column.string.top_values is not None]
-    assert emitted == ["lower_coverage", "first"]
+    assert emitted == ["country", "region", "segment"]
+
+
+def _wide_string_fixture(row_count: int) -> tuple[dict[str, list[tuple[str, int]]], dict[str, int]]:
+    found: dict[str, list[tuple[str, int]]] = {}
+    values = {"__row_count": row_count}
+    for index in range(30):
+        cardinality = 2 + index % 10
+        nulls = (row_count + 100) // 101 if index % 5 == 0 else 0
+        non_null = row_count - nulls
+        quotient, remainder = divmod(non_null, cardinality)
+        found[f"c{index}"] = [(f"value-{value}", quotient + (value < remainder)) for value in range(cardinality)]
+        values[f"c{index}_non_null"] = non_null
+    return found, values
+
+
+@pytest.mark.parametrize(("row_count", "expected"), [(500, 3), (10_000, 6)])
+def test_nested_wide_linkage_fixture_admitted_columns(row_count: int, expected: int) -> None:
+    found, values = _wide_string_fixture(row_count)
+
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=30)
+
+    assert len(selected) == expected
+
+
+@pytest.mark.parametrize(("row_count", "expected"), [(500, 3), (10_000, 6)])
+def test_nested_wide_string_level(spark: SparkSession, row_count: int, expected: int) -> None:
+    expressions = [
+        (
+            f"IF(id % 101 = 0, NULL, CAST(id % {2 + index % 10} AS STRING)) AS c{index}"
+            if index % 5 == 0
+            else f"CAST(id % {2 + index % 10} AS STRING) AS c{index}"
+        )
+        for index in range(30)
+    ]
+    frame = spark.range(row_count).selectExpr(*expressions)
+
+    columns = profile_dataframe("wide", frame).tables[0].columns
+
+    assert sum(column.string is not None and column.string.top_values is not None for column in columns) == expected
+
+
+def test_wide_struct_string_level_uses_linkage_budget(spark: SparkSession) -> None:
+    fields = ", ".join(f"'c{index}', CAST(id % 2 AS STRING)" for index in range(17))
+    frame = spark.range(1_000).selectExpr(f"named_struct({fields}) AS record")
+
+    (record,) = profile_dataframe("t", frame).tables[0].columns
+
+    assert record.children is not None
+    assert sum(child.string is not None and child.string.top_values is not None for child in record.children) == 6
+
+
+def test_map_string_level_keeps_narrow_rsi_0009_behavior(spark: SparkSession) -> None:
+    frame = spark.range(10).selectExpr("map('a', 'x', 'b', 'y') AS lookup")
+
+    (lookup,) = profile_dataframe("t", frame).tables[0].columns
+
+    assert lookup.children is not None
+    assert all(child.string is not None and child.string.top_values is not None for child in lookup.children)
 
 
 def test_linkage_selection_is_exact_and_deterministic() -> None:
     found = {
         "c0": [("a", 45), ("b", 45)],
-        "c1": [(str(index), 25) for index in range(4)],
-        "c2": [(str(index), 25) for index in range(4)],
+        "c1": [("a", 34), ("b", 33), ("c", 33)],
+        "c2": [("a", 34), ("b", 33), ("c", 33)],
     }
     values = {"__row_count": 100, "c0_non_null": 100, "c1_non_null": 100, "c2_non_null": 100}
 
-    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10)
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=20)
 
-    assert list(selected) == ["c1", "c0"]
+    assert list(selected) == ["c1", "c2"]
+
+
+@pytest.mark.parametrize(("covered", "expected"), [(90, True), (89, False)])
+def test_top_value_coverage_helper_uses_exact_90_percent_boundary(covered: int, expected: bool) -> None:
+    assert spark_engine._meets_top_value_coverage([("common", covered)], 100) is expected
+
+
+def test_linkage_selection_counts_residual_and_null_buckets() -> None:
+    found = {f"c{index}": [("a", 45), ("b", 45)] for index in range(17)}
+    values = {"__row_count": 110, **{f"c{index}_non_null": 100 for index in range(17)}}
+
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=17)
+
+    assert list(selected) == ["c0"]
+
+
+def test_narrow_linkage_selection_is_unlimited() -> None:
+    found = {f"c{index}": [(str(value), 10) for value in range(10)] for index in range(16)}
+    values = {"__row_count": 100, **{f"c{index}_non_null": 100 for index in range(16)}}
+
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=16)
+
+    assert selected == found
 
 
 @pytest.mark.parametrize(

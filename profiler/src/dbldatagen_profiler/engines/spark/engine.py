@@ -662,48 +662,69 @@ def _with_value_counts(
         found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
         for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
             found[row["p"]].append((row["v"], row["count"]))
-        # Independently sampling many categorical marginals can recreate identifying
-        # row combinations even when every atom is k-safe. Rank useful columns by
-        # exact k-safe coverage (schema order breaks ties), then admit a column only
-        # while the Cartesian product of emitted cardinalities fits within the
-        # table's row_count / k anonymity buckets.
-        selected = _select_linkage_safe_top_values(found, values, privacy.min_value_count)
+        # The product budget is a deterministic heuristic for wide levels, not an
+        # anonymity guarantee. It limits independently sampled categorical combinations;
+        # the frozen pairwise privacy guard decides whether the resulting sample is safe.
+        selected = _select_linkage_safe_top_values(
+            found, values, privacy.min_value_count, level_string_columns=len(string_columns)
+        )
         result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in selected.items()})
     return result
 
 
 def _select_linkage_safe_top_values(
-    found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any], k: int
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    k: int,
+    *,
+    level_string_columns: int,
 ) -> dict[str, list[tuple[str, int]]]:
-    """Selects categorical marginals under a deterministic table-level linkage budget."""
+    """Selects wide-level categorical marginals under a deterministic linkage heuristic."""
+    if level_string_columns <= 16:
+        return dict(found)
+    row_count = int(values["__row_count"])
     candidates = [
-        (prefix, pairs, sum(count for _, count in pairs), int(values[f"{prefix}_non_null"]))
+        (
+            prefix,
+            pairs,
+            len(pairs)
+            + (sum(count for _, count in pairs) < int(values[f"{prefix}_non_null"]))
+            + (int(values[f"{prefix}_non_null"]) < row_count),
+            sum(count for _, count in pairs),
+            int(values[f"{prefix}_non_null"]),
+        )
         for prefix, pairs in found.items()
         if pairs
         and int(values[f"{prefix}_non_null"]) > 0
-        and sum(count for _, count in pairs) * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR
-        >= int(values[f"{prefix}_non_null"]) * _MIN_CATEGORICAL_COVERAGE_NUMERATOR
+        and _meets_top_value_coverage(pairs, int(values[f"{prefix}_non_null"]))
     ]
-    candidates.sort(key=lambda item: (-Fraction(item[2], item[3]), int(item[0][1:])))
-    combination_budget = int(values["__row_count"]) // k
+    candidates.sort(key=lambda item: (item[2], -Fraction(item[3], item[4]), int(item[0][1:])))
+    combination_budget = row_count // k
     combinations = 1
     selected: dict[str, list[tuple[str, int]]] = {}
-    for prefix, pairs, _, _ in candidates:
-        cardinality = len(pairs)
+    for prefix, pairs, cardinality, _, _ in candidates:
         if combinations * cardinality <= combination_budget:
             selected[prefix] = pairs
             combinations *= cardinality
     return selected
 
 
+def _meets_top_value_coverage(counts: list[tuple[str, int]] | None, non_null: int) -> bool:
+    """Returns whether k-safe counts cover at least 90% of the non-null population."""
+    return bool(
+        counts
+        and non_null > 0
+        and sum(count for _, count in counts) * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR
+        >= non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR
+    )
+
+
 def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[ValueFrequency] | None:
     """Builds deterministic values only when k-safe atoms cover at least 90% of a categorical column."""
     counts = values.get(f"{prefix}_top_value_counts")
-    if not counts or non_null <= 0:
+    if not _meets_top_value_coverage(counts, non_null):
         return None
-    covered = sum(count for _, count in counts)
-    if covered * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR < non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR:
-        return None
+    assert counts is not None
     return [ValueFrequency(value=value, frequency=count / non_null) for value, count in counts]
 
 

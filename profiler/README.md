@@ -49,13 +49,15 @@ The input format may be `parquet`, `csv`, or `delta`. PySpark is an optional ext
 
 ### Frequent string values
 
-The batch engine emits up to 32 `string.top_values`, ordered by frequency and then value, only when the full column
+The batch engine emits up to 64 `string.top_values`, ordered by frequency and then value, only when the full column
 has at most 64 distinct non-null values and the emitted k-safe values cover at least 90% of its non-null population.
 Each value is counted exactly, occurs at least `privacy.min_value_count` times, and its frequency uses that population.
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
-threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
-high-dimensional combinations of individually frequent literals from recreating rare row pairs.
+threshold and frequency. Levels with at most 16 eligible sibling string columns emit every qualifying column. Wider
+levels rank columns by emitted cardinality, coverage, and schema position, then bound the product of selected
+cardinalities by `floor(value_count / min_value_count)`. Residual and null buckets count toward cardinality. This is a
+deterministic linkage heuristic; downstream privacy validation remains responsible for detecting rare pair reproduction.
 
 ### Streaming
 
