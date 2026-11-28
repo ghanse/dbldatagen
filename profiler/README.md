@@ -55,9 +55,11 @@ Each value is counted exactly, occurs at least `privacy.min_value_count` times, 
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. Levels with at most 16 eligible sibling string columns emit every qualifying column. Wider
-levels rank columns by emitted cardinality, coverage, and schema position, then bound the product of selected
-cardinalities by `floor(value_count / min_value_count)`. Residual and null buckets count toward cardinality. This is a
-deterministic linkage heuristic; downstream privacy validation remains responsible for detecting rare pair reproduction.
+levels rank columns by emitted cardinality, coverage, and schema position. Up to 50 eligible columns are admitted only
+when every pair assigns at most 0.005 independently sampled mass to real cells occurring fewer than
+`privacy.min_value_count` times. Exact, residual, and null buckets use the same marginal shares the sampler draws. Above
+50 columns, the product-of-cardinalities budget remains as a bounded-cost fallback. A future Cramer's V dependency must
+also reject any sub-k cell whose coupled mass exceeds `V * min(p_a, p_b)` beyond the same 0.005 margin (RSI-0011 hook).
 
 ### Streaming
 

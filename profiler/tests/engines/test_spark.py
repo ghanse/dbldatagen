@@ -3,6 +3,7 @@
 import time
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 
 import jsonschema
 import pytest
@@ -436,7 +437,7 @@ def test_high_dimensional_string_literals_are_limited_by_linkage_budget(spark: S
     columns = profile_dataframe("t", frame).tables[0].columns
 
     emitted = [column.name for column in columns if column.string is not None and column.string.top_values is not None]
-    assert emitted == [f"c{index}" for index in range(6)]
+    assert emitted == [f"c{index}" for index in range(10)]
 
 
 def test_narrow_retail_customers_keep_all_rsi_0009_top_values(spark: SparkSession) -> None:
@@ -461,48 +462,58 @@ def _wide_string_fixture(row_count: int) -> tuple[dict[str, list[tuple[str, int]
     values = {"__row_count": row_count}
     for index in range(30):
         cardinality = 2 + index % 10
-        nulls = (row_count + 100) // 101 if index % 5 == 0 else 0
-        non_null = row_count - nulls
+        non_null = row_count
         quotient, remainder = divmod(non_null, cardinality)
         found[f"c{index}"] = [(f"value-{value}", quotient + (value < remainder)) for value in range(cardinality)]
         values[f"c{index}_non_null"] = non_null
     return found, values
 
 
-@pytest.mark.parametrize(("row_count", "expected"), [(500, 3), (10_000, 6)])
-def test_nested_wide_linkage_fixture_admitted_columns(row_count: int, expected: int) -> None:
+def _independent_pair_counts(
+    found: dict[str, list[tuple[str, int]]], row_count: int
+) -> dict[tuple[str, str], dict[tuple[int, int], int]]:
+    prefixes = list(found)
+    return {
+        (left, right): {
+            (left_value, right_value): row_count // (len(found[left]) * len(found[right]))
+            for left_value in range(len(found[left]))
+            for right_value in range(len(found[right]))
+        }
+        for left_index, left in enumerate(prefixes)
+        for right in prefixes[left_index + 1 :]
+    }
+
+
+def test_independent_wide_fixture_admits_all_30_columns() -> None:
+    row_count = 10_000
     found, values = _wide_string_fixture(row_count)
+    pair_counts = _independent_pair_counts(found, row_count)
 
-    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=30)
+    selected = spark_engine._select_linkage_safe_top_values(
+        found, values, k=10, level_string_columns=30, pair_counts=pair_counts
+    )
 
-    assert len(selected) == expected
+    assert len(selected) == 30
 
 
-@pytest.mark.parametrize(("row_count", "expected"), [(500, 3), (10_000, 6)])
-def test_nested_wide_string_level(spark: SparkSession, row_count: int, expected: int) -> None:
-    expressions = [
-        (
-            f"IF(id % 101 = 0, NULL, CAST(id % {2 + index % 10} AS STRING)) AS c{index}"
-            if index % 5 == 0
-            else f"CAST(id % {2 + index % 10} AS STRING) AS c{index}"
-        )
-        for index in range(30)
-    ]
+def test_nested_wide_string_level(spark: SparkSession) -> None:
+    row_count = 10_000
+    expressions = [f"CAST(PMOD(HASH(id, {index}), {2 + index % 10}) AS STRING) AS c{index}" for index in range(30)]
     frame = spark.range(row_count).selectExpr(*expressions)
 
     columns = profile_dataframe("wide", frame).tables[0].columns
 
-    assert sum(column.string is not None and column.string.top_values is not None for column in columns) == expected
+    assert sum(column.string is not None and column.string.top_values is not None for column in columns) == 30
 
 
 def test_wide_struct_string_level_uses_linkage_budget(spark: SparkSession) -> None:
-    fields = ", ".join(f"'c{index}', CAST(id % 2 AS STRING)" for index in range(17))
-    frame = spark.range(1_000).selectExpr(f"named_struct({fields}) AS record")
+    fields = ", ".join(f"'c{index}', CAST(PMOD(HASH(id, {index}), 2) AS STRING)" for index in range(17))
+    frame = spark.range(10_000).selectExpr(f"named_struct({fields}) AS record")
 
     (record,) = profile_dataframe("t", frame).tables[0].columns
 
     assert record.children is not None
-    assert sum(child.string is not None and child.string.top_values is not None for child in record.children) == 6
+    assert sum(child.string is not None and child.string.top_values is not None for child in record.children) == 17
 
 
 def test_map_string_level_keeps_narrow_rsi_0009_behavior(spark: SparkSession) -> None:
@@ -515,16 +526,34 @@ def test_map_string_level_keeps_narrow_rsi_0009_behavior(spark: SparkSession) ->
 
 
 def test_linkage_selection_is_exact_and_deterministic() -> None:
-    found = {
-        "c0": [("a", 45), ("b", 45)],
-        "c1": [("a", 34), ("b", 33), ("c", 33)],
-        "c2": [("a", 34), ("b", 33), ("c", 33)],
+    found, values = _wide_string_fixture(10_000)
+    pair_counts = _independent_pair_counts(found, 10_000)
+
+    selected = spark_engine._select_linkage_safe_top_values(
+        dict(reversed(found.items())), values, k=10, level_string_columns=30, pair_counts=pair_counts
+    )
+    repeated = spark_engine._select_linkage_safe_top_values(
+        found, values, k=10, level_string_columns=30, pair_counts=pair_counts
+    )
+
+    assert list(selected) == list(repeated)
+    assert len(selected) == 30
+
+
+@pytest.mark.parametrize("rare_cells", [[(0, 1), (1, 0)], [(0, 0), (1, 1)]], ids=["near-duplicate", "anti-correlated"])
+def test_pairwise_rule_rejects_sparse_binary_relationships(rare_cells: list[tuple[int, int]]) -> None:
+    found = {f"c{index}": [("a", 5_000), ("b", 5_000)] for index in range(17)}
+    values = {"__row_count": 10_000, **{f"c{index}_non_null": 10_000 for index in range(17)}}
+    pair_counts = _independent_pair_counts(found, 10_000)
+    pair_counts[("c0", "c1")] = {
+        (left, right): (5 if (left, right) in rare_cells else 4_995) for left in range(2) for right in range(2)
     }
-    values = {"__row_count": 100, "c0_non_null": 100, "c1_non_null": 100, "c2_non_null": 100}
 
-    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=20)
+    selected = spark_engine._select_linkage_safe_top_values(
+        found, values, k=10, level_string_columns=17, pair_counts=pair_counts
+    )
 
-    assert list(selected) == ["c1", "c2"]
+    assert "c0" in selected and "c1" not in selected
 
 
 @pytest.mark.parametrize(("covered", "expected"), [(90, True), (89, False)])
@@ -536,9 +565,31 @@ def test_linkage_selection_counts_residual_and_null_buckets() -> None:
     found = {f"c{index}": [("a", 45), ("b", 45)] for index in range(17)}
     values = {"__row_count": 110, **{f"c{index}_non_null": 100 for index in range(17)}}
 
-    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=17)
+    pair_counts = _independent_pair_counts(found, 110)
+    selected = spark_engine._select_linkage_safe_top_values(
+        found, values, k=10, level_string_columns=17, pair_counts=pair_counts
+    )
 
     assert list(selected) == ["c0"]
+
+
+def test_more_than_50_columns_use_product_budget_fallback() -> None:
+    found = {f"c{index}": [("a", 5_000), ("b", 5_000)] for index in range(51)}
+    values = {"__row_count": 10_000, **{f"c{index}_non_null": 10_000 for index in range(51)}}
+
+    selected = spark_engine._select_linkage_safe_top_values(found, values, k=10, level_string_columns=51)
+
+    assert list(selected) == [f"c{index}" for index in range(9)]
+
+
+def test_cramers_v_hook_rejects_coupling_that_spends_pairwise_margin() -> None:
+    found = {prefix: [(str(value), 156 + (value < 16)) for value in range(64)] for prefix in ("c0", "c1")}
+    values = {"__row_count": 10_000, "c0_non_null": 10_000, "c1_non_null": 10_000}
+    pair_counts = {("c0", "c1"): {(left, right): 10 for left in range(64) for right in range(64)}}
+    pair_counts[("c0", "c1")][(0, 0)] = 0
+
+    assert spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, pair_counts, 10, Fraction(0))
+    assert not spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, pair_counts, 10, Fraction(1, 2))
 
 
 def test_narrow_linkage_selection_is_unlimited() -> None:

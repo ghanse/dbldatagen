@@ -75,6 +75,13 @@ _MAX_TOP_VALUES = 64
 _MAX_CATEGORICAL_DISTINCT = 64
 _MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
 _MIN_CATEGORICAL_COVERAGE_DENOMINATOR = 10
+_MAX_NARROW_STRING_COLUMNS = 16
+_MAX_PAIRWISE_STRING_COLUMNS = 50
+# The frozen privacy guard permits at most 0.01 excess copied rows. Wide
+# categorical admission spends half of that margin on any independently drawn
+# pair, leaving the other half for sampling and measurement noise.
+_MAX_COPY_RATE_EXCESS = Fraction(1, 100)
+_MAX_PAIRWISE_SUB_K_MASS = _MAX_COPY_RATE_EXCESS / 2
 _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
 # Pearson pairs are selected in increasing schema-index distance, then by the
@@ -662,11 +669,15 @@ def _with_value_counts(
         found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
         for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
             found[row["p"]].append((row["v"], row["count"]))
-        # The product budget is a deterministic heuristic for wide levels, not an
-        # anonymity guarantee. It limits independently sampled categorical combinations;
-        # the frozen pairwise privacy guard decides whether the resulting sample is safe.
+        pair_counts = None
+        if _MAX_NARROW_STRING_COLUMNS < len(string_columns) <= _MAX_PAIRWISE_STRING_COLUMNS:
+            pair_counts = _collect_string_pair_counts(df, string_columns, found, values)
         selected = _select_linkage_safe_top_values(
-            found, values, privacy.min_value_count, level_string_columns=len(string_columns)
+            found,
+            values,
+            privacy.min_value_count,
+            level_string_columns=len(string_columns),
+            pair_counts=pair_counts,
         )
         result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in selected.items()})
     return result
@@ -678,9 +689,10 @@ def _select_linkage_safe_top_values(
     k: int,
     *,
     level_string_columns: int,
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[int, int], int]] | None = None,
 ) -> dict[str, list[tuple[str, int]]]:
-    """Selects wide-level categorical marginals under a deterministic linkage heuristic."""
-    if level_string_columns <= 16:
+    """Selects categorical marginals under the narrow, pairwise, or fallback rule."""
+    if level_string_columns <= _MAX_NARROW_STRING_COLUMNS:
         return dict(found)
     row_count = int(values["__row_count"])
     candidates = [
@@ -699,14 +711,148 @@ def _select_linkage_safe_top_values(
         and _meets_top_value_coverage(pairs, int(values[f"{prefix}_non_null"]))
     ]
     candidates.sort(key=lambda item: (item[2], -Fraction(item[3], item[4]), int(item[0][1:])))
+    if level_string_columns <= _MAX_PAIRWISE_STRING_COLUMNS:
+        if pair_counts is None:
+            raise ValueError("pair counts are required for wide categorical admission")
+        selected: dict[str, list[tuple[str, int]]] = {}
+        for prefix, pairs, _, _, _ in candidates:
+            if all(
+                _pairwise_sub_k_mass(
+                    prefix,
+                    admitted,
+                    found,
+                    values,
+                    pair_counts,
+                    k,
+                )
+                <= _MAX_PAIRWISE_SUB_K_MASS
+                for admitted in selected
+            ):
+                selected[prefix] = pairs
+        return selected
+
+    # Pair expansion is deliberately capped. Extremely wide levels retain the
+    # previous deterministic product budget instead of creating O(m^2) Spark rows.
     combination_budget = row_count // k
     combinations = 1
-    selected: dict[str, list[tuple[str, int]]] = {}
+    fallback_selected: dict[str, list[tuple[str, int]]] = {}
     for prefix, pairs, cardinality, _, _ in candidates:
         if combinations * cardinality <= combination_budget:
-            selected[prefix] = pairs
+            fallback_selected[prefix] = pairs
             combinations *= cardinality
-    return selected
+    return fallback_selected
+
+
+def _emitted_bucket_shares(
+    prefix: str, found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]
+) -> dict[int, Fraction]:
+    """Returns unconditional sampler shares for explicit, residual, and null buckets."""
+    row_count = int(values["__row_count"])
+    non_null = int(values[f"{prefix}_non_null"])
+    pairs = found[prefix]
+    shares = {index: Fraction(count, row_count) for index, (_, count) in enumerate(pairs)}
+    emitted = sum(count for _, count in pairs)
+    next_bucket = len(pairs)
+    if emitted < non_null:
+        shares[next_bucket] = Fraction(non_null - emitted, row_count)
+        next_bucket += 1
+    if non_null < row_count:
+        shares[next_bucket] = Fraction(row_count - non_null, row_count)
+    return shares
+
+
+def _pairwise_sub_k_mass(
+    left: str,
+    right: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[int, int], int]],
+    k: int,
+) -> Fraction:
+    """Bounds independent sampler mass assigned to real pair cells below k."""
+    if int(left[1:]) > int(right[1:]):
+        left, right = right, left
+    counts = pair_counts[(left, right)]
+    left_shares = _emitted_bucket_shares(left, found, values)
+    right_shares = _emitted_bucket_shares(right, found, values)
+    return sum(
+        (
+            left_share * right_share
+            for left_bucket, left_share in left_shares.items()
+            for right_bucket, right_share in right_shares.items()
+            if counts.get((left_bucket, right_bucket), 0) < k
+        ),
+        start=Fraction(0),
+    )
+
+
+def _cramers_v_sub_k_safe(
+    left: str,
+    right: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[int, int], int]],
+    k: int,
+    cramers_v: Fraction,
+) -> bool:
+    """RSI-0011 hook: checks its worst-case coupled mass against this proposal's margin."""
+    if int(left[1:]) > int(right[1:]):
+        left, right = right, left
+    counts = pair_counts[(left, right)]
+    left_shares = _emitted_bucket_shares(left, found, values)
+    right_shares = _emitted_bucket_shares(right, found, values)
+    return all(
+        counts.get((left_bucket, right_bucket), 0) >= k
+        or left_share * right_share + cramers_v * min(left_share, right_share) <= _MAX_PAIRWISE_SUB_K_MASS
+        for left_bucket, left_share in left_shares.items()
+        for right_bucket, right_share in right_shares.items()
+    )
+
+
+def _collect_string_pair_counts(
+    df: DataFrame,
+    string_columns: list[tuple[str, Column]],
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+) -> dict[tuple[str, str], dict[tuple[int, int], int]]:
+    """Collects all bucketed categorical pair counts in one grouped Spark job."""
+    candidates = [
+        (prefix, column)
+        for prefix, column in string_columns
+        if found[prefix]
+        and int(values[f"{prefix}_non_null"]) > 0
+        and _meets_top_value_coverage(found[prefix], int(values[f"{prefix}_non_null"]))
+    ]
+    buckets: dict[str, Column] = {}
+    for prefix, column in candidates:
+        pairs = found[prefix]
+        non_null = int(values[f"{prefix}_non_null"])
+        residual_bucket = len(pairs) if sum(count for _, count in pairs) < non_null else None
+        null_bucket = len(pairs) + int(residual_bucket is not None)
+        bucket = F.when(column.isNull(), F.lit(null_bucket))
+        for index, (value, _) in enumerate(pairs):
+            bucket = bucket.when(column == F.lit(value), F.lit(index))
+        buckets[prefix] = bucket.otherwise(F.lit(residual_bucket if residual_bucket is not None else null_bucket))
+
+    pair_names = [
+        (left, right) for left_index, (left, _) in enumerate(candidates) for right, _ in candidates[left_index + 1 :]
+    ]
+    result: dict[tuple[str, str], dict[tuple[int, int], int]] = {pair: {} for pair in pair_names}
+    if not pair_names:
+        return result
+    entries = F.explode(
+        F.array(
+            *(
+                F.struct(F.lit(index).alias("p"), buckets[left].alias("l"), buckets[right].alias("r"))
+                for index, (left, right) in enumerate(pair_names)
+            )
+        )
+    )
+    rows = df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect()
+    for row in rows:
+        pair = pair_names[int(row["p"])]
+        result[pair][(int(row["l"]), int(row["r"]))] = int(row["count"])
+    return result
 
 
 def _meets_top_value_coverage(counts: list[tuple[str, int]] | None, non_null: int) -> bool:
@@ -724,7 +870,8 @@ def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[V
     counts = values.get(f"{prefix}_top_value_counts")
     if not _meets_top_value_coverage(counts, non_null):
         return None
-    assert counts is not None
+    if counts is None:  # Kept explicit for static typing; coverage already excludes it.
+        return None
     return [ValueFrequency(value=value, frequency=count / non_null) for value, count in counts]
 
 
