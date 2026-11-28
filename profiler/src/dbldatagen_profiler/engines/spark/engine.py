@@ -695,21 +695,7 @@ def _select_linkage_safe_top_values(
     if level_string_columns <= _MAX_NARROW_STRING_COLUMNS:
         return dict(found)
     row_count = int(values["__row_count"])
-    candidates = [
-        (
-            prefix,
-            pairs,
-            len(pairs)
-            + (sum(count for _, count in pairs) < int(values[f"{prefix}_non_null"]))
-            + (int(values[f"{prefix}_non_null"]) < row_count),
-            sum(count for _, count in pairs),
-            int(values[f"{prefix}_non_null"]),
-        )
-        for prefix, pairs in found.items()
-        if pairs
-        and int(values[f"{prefix}_non_null"]) > 0
-        and _meets_top_value_coverage(pairs, int(values[f"{prefix}_non_null"]))
-    ]
+    candidates = _top_value_candidates(found, values)
     candidates.sort(key=lambda item: (item[2], -Fraction(item[3], item[4]), int(item[0][1:])))
     if level_string_columns <= _MAX_PAIRWISE_STRING_COLUMNS:
         if pair_counts is None:
@@ -743,6 +729,28 @@ def _select_linkage_safe_top_values(
     return fallback_selected
 
 
+def _top_value_candidates(
+    found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]
+) -> list[tuple[str, list[tuple[str, int]], int, int, int]]:
+    """Returns qualifying categorical candidates with deterministic ranking inputs."""
+    row_count = int(values["__row_count"])
+    return [
+        (
+            prefix,
+            pairs,
+            len(pairs)
+            + (sum(count for _, count in pairs) < int(values[f"{prefix}_non_null"]))
+            + (int(values[f"{prefix}_non_null"]) < row_count),
+            sum(count for _, count in pairs),
+            int(values[f"{prefix}_non_null"]),
+        )
+        for prefix, pairs in found.items()
+        if pairs
+        and int(values[f"{prefix}_non_null"]) > 0
+        and _meets_top_value_coverage(pairs, int(values[f"{prefix}_non_null"]))
+    ]
+
+
 def _emitted_bucket_shares(
     prefix: str, found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]
 ) -> dict[int, Fraction]:
@@ -761,6 +769,23 @@ def _emitted_bucket_shares(
     return shares
 
 
+def _residual_bucket(prefix: str, found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]) -> int | None:
+    pairs = found[prefix]
+    return len(pairs) if sum(count for _, count in pairs) < int(values[f"{prefix}_non_null"]) else None
+
+
+def _is_below_k_pair_cell(
+    left_bucket: int,
+    right_bucket: int,
+    count: int,
+    left_residual: int | None,
+    right_residual: int | None,
+    k: int,
+) -> bool:
+    """Treats residual participation and observed or structural sub-k cells conservatively."""
+    return left_bucket == left_residual or right_bucket == right_residual or count < k
+
+
 def _pairwise_sub_k_mass(
     left: str,
     right: str,
@@ -775,12 +800,21 @@ def _pairwise_sub_k_mass(
     counts = pair_counts[(left, right)]
     left_shares = _emitted_bucket_shares(left, found, values)
     right_shares = _emitted_bucket_shares(right, found, values)
+    left_residual = _residual_bucket(left, found, values)
+    right_residual = _residual_bucket(right, found, values)
     return sum(
         (
             left_share * right_share
             for left_bucket, left_share in left_shares.items()
             for right_bucket, right_share in right_shares.items()
-            if counts.get((left_bucket, right_bucket), 0) < k
+            if _is_below_k_pair_cell(
+                left_bucket,
+                right_bucket,
+                counts.get((left_bucket, right_bucket), 0),
+                left_residual,
+                right_residual,
+                k,
+            )
         ),
         start=Fraction(0),
     )
@@ -801,12 +835,25 @@ def _cramers_v_sub_k_safe(
     counts = pair_counts[(left, right)]
     left_shares = _emitted_bucket_shares(left, found, values)
     right_shares = _emitted_bucket_shares(right, found, values)
-    return all(
-        counts.get((left_bucket, right_bucket), 0) >= k
-        or left_share * right_share + cramers_v * min(left_share, right_share) <= _MAX_PAIRWISE_SUB_K_MASS
-        for left_bucket, left_share in left_shares.items()
-        for right_bucket, right_share in right_shares.items()
+    left_residual = _residual_bucket(left, found, values)
+    right_residual = _residual_bucket(right, found, values)
+    worst_case_mass = sum(
+        (
+            left_share * right_share + cramers_v * min(left_share, right_share)
+            for left_bucket, left_share in left_shares.items()
+            for right_bucket, right_share in right_shares.items()
+            if _is_below_k_pair_cell(
+                left_bucket,
+                right_bucket,
+                counts.get((left_bucket, right_bucket), 0),
+                left_residual,
+                right_residual,
+                k,
+            )
+        ),
+        start=Fraction(0),
     )
+    return worst_case_mass <= _MAX_PAIRWISE_SUB_K_MASS
 
 
 def _collect_string_pair_counts(
@@ -815,14 +862,9 @@ def _collect_string_pair_counts(
     found: Mapping[str, list[tuple[str, int]]],
     values: Mapping[str, Any],
 ) -> dict[tuple[str, str], dict[tuple[int, int], int]]:
-    """Collects all bucketed categorical pair counts in one grouped Spark job."""
-    candidates = [
-        (prefix, column)
-        for prefix, column in string_columns
-        if found[prefix]
-        and int(values[f"{prefix}_non_null"]) > 0
-        and _meets_top_value_coverage(found[prefix], int(values[f"{prefix}_non_null"]))
-    ]
+    """Collects bucketed categorical pair counts through bounded grouped projections."""
+    columns_by_prefix = dict(string_columns)
+    candidates = [(prefix, columns_by_prefix[prefix]) for prefix, *_ in _top_value_candidates(found, values)]
     buckets: dict[str, Column] = {}
     for prefix, column in candidates:
         pairs = found[prefix]
@@ -840,16 +882,19 @@ def _collect_string_pair_counts(
     result: dict[tuple[str, str], dict[tuple[int, int], int]] = {pair: {} for pair in pair_names}
     if not pair_names:
         return result
-    entries = F.explode(
-        F.array(
-            *(
-                F.struct(F.lit(index).alias("p"), buckets[left].alias("l"), buckets[right].alias("r"))
-                for index, (left, right) in enumerate(pair_names)
+    rows: list[Any] = []
+    for start in range(0, len(pair_names), _AGGREGATE_COLUMNS_PER_CHUNK):
+        chunk = pair_names[start : start + _AGGREGATE_COLUMNS_PER_CHUNK]
+        entries = F.explode(
+            F.array(
+                *(
+                    F.struct(F.lit(index).alias("p"), buckets[left].alias("l"), buckets[right].alias("r"))
+                    for index, (left, right) in enumerate(chunk, start=start)
+                )
             )
         )
-    )
-    rows = df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect()
-    for row in rows:
+        rows.extend(df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect())
+    for row in sorted(rows, key=lambda item: (item["p"], item["l"], item["r"])):
         pair = pair_names[int(row["p"])]
         result[pair][(int(row["l"]), int(row["r"]))] = int(row["count"])
     return result

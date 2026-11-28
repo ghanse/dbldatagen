@@ -561,16 +561,34 @@ def test_top_value_coverage_helper_uses_exact_90_percent_boundary(covered: int, 
     assert spark_engine._meets_top_value_coverage([("common", covered)], 100) is expected
 
 
-def test_linkage_selection_counts_residual_and_null_buckets() -> None:
+def test_linkage_selection_treats_aggregated_residual_cells_as_below_k() -> None:
     found = {f"c{index}": [("a", 45), ("b", 45)] for index in range(17)}
-    values = {"__row_count": 110, **{f"c{index}_non_null": 100 for index in range(17)}}
+    values = {"__row_count": 100, **{f"c{index}_non_null": 100 for index in range(17)}}
 
-    pair_counts = _independent_pair_counts(found, 110)
+    pair_counts = _independent_pair_counts(found, 100)
+    for counts in pair_counts.values():
+        counts.update({(2, 0): 20, (0, 2): 20, (2, 2): 20})
     selected = spark_engine._select_linkage_safe_top_values(
         found, values, k=10, level_string_columns=17, pair_counts=pair_counts
     )
 
     assert list(selected) == ["c0"]
+
+
+@pytest.mark.parametrize(("rare_count", "expected"), [(49, True), (51, False)], ids=["under", "over"])
+def test_pairwise_admission_boundary_around_half_percent(rare_count: int, expected: bool) -> None:
+    found = {"c0": [("rare", rare_count), ("common", 10_000 - rare_count)]}
+    found.update({f"c{index}": [("only", 10_000)] for index in range(1, 17)})
+    values = {"__row_count": 10_000, **{f"c{index}_non_null": 10_000 for index in range(17)}}
+    pair_counts = _independent_pair_counts(found, 10_000)
+    for index in range(1, 17):
+        pair_counts[("c0", f"c{index}")] = {(0, 0): 0, (1, 0): 10_000 - rare_count}
+
+    selected = spark_engine._select_linkage_safe_top_values(
+        found, values, k=10, level_string_columns=17, pair_counts=pair_counts
+    )
+
+    assert ("c0" in selected) is expected
 
 
 def test_more_than_50_columns_use_product_budget_fallback() -> None:
@@ -582,14 +600,37 @@ def test_more_than_50_columns_use_product_budget_fallback() -> None:
     assert list(selected) == [f"c{index}" for index in range(9)]
 
 
-def test_cramers_v_hook_rejects_coupling_that_spends_pairwise_margin() -> None:
+def test_cramers_v_hook_sums_coupling_across_below_k_cells() -> None:
     found = {prefix: [(str(value), 156 + (value < 16)) for value in range(64)] for prefix in ("c0", "c1")}
     values = {"__row_count": 10_000, "c0_non_null": 10_000, "c1_non_null": 10_000}
     pair_counts = {("c0", "c1"): {(left, right): 10 for left in range(64) for right in range(64)}}
-    pair_counts[("c0", "c1")][(0, 0)] = 0
+    for cell in ((0, 0), (1, 1), (2, 2)):
+        pair_counts[("c0", "c1")][cell] = 0
 
-    assert spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, pair_counts, 10, Fraction(0))
-    assert not spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, pair_counts, 10, Fraction(1, 2))
+    one_below_k = {("c0", "c1"): {**pair_counts[("c0", "c1")], (1, 1): 10, (2, 2): 10}}
+    assert spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, one_below_k, 10, Fraction(1, 10))
+    assert not spark_engine._cramers_v_sub_k_safe("c0", "c1", found, values, pair_counts, 10, Fraction(1, 10))
+
+
+def test_pair_count_collection_chunks_projections(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = spark.range(100).selectExpr(
+        "CAST(id % 2 AS STRING) AS c0",
+        "CAST((id / 2) % 2 AS STRING) AS c1",
+        "CAST((id / 4) % 2 AS STRING) AS c2",
+    )
+    found = {f"c{index}": [("0", 50), ("1", 50)] for index in range(3)}
+    values = {"__row_count": 100, **{f"c{index}_non_null": 100 for index in range(3)}}
+    monkeypatch.setattr(spark_engine, "_AGGREGATE_COLUMNS_PER_CHUNK", 1)
+
+    counts = spark_engine._collect_string_pair_counts(
+        frame,
+        [(f"c{index}", frame[f"c{index}"]) for index in range(3)],
+        found,
+        values,
+    )
+
+    assert list(counts) == [("c0", "c1"), ("c0", "c2"), ("c1", "c2")]
+    assert all(sum(pair.values()) == 100 for pair in counts.values())
 
 
 def test_narrow_linkage_selection_is_unlimited() -> None:

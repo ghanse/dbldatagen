@@ -57,9 +57,12 @@ secrets, free text, and columns covered by a PII policy rule. Nested values use 
 threshold and frequency. Levels with at most 16 eligible sibling string columns emit every qualifying column. Wider
 levels rank columns by emitted cardinality, coverage, and schema position. Up to 50 eligible columns are admitted only
 when every pair assigns at most 0.005 independently sampled mass to real cells occurring fewer than
-`privacy.min_value_count` times. Exact, residual, and null buckets use the same marginal shares the sampler draws. Above
-50 columns, the product-of-cardinalities budget remains as a bounded-cost fallback. A future Cramer's V dependency must
-also reject any sub-k cell whose coupled mass exceeds `V * min(p_a, p_b)` beyond the same 0.005 margin (RSI-0011 hook).
+`privacy.min_value_count` times. Zero-count cells are below-k by design, rejecting duplicate columns and other structural
+zeros. Every cell involving a residual bucket is also below-k because patterns can regenerate a real tail value while
+the bucket hides its exact joint count; null buckets use their sampled marginal share normally. Admission therefore
+reveals one bit about below-k joint counts for each candidate pair. Above 50 columns, the product-of-cardinalities budget
+remains as a bounded-cost fallback. A future Cramer's V dependency must keep the sum of worst-case coupled mass
+`p_a * p_b + V * min(p_a, p_b)` over all below-k cells within the same 0.005 margin (RSI-0011 hook).
 
 ### Streaming
 
