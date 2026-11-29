@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any
 
@@ -12,6 +13,7 @@ DEFAULT_FIDELITY_DRIVER_MEMORY = "8g"
 DEFAULT_FIDELITY_MASTER = "local[2]"
 EXPERIMENT_FIDELITY_MASTER = "local[4]"
 LOOPBACK = "127.0.0.1"
+DATABRICKS_CLUSTER_ID = "spark.databricks.clusterUsageTags.clusterId"
 LOOPBACK_CONFIGS = {"spark.driver.bindAddress": LOOPBACK, "spark.driver.host": LOOPBACK}
 
 
@@ -74,7 +76,12 @@ def active_spark() -> SparkSession:
 
 
 def require_loopback(session: SparkSession) -> None:
-    """Raises `RuntimeError` when a local `session` binds or advertises a non-loopback driver address."""
+    """Raises `RuntimeError` when a local `session` binds or advertises a non-loopback driver address.
+
+    Databricks runtimes are exempt: single-node clusters report a `local[...]` master but are not on loopback.
+    """
+    if "DATABRICKS_RUNTIME_VERSION" in os.environ or session.conf.get(DATABRICKS_CLUSTER_ID, None):
+        return
     master = session.conf.get("spark.master", None) or ""
     if re.fullmatch(r"local(\[.*\])?", master.strip()) is None:
         return

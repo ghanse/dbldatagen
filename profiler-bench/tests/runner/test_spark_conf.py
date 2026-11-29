@@ -53,6 +53,7 @@ class _Session:
 
 def _activate(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> _Session:
     session = _Session(values)
+    monkeypatch.delenv("DATABRICKS_RUNTIME_VERSION", raising=False)
     monkeypatch.setattr(spark_conf.SparkSession, "getActiveSession", staticmethod(lambda: session))
     return session
 
@@ -91,3 +92,23 @@ def test_active_spark_returns_loopback_or_non_local_session(
 
 def test_active_spark_accepts_the_test_session(spark: SparkSession) -> None:
     assert active_spark() is spark
+
+
+SINGLE_NODE = {"spark.master": "local[*, 4]", "spark.driver.host": "10.1.2.3"}
+
+
+def test_active_spark_rejects_single_node_master_off_databricks(monkeypatch: pytest.MonkeyPatch) -> None:
+    _activate(monkeypatch, SINGLE_NODE)
+    with pytest.raises(RuntimeError, match="active local SparkSession"):
+        active_spark()
+
+
+def test_active_spark_exempts_databricks_runtime_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _activate(monkeypatch, SINGLE_NODE)
+    monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "15.4")
+    assert active_spark() is cast(SparkSession, session)
+
+
+def test_active_spark_exempts_databricks_cluster_conf(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _activate(monkeypatch, {**SINGLE_NODE, "spark.databricks.clusterUsageTags.clusterId": "0101-abc"})
+    assert active_spark() is cast(SparkSession, session)
