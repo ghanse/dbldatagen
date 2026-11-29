@@ -19,7 +19,7 @@ from profiler_bench.remote.config import (
 )
 from profiler_bench.remote.environment import package_versions, remote_fidelity_environment
 from profiler_bench.runner.fidelity_run import score_one_seed
-from profiler_bench.runner.fidelity_worker import _atomic_write_json, _reset_spark_between_seeds, _snapshot_spark_conf
+from profiler_bench.runner.fidelity_worker import _atomic_write_json, _reset_spark_between_seeds
 from profiler_bench.runner.scorer import scorer_from_spec
 
 
@@ -96,7 +96,7 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
         scorer_spec["cache_dir"] = str(cache_dir)
         scorer_spec["real_root"] = str(real_root)
         scorer = scorer_from_spec(scorer_spec)
-        conf_snapshot = _snapshot_spark_conf(spark)
+        conf_snapshot = _safe_snapshot_spark_conf(spark)
         records: list[dict[str, Any]] = []
         seeds = [int(seed) for seed in cell["seeds"]]
         for index, seed in enumerate(seeds):
@@ -123,9 +123,21 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
             }
             record["real_subset"] = {"cap": REMOTE_REAL_SUBSET_CAP, "method": REMOTE_REAL_SUBSET_METHOD}
             records.append(record)
-            if index + 1 < len(seeds):
+            if index + 1 < len(seeds) and conf_snapshot is not None:
                 _reset_spark_between_seeds(spark, conf_snapshot)
         return records, reported
+
+
+def _safe_snapshot_spark_conf(spark: object) -> dict[str, str] | None:
+    """Returns a conf snapshot when available; Spark Connect may not expose getAll."""
+    try:
+        conf = getattr(spark, "conf", None)
+        get_all = getattr(conf, "getAll", None)
+        if get_all is None:
+            return None
+        return {str(key): str(value) for key, value in dict(get_all).items()}
+    except Exception:
+        return None
 
 
 def _reported_environment(spark: object, cell: dict[str, Any]) -> dict[str, Any]:
