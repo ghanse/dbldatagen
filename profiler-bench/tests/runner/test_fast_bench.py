@@ -495,7 +495,10 @@ def test_environment_change_misses_cache(
     monkeypatch.setattr(
         experiment,
         "environment",
-        lambda *, java, backend="local", remote=None: {**real(java=java, backend=backend, remote=remote), "numpy": "0.0"},
+        lambda *, java, backend="local", remote=None: {
+            **real(java=java, backend=backend, remote=remote),
+            "numpy": "0.0",
+        },
     )
     speed_log.clear()
     run = _run(setup, "new-numpy")
