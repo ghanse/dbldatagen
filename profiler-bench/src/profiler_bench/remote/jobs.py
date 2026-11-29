@@ -227,7 +227,7 @@ def new_cluster_spec(
         "data_security_mode": "SINGLE_USER",
         "runtime_engine": "STANDARD",
         "num_workers": 0,
-        "autotermination_minutes": int(remote.get("autotermination_minutes", 30)),
+        # Job (automated) clusters reject autotermination_minutes; omit it.
     }
     if cloud == "aws":
         spec["aws_attributes"] = {
