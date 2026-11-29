@@ -13,7 +13,15 @@ from pyspark.sql import types as T
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
 from dbldatagen_profiler.engines.spark.engine import _histogram, _logical_type, _numeric_stats, _pearson_pairs
-from dbldatagen_profiler.model import LogicalType, PrivacyPolicy, TableProfile, ValueTreatment, profile_json_schema
+from dbldatagen_profiler.model import (
+    LogicalType,
+    PrivacyPolicy,
+    TableProfile,
+    ValueTreatment,
+    dump_profile,
+    load_profile,
+    profile_json_schema,
+)
 
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
@@ -370,7 +378,7 @@ FULL_GRID = [0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0]
 @pytest.mark.parametrize(
     ("rows", "grid"),
     [
-        (60, CORE_GRID),
+        (60, [0.0, 0.25, 0.5, 0.75, 1.0]),
         (199, CORE_GRID),
         (200, [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0]),
         (999, [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0]),
@@ -403,6 +411,43 @@ def test_numeric_quantiles_are_dense_with_k_rows_per_interval(spark: SparkSessio
     grid = [item.q for item in stats.quantiles or []]
     assert grid == [step / 100 for step in steps]
     assert all(rows * (right - left) >= 10 - 1e-9 for left, right in pairwise(grid))
+
+
+@pytest.mark.parametrize("extremes", [ValueTreatment.EXACT, ValueTreatment.SUPPRESSED])
+@pytest.mark.parametrize("rows", [60, 61, 73, 99, 100, 150, 199, 333, 999, 1000])
+def test_producer_quantiles_always_pass_strict_validation(
+    spark: SparkSession, rows: int, extremes: ValueTreatment
+) -> None:
+    frame = spark.range(rows).selectExpr(
+        "id * 1.5 AS number", "id * 7 AS wide_long", "date_add(DATE '2026-01-01', CAST(id AS INT)) AS day"
+    )
+    profile = profile_dataframe("quantiles", frame, privacy=PrivacyPolicy(extremes=extremes))
+
+    load_profile(dump_profile(profile), strict=True)
+
+
+def test_dense_int64_quantiles_are_exact_integers(spark: SparkSession) -> None:
+    frame = spark.range(1000).selectExpr(f"{2**62} + id * id AS big")
+    stats = profile_dataframe("quantiles", frame).tables[0].columns[0].numeric
+
+    assert stats is not None and stats.histogram is None and stats.quantiles is not None
+    assert [item.q for item in stats.quantiles] == [step / 100 for step in range(101)]
+    values = [int(str(item.value)) for item in stats.quantiles]
+    assert all(isinstance(item.value, str) for item in stats.quantiles)
+    assert values == sorted(values)
+    assert values[0] == 2**62
+    assert abs(values[-1] - (2**62 + 999 * 999)) <= 2**10
+
+
+@pytest.mark.parametrize(("numeric_columns", "steps"), [(50, list(range(101))), (51, list(range(0, 101, 5)))])
+def test_wide_tables_cap_the_numeric_quantile_grid(spark: SparkSession, numeric_columns: int, steps: list[int]) -> None:
+    frame = spark.range(1000).selectExpr(*(f"id * {i + 1}.5 AS x{i}" for i in range(numeric_columns)), "'a' AS s")
+    columns = profile_dataframe("wide", frame).tables[0].columns
+
+    assert all(column.numeric is not None for column in columns[:-1])
+    assert {tuple(item.q for item in column.numeric.quantiles or []) for column in columns[:-1] if column.numeric} == {
+        tuple(step / 100 for step in steps)
+    }
 
 
 def test_dense_numeric_quantiles_follow_a_bimodal_mixture(spark: SparkSession) -> None:

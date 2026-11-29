@@ -31,6 +31,7 @@ SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
 QUANTILE_INTERVALS = 6
+_ROW_TOLERANCE = 1e-9
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
 Count = Annotated[int, Field(ge=0)]
@@ -997,18 +998,25 @@ class Profile(_SpecModel):
         return self
 
     @model_validator(mode="after")
-    def _check_privacy(self) -> Profile:
+    def _check_privacy(self, info: ValidationInfo) -> Profile:
+        strict = bool(info.context and info.context.get(STRICT_CONTEXT_KEY))
         for table in self.tables:
-            _check_table_privacy(table, self.privacy)
+            _check_table_privacy(table, self.privacy, strict=strict)
         return self
 
 
-def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy) -> None:
+def interval_holds_k(width: float, rows: float, k: int) -> bool:
+    """Returns whether a quantile interval of `width` over `rows` non-null values covers at least `k` rows."""
+    return width * rows >= k - _ROW_TOLERANCE
+
+
+def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy, *, strict: bool = False) -> None:
     """Checks that a table's literal values follow the privacy policy.
 
     Args:
         table: Table to check.
         policy: Privacy policy the producer declared.
+        strict: Whether to also apply the per-interval quantile rule, see `_check_column_privacy`.
 
     Raises:
         ValueError: If a literal value or pattern covers fewer than `policy.min_value_count` rows, or a suppressed or
@@ -1021,7 +1029,7 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy) -> None:
         raise ValueError(f"table {table.name!r}: value_count is only valid on nested columns")
     for top_level in table.columns:
         for column, value_count in counted_columns(top_level, table.row_count):
-            _check_column_privacy(column, value_count, policy)
+            _check_column_privacy(column, value_count, policy, strict=strict)
     for constraint in table.check_constraints or []:
         if isinstance(constraint, RangeConstraint) and suppress_extremes:
             raise ValueError(f"table {table.name!r}: range constraint present but privacy.extremes is suppressed")
@@ -1036,13 +1044,17 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy) -> None:
                 )
 
 
-def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy) -> None:
+def _check_column_privacy(
+    column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy, *, strict: bool = False
+) -> None:
     """Checks that a column's statistics follow the privacy policy.
 
     Args:
         column: Column to check.
         value_count: Number of values the column's statistics cover, or None when it is unknown.
         policy: Privacy policy the producer declared.
+        strict: Whether every quantile interval, including those to q=0 and q=1, must cover `min_value_count`
+            rows. Lenient loads keep the older total-support rule so earlier profiles still load.
 
     Raises:
         ValueError: If a value, pattern, or histogram bin covers fewer than `policy.min_value_count` values,
@@ -1072,6 +1084,13 @@ def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy
     non_null_rows = value_count * (1.0 - column.null_fraction)
     if stats is not None and stats.quantiles and non_null_rows < k * QUANTILE_INTERVALS:
         raise ValueError(f"column {column.name!r}: quantiles require at least {k * QUANTILE_INTERVALS} non-null values")
+    if strict and stats is not None and stats.quantiles:
+        points = sorted({0.0, *(quantile.q for quantile in stats.quantiles), 1.0})
+        narrow = [
+            (left, right) for left, right in pairwise(points) if not interval_holds_k(right - left, non_null_rows, k)
+        ]
+        if narrow:
+            raise ValueError(f"column {column.name!r}: quantile intervals cover fewer than {k} rows: {narrow}")
     if histogram is not None:
         _check_histogram_privacy(column.name, histogram, non_null_rows, k)
     rare = [entry.value for entry in string.top_values or [] if round(entry.frequency * non_null_rows) < k]
