@@ -136,7 +136,8 @@ def submit_payload(
     capped = apply_wave_dependencies(tasks, int(remote["max_concurrent_clusters"]))
     version = str(remote.get("environment_version", DEFAULT_ENVIRONMENT_VERSION))
     environments = []
-    for role in sorted({task.get("environment_key") for task in capped if task.get("environment_key")}):
+    roles = sorted({str(task["environment_key"]) for task in capped if task.get("environment_key")})
+    for role in roles:
         environments.append(
             {
                 "environment_key": role,
