@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 from pyspark.sql import SparkSession
 
 from profiler_bench.catalog.real import (
@@ -106,16 +109,23 @@ def filter_remote_real_datasets(
 
 
 def read_export_tables(dataset: RealDataset, spark: SparkSession) -> dict[str, pa.Table]:
-    """Reads every declared source table into Arrow (whole export, no warehouse API)."""
+    """Reads every declared source table into Arrow (whole export, no warehouse API).
+
+    Avoids ``DataFrame.toArrow()`` / ``toPandas()`` on Databricks job clusters: Arrow
+    collect via SocketAuthServer has been observed to hang indefinitely on UC Delta
+    tables (even small ones), burning the full job timeout. Spark writes parquet to a
+    local temp dir, then pyarrow reads the files — no Arrow socket collect.
+    """
     tables: dict[str, pa.Table] = {}
-    for spec in dataset.tables:
-        frame = spark.table(spec.source)
-        # toArrow is available on DBR 13+; fall back to pandas for older runtimes.
-        if hasattr(frame, "toArrow"):
-            tables[spec.name] = frame.toArrow()
-        else:
-            tables[spec.name] = pa.Table.from_pandas(frame.toPandas(), preserve_index=False)
-    return tables
+    scratch = Path(tempfile.mkdtemp(prefix="rsi-remote-export-"))
+    try:
+        for spec in dataset.tables:
+            target = scratch / spec.name
+            spark.table(spec.source).write.mode("overwrite").parquet(str(target))
+            tables[spec.name] = pq.read_table(target)
+        return tables
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def materialize_remote_parts(dataset: RealDataset, spark: SparkSession, root: Path) -> dict[str, Any]:

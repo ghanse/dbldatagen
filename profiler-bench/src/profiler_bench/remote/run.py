@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from profiler_bench.catalog.real import Unavailable
 from profiler_bench.remote.client import DatabricksClient, assert_wave_concurrency, default_client
 from profiler_bench.remote.config import (
     BACKEND_DATABRICKS,
@@ -313,15 +314,39 @@ def _collect_results(
     return records
 
 
+def _is_transient_acl_error(error: BaseException) -> bool:
+    """True when a workspace call failed due to a temporary IP ACL / 401 / 403 rejection."""
+    text = str(error).lower()
+    return any(token in text for token in ("http 401", "http 403", "ip access", "ip acl", "rejected the request"))
+
+
 def _poll_run(client: DatabricksClient, run_id: str, *, timeout_s: float, poll_s: float) -> dict[str, Any]:
+    """Polls until the run terminates; backs off on transient IP-ACL 401/403 instead of aborting."""
     deadline = time.monotonic() + timeout_s
+    acl_backoff = max(poll_s, 15.0)
+    last_life = "UNKNOWN"
     while True:
-        run = client.get_run(run_id)
-        life = str((run.get("state") or {}).get("life_cycle_state") or "")
-        if life in {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}:
+        try:
+            run = client.get_run(run_id)
+        except Unavailable as error:
+            if not _is_transient_acl_error(error):
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"remote fidelity run {run_id} exceeded timeout ({timeout_s}s) "
+                    f"while workspace API was blocked (last state={last_life!r}): {error}"
+                ) from error
+            time.sleep(acl_backoff)
+            acl_backoff = min(acl_backoff * 1.5, 120.0)
+            continue
+        acl_backoff = max(poll_s, 15.0)
+        last_life = str((run.get("state") or {}).get("life_cycle_state") or "")
+        if last_life in {"TERMINATED", "SKIPPED", "INTERNAL_ERROR"}:
             return run
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"remote fidelity run {run_id} exceeded timeout ({timeout_s}s); last state={life!r}")
+            raise TimeoutError(
+                f"remote fidelity run {run_id} exceeded timeout ({timeout_s}s); last state={last_life!r}"
+            )
         time.sleep(poll_s)
 
 

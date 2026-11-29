@@ -409,6 +409,35 @@ def test_build_cell_task_classic_entry_point() -> None:
     assert task["libraries"] == [{"whl": wheels[0]}]
     assert task["python_wheel_task"]["entry_point"] == "profiler-bench-fidelity-task"
     assert task["_cell"]["remote"]["compute"] == COMPUTE_CLASSIC
+    assert task["timeout_seconds"] == 60 * 60
+
+
+def test_build_cell_task_uses_explicit_task_timeout() -> None:
+    remote = _remote({"compute": "classic", "task_timeout_s": 900})
+    task = build_cell_task(
+        role="baseline",
+        dataset="numeric",
+        tier="xs",
+        seeds=[0],
+        profile={},
+        scorer_spec={"kind": "fake"},
+        fidelity_spark={},
+        dataset_seed=0,
+        experiment_id="exp",
+        build={"role": "baseline", "commit": "a", "profiler_src_hash": "h"},
+        harness={"harness_hash": "hh", "metrics_config_hash": "m"},
+        wheel_paths=["/Volumes/c/s/v/a.whl"],
+        remote=remote,
+    )
+    assert task["timeout_seconds"] == 900
+    payload = submit_payload(
+        experiment_id="exp",
+        tasks=[task],
+        remote=remote,
+        wheels={"baseline": ["/Volumes/c/s/v/a.whl"]},
+    )
+    assert payload["timeout_seconds"] == int(remote["run_timeout_s"])
+    assert payload["tasks"][0]["timeout_seconds"] == 900
 
 
 def test_build_cell_task_serverless_entry_point() -> None:

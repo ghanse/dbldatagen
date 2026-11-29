@@ -54,6 +54,8 @@ POLICY_ID_ENV = "PROFILER_BENCH_REMOTE_POLICY_ID"
 
 DEFAULT_POLL_SECONDS = 15.0
 DEFAULT_RUN_TIMEOUT_S = 6 * 60 * 60
+# Per-task Jobs timeout: fail a hung cell fast instead of waiting for the run-level cap.
+DEFAULT_TASK_TIMEOUT_S = 60 * 60
 
 # Remote real datasets use the full export with the same 3-way split; no local 50k subset.
 REMOTE_REAL_SUBSET_CAP: int | None = None
@@ -99,6 +101,7 @@ def remote_section(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         "result_retention_days": int(overrides.get("result_retention_days", 14)),
         "poll_seconds": float(overrides.get("poll_seconds", DEFAULT_POLL_SECONDS)),
         "run_timeout_s": float(overrides.get("run_timeout_s", DEFAULT_RUN_TIMEOUT_S)),
+        "task_timeout_s": float(overrides.get("task_timeout_s", DEFAULT_TASK_TIMEOUT_S)),
         "compute": compute,
     }
 

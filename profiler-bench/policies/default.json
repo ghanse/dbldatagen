@@ -34,7 +34,9 @@
     "wheels_volume": "wheels",
     "runs_volume": "runs",
     "result_retention_days": 14,
-    "note": "Databricks fidelity backend (--fidelity-backend databricks). Profile: PROFILER_BENCH_DATABRICKS_PROFILE (e.g. gh-workspace-001). Catalog/schema/volumes: policy.remote or PROFILER_BENCH_REMOTE_* (defaults gh_workspace_001 / profiler_bench / wheels / runs). compute=classic: one single-node job cluster per cell (pinned spark_version 18.x-scala2.13, node_type_id Standard_E4ds_v5, Job Compute policy_id); Azure spot maps SPOT_WITH_FALLBACK → SPOT_WITH_FALLBACK_AZURE. compute=serverless: jobs environments; each task records the actual Spark version. Cap concurrent cells at max_concurrent_clusters (client-side waves). Cleanup older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
+    "task_timeout_s": 3600,
+    "run_timeout_s": 21600,
+    "note": "Databricks fidelity backend (--fidelity-backend databricks). Profile: PROFILER_BENCH_DATABRICKS_PROFILE (e.g. gh-workspace-001). Catalog/schema/volumes: policy.remote or PROFILER_BENCH_REMOTE_* (defaults gh_workspace_001 / profiler_bench / wheels / runs). compute=classic: one single-node job cluster per cell (pinned spark_version 18.x-scala2.13, node_type_id Standard_E4ds_v5, Job Compute policy_id); Azure spot maps SPOT_WITH_FALLBACK → SPOT_WITH_FALLBACK_AZURE. compute=serverless: jobs environments; each task records the actual Spark version. Cap concurrent cells at max_concurrent_clusters (client-side waves). task_timeout_s (default 3600) fails a hung cell fast; run_timeout_s caps the whole multi-task run. Polling retries transient IP-ACL 401/403. Cleanup older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
   },
   "speed_tiers": ["s", "m"],
   "dataset_seed": 0,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -9,6 +10,7 @@ from profiler_bench.remote.config import (
     COMPUTE_CLASSIC,
     COMPUTE_SERVERLESS,
     DEFAULT_ENVIRONMENT_VERSION,
+    DEFAULT_TASK_TIMEOUT_S,
     PINNED_SPARK_VERSION,
     runs_root,
 )
@@ -87,7 +89,7 @@ def build_cell_task(
             "entry_point": "profiler-bench-fidelity-task",
             "parameters": ["--cell-json", cell_path],
         },
-        "timeout_seconds": int(float(remote.get("run_timeout_s", 6 * 60 * 60))),
+        "timeout_seconds": int(float(remote.get("task_timeout_s", DEFAULT_TASK_TIMEOUT_S))),
         "_cell": cell,
         "_cell_path": cell_path,
     }
@@ -150,7 +152,8 @@ def submit_payload(
         "tasks": capped,
         "timeout_seconds": int(float(remote.get("run_timeout_s", 6 * 60 * 60))),
         "format": "MULTI_TASK",
-        "idempotency_token": f"profiler-bench-{experiment_id}"[:64],
+        # Include a timestamp so a failed experiment can be resubmitted under the same id.
+        "idempotency_token": f"profiler-bench-{experiment_id}-{int(time.time())}"[:64],
     }
     if compute == COMPUTE_SERVERLESS:
         version = str(remote.get("environment_version", DEFAULT_ENVIRONMENT_VERSION))

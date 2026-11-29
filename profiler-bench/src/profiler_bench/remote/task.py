@@ -19,7 +19,7 @@ from profiler_bench.remote.config import (
 )
 from profiler_bench.remote.environment import package_versions, remote_fidelity_environment
 from profiler_bench.runner.fidelity_run import score_one_seed
-from profiler_bench.runner.fidelity_worker import _atomic_write_json, _reset_spark_between_seeds
+from profiler_bench.runner.fidelity_worker import _atomic_write_json
 from profiler_bench.runner.scorer import scorer_from_spec
 
 
@@ -80,7 +80,7 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
     from pyspark.sql import SparkSession  # noqa: PLC0415
 
     spark = SparkSession.builder.getOrCreate()
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    _configure_remote_spark(spark)
     reported = _reported_environment(spark, cell)
     with tempfile.TemporaryDirectory(prefix="rsi-remote-cache-") as tmp:
         cache_dir = Path(tmp) / "cache"
@@ -124,8 +124,65 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
             record["real_subset"] = {"cap": REMOTE_REAL_SUBSET_CAP, "method": REMOTE_REAL_SUBSET_METHOD}
             records.append(record)
             if index + 1 < len(seeds) and conf_snapshot is not None:
-                _reset_spark_between_seeds(spark, conf_snapshot)
+                _reset_remote_spark_between_seeds(spark, conf_snapshot)
         return records, reported
+
+
+def _reset_remote_spark_between_seeds(spark: object, conf_snapshot: dict[str, str]) -> None:
+    """Clears caches between seeds without ``listTables`` (UC listing can stall on jobs)."""
+    catalog = getattr(spark, "catalog", None)
+    if catalog is not None:
+        clear = getattr(catalog, "clearCache", None)
+        if clear is not None:
+            try:
+                clear()
+            except Exception:
+                pass
+    conf = getattr(spark, "conf", None)
+    if conf is None or not conf_snapshot:
+        return
+    get_all = getattr(conf, "getAll", None)
+    setter = getattr(conf, "set", None)
+    unsetter = getattr(conf, "unset", None)
+    if get_all is None or setter is None:
+        return
+    try:
+        current = {str(key): str(value) for key, value in dict(get_all).items()}
+    except Exception:
+        return
+    if unsetter is not None:
+        for key in set(current) - set(conf_snapshot):
+            try:
+                unsetter(key)
+            except Exception:
+                pass
+    for key, value in conf_snapshot.items():
+        if current.get(key) != value:
+            try:
+                setter(key, value)
+            except Exception:
+                pass
+
+
+def _configure_remote_spark(spark: object) -> None:
+    """Applies remote-safe Spark conf: UTC + disable Arrow collects that hang on DBR jobs."""
+    conf = getattr(spark, "conf", None)
+    if conf is None:
+        return
+    setter = getattr(conf, "set", None)
+    if setter is None:
+        return
+    setter("spark.sql.session.timeZone", "UTC")
+    # Arrow pyspark conversion uses SocketAuthServer; on classic job clusters that path
+    # has hung for hours mid-collect. Fall back to non-Arrow pandas conversion.
+    for key, value in (
+        ("spark.sql.execution.arrow.pyspark.enabled", "false"),
+        ("spark.sql.execution.arrow.pyspark.fallback.enabled", "true"),
+    ):
+        try:
+            setter(key, value)
+        except Exception:
+            pass
 
 
 def _safe_snapshot_spark_conf(spark: object) -> dict[str, str] | None:
