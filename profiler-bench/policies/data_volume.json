@@ -57,6 +57,8 @@
   "spark": {
     "master": "local[2]",
     "configs": {
+      "spark.driver.bindAddress": "127.0.0.1",
+      "spark.driver.host": "127.0.0.1",
       "spark.sql.shuffle.partitions": "2",
       "spark.sql.session.timeZone": "UTC",
       "spark.ui.enabled": "false",

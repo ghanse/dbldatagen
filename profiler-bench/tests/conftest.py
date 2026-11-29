@@ -28,6 +28,8 @@ def spark() -> SparkSession:
     return (
         SparkSession.builder.master("local[2]")
         .appName("profiler_bench_test")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.driver.host", "127.0.0.1")
         .config("spark.sql.shuffle.partitions", "2")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.ui.enabled", "false")

@@ -35,6 +35,8 @@ def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> Non
     assert policy["discriminator"]["min_target_improvement"] == 0.02
     assert policy["spark"]["master"] == "local[8]"
     assert policy["spark"]["configs"] == {
+        "spark.driver.bindAddress": "127.0.0.1",
+        "spark.driver.host": "127.0.0.1",
         "spark.sql.shuffle.partitions": "2",
         "spark.sql.session.timeZone": "UTC",
         "spark.ui.enabled": "false",

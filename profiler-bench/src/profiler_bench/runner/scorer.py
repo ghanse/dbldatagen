@@ -320,7 +320,7 @@ class _RealScorer:
 
     def _ceiling(self, dataset: str, tier: str, *, structure_seed: int) -> ReconstructionScore:
         """Returns the full cached real-vs-real ceiling score."""
-        from pyspark.sql import SparkSession  # noqa: PLC0415
+        from profiler_bench.runner.spark_conf import active_spark  # noqa: PLC0415
 
         key = (dataset, tier, structure_seed, self.harness_hash, self.metrics_config_hash)
         if key not in self._ceiling_cache:
@@ -335,7 +335,7 @@ class _RealScorer:
             def compute() -> ReconstructionScore:
                 from profiler_bench.fidelity import ReconstructionScore as ScoreModel  # noqa: PLC0415
 
-                spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+                spark = active_spark()
                 spark.conf.set("spark.sql.session.timeZone", "UTC")
                 if dataset in REAL_DATASETS:
                     return _real_ceiling(self, dataset, tier, spark)
@@ -408,13 +408,12 @@ def _score_with_real_modules(
     sample_seed: int,
 ) -> FidelityScores:
     """Implements real scoring once sampler/fidelity are importable."""
-    from pyspark.sql import SparkSession  # noqa: PLC0415
-
     from dbldatagen_profiler.model import load_profile  # noqa: PLC0415
     from profiler_bench.catalog import load, materialize  # noqa: PLC0415
     from profiler_bench.fidelity import load_config  # noqa: PLC0415
+    from profiler_bench.runner.spark_conf import active_spark  # noqa: PLC0415
 
-    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    spark = active_spark()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     real = load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=sample_seed)
     manifest = materialize(dataset, tier, seed=structure_seed, sample_seed=sample_seed).manifest
@@ -501,12 +500,11 @@ def _score_real_dataset(
     sample_seed: int,
 ) -> FidelityScores:
     """Scores a real dataset: reconstruction and privacy against its parts; structure is not applicable."""
-    from pyspark.sql import SparkSession  # noqa: PLC0415
-
     from dbldatagen_profiler.model import load_profile  # noqa: PLC0415
     from profiler_bench.catalog.real import SPLIT, materialize_part  # noqa: PLC0415
+    from profiler_bench.runner.spark_conf import active_spark  # noqa: PLC0415
 
-    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    spark = active_spark()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     spec = REAL_DATASETS[dataset]
     manifest = materialize_part(spec, tier, "profiled", scorer.real_root).manifest

@@ -11,6 +11,8 @@ from pyspark.sql import SparkSession
 DEFAULT_FIDELITY_DRIVER_MEMORY = "8g"
 DEFAULT_FIDELITY_MASTER = "local[2]"
 EXPERIMENT_FIDELITY_MASTER = "local[4]"
+LOOPBACK = "127.0.0.1"
+LOOPBACK_CONFIGS = {"spark.driver.bindAddress": LOOPBACK, "spark.driver.host": LOOPBACK}
 
 
 def build_spark(policy: dict[str, Any], *, app_name: str = "profiler-bench-rsi") -> SparkSession:
@@ -26,10 +28,16 @@ def fidelity_spark_config(
     driver_memory: str = DEFAULT_FIDELITY_DRIVER_MEMORY,
     master: str = DEFAULT_FIDELITY_MASTER,
 ) -> dict[str, Any]:
-    """Returns the fixed Spark config used by fidelity workers (not speed timing)."""
+    """Returns the fixed Spark config used by fidelity workers (not speed timing).
+
+    The driver binds and advertises loopback. Task results above `spark.task.maxDirectResultSize` are fetched
+    from the block manager at its advertised address; by default that is the first non-loopback interface (for
+    example a VPN tunnel), and when that address goes away mid-run every such fetch fails with `TaskResultLost`.
+    """
     return {
         "master": master,
         "configs": {
+            **LOOPBACK_CONFIGS,
             "spark.driver.memory": driver_memory,
             "spark.sql.shuffle.partitions": str(local_shuffle_partitions(master)),
             "spark.sql.session.timeZone": "UTC",
@@ -47,6 +55,17 @@ def build_fidelity_spark(
     master = str(fidelity_spark.get("master", DEFAULT_FIDELITY_MASTER))
     configs = dict(fidelity_spark.get("configs", {}))
     return _session(master=master, configs=configs, app_name=app_name)
+
+
+def active_spark() -> SparkSession:
+    """Returns the active SparkSession, or a new local one whose driver binds and advertises loopback."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        return active
+    builder = SparkSession.builder
+    for key, value in LOOPBACK_CONFIGS.items():
+        builder = builder.config(key, value)
+    return builder.getOrCreate()
 
 
 def local_shuffle_partitions(master: str) -> int:

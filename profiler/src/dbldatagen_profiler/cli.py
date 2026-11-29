@@ -12,8 +12,13 @@ import sys
 from collections.abc import Sequence
 from importlib import import_module
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dbldatagen_profiler.model import Profile, SourceInfo, dump_profile, load_profile, render_json_schema
+
+
+if TYPE_CHECKING:
+    from pyspark.sql import SparkSession
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -133,15 +138,9 @@ def _profile(args: argparse.Namespace) -> int:
         inputs = dict(parsed)
         if len(inputs) != len(parsed):
             raise ValueError("duplicate table name")
-        SparkSession = import_module("pyspark.sql").SparkSession
         profile_tables = import_module("dbldatagen_profiler.engines.spark").profile_tables
         load_policy = import_module("dbldatagen_profiler.pii").load_policy
-        spark = (
-            SparkSession.builder.master("local[*]")
-            .appName("dbldatagen-profiler")
-            .config("spark.sql.session.timeZone", "UTC")
-            .getOrCreate()
-        )
+        spark = _local_spark()
         tables = {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
         pii_policy = load_policy(args.policy) if args.policy else None
         profile = profile_tables(tables, pii_policy=pii_policy)
@@ -199,14 +198,22 @@ def _spark_inputs(args: argparse.Namespace) -> tuple[object, dict[str, object]]:
     inputs = dict(parsed)
     if len(inputs) != len(parsed):
         raise ValueError("duplicate table name")
-    SparkSession = import_module("pyspark.sql").SparkSession
-    spark = (
+    spark = _local_spark()
+    return spark, {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
+
+
+def _local_spark() -> SparkSession:
+    """Returns a local UTC Spark session whose driver binds and advertises loopback."""
+    from pyspark.sql import SparkSession  # noqa: PLC0415
+
+    return (
         SparkSession.builder.master("local[*]")
         .appName("dbldatagen-profiler")
+        .config("spark.driver.bindAddress", "127.0.0.1")
+        .config("spark.driver.host", "127.0.0.1")
         .config("spark.sql.session.timeZone", "UTC")
         .getOrCreate()
     )
-    return spark, {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
 
 
 def _pii_detect(args: argparse.Namespace) -> int:
