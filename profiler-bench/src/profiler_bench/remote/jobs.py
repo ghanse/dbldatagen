@@ -237,12 +237,13 @@ def new_cluster_spec(
         }
     else:
         # Azure (default) and other non-AWS clouds use azure_attributes for spot/on-demand.
+        # Job Compute policy pins spot_bid_max_price to 100 (not -1).
         azure: dict[str, Any] = {
             "availability": availability,
             "first_on_demand": 1,
         }
         if availability != "ON_DEMAND":
-            azure["spot_bid_max_price"] = -1
+            azure["spot_bid_max_price"] = int(remote.get("spot_bid_max_price", 100))
         spec["azure_attributes"] = azure
     policy_id = str(remote.get("policy_id") or "").strip()
     if policy_id:

@@ -108,6 +108,7 @@ def test_cluster_spec_classic_azure_single_node_pinned() -> None:
     assert spec["num_workers"] == 0
     assert "aws_attributes" not in spec
     assert spec["azure_attributes"]["availability"] == "SPOT_WITH_FALLBACK_AZURE"
+    assert spec["azure_attributes"]["spot_bid_max_price"] == 100
     assert spec["policy_id"] == "000AEF15D6527E3D"
     assert "singleNode" not in json.dumps(spec.get("spark_conf", {}))
     assert spec["custom_tags"]["profiler_bench_experiment"] == "exp"
