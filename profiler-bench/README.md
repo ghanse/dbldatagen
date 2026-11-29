@@ -490,14 +490,15 @@ session).
 | --- | --- | --- |
 | `PROFILER_BENCH_DATABRICKS_PROFILE` | `DATABRICKS_CONFIG_PROFILE` → `DEFAULT` | CLI profile (`~/.databrickscfg`); unset stale `DATABRICKS_WORKSPACE_ID` |
 | `PROFILER_BENCH_DATABRICKS_CLI` | `/opt/homebrew/bin/databricks` if present | Databricks CLI v1+ binary for `auth token` (avoids PATH picking `/usr/local/bin/databricks` 0.x) |
-| `policy.remote.catalog` / `PROFILER_BENCH_REMOTE_CATALOG` | `main` | UC catalog for schema/volumes |
+| `policy.remote.catalog` / `PROFILER_BENCH_REMOTE_CATALOG` | `gh_workspace_001` | UC catalog for schema/volumes |
 | `policy.remote.schema` / `PROFILER_BENCH_REMOTE_SCHEMA` | `profiler_bench` | Schema hosting the volumes |
 | `…WHEELS_VOLUME` / `…RUNS_VOLUME` | `wheels` / `runs` | Volume names under that schema |
 | `policy.remote.compute` / `PROFILER_BENCH_REMOTE_COMPUTE` | `classic` | `classic` or `serverless` |
 | `policy.remote.cloud` / `PROFILER_BENCH_REMOTE_CLOUD` | `azure` | Classic cluster attributes (`azure` → `azure_attributes`, `aws` → `aws_attributes`) |
 | `policy.remote.node_type_id` / `PROFILER_BENCH_REMOTE_NODE_TYPE` | `Standard_E4ds_v5` | Classic single-node type (Azure default; use e.g. `i3.xlarge` on AWS) |
 | `policy.remote.spark_version` | `18.x-scala2.13` | Classic DBR pin |
-| `policy.remote.policy_id` / `PROFILER_BENCH_REMOTE_POLICY_ID` | _(omit)_ | Optional job-compute policy id |
+| `policy.remote.policy_id` / `PROFILER_BENCH_REMOTE_POLICY_ID` | `000AEF15D6527E3D` | Job Compute policy id (Azure target); set empty to omit |
+| spot availability | cloud-mapped | `SPOT_WITH_FALLBACK` → Azure `SPOT_WITH_FALLBACK_AZURE`, AWS unchanged |
 | `policy.remote.environment_version` | `4` | Serverless jobs environment client version |
 
 - **`classic`**: each cell gets its own single-node job cluster (pinned DBR, configurable node type, spot with

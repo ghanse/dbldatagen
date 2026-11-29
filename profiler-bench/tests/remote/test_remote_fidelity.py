@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from profiler_bench.catalog.real import RealDataset, RealTable, Unavailable
+from profiler_bench.catalog.real_datasets import RETAIL_CATALOG, SIMULATED_RETAIL
 from profiler_bench.remote.client import FakeDatabricksClient, assert_wave_concurrency
 from profiler_bench.remote.config import (
     BACKEND_DATABRICKS,
@@ -16,6 +18,7 @@ from profiler_bench.remote.config import (
     COMPUTE_SERVERLESS,
     DEFAULT_CATALOG,
     DEFAULT_NODE_TYPE,
+    DEFAULT_POLICY_ID,
     DEFAULT_SCHEMA,
     PINNED_SPARK_VERSION,
     remote_section,
@@ -24,10 +27,12 @@ from profiler_bench.remote.environment import refuse_backend_mix
 from profiler_bench.remote.jobs import (
     apply_wave_dependencies,
     build_cell_task,
+    cloud_spot_availability,
     new_cluster_spec,
     schedule_waves,
     submit_payload,
 )
+from profiler_bench.remote.real_data import filter_remote_real_datasets, workspace_skip_reason
 from profiler_bench.remote.results import ResultValidationError, download_cell_results, validate_record
 from profiler_bench.remote.run import run_remote_fidelity
 from profiler_bench.runner.baseline_cache import environment
@@ -50,6 +55,7 @@ def test_remote_section_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.delenv("PROFILER_BENCH_REMOTE_CATALOG", raising=False)
     monkeypatch.delenv("PROFILER_BENCH_REMOTE_COMPUTE", raising=False)
     monkeypatch.delenv("PROFILER_BENCH_REMOTE_NODE_TYPE", raising=False)
+    monkeypatch.delenv("PROFILER_BENCH_REMOTE_POLICY_ID", raising=False)
     defaults = remote_section()
     assert defaults["catalog"] == DEFAULT_CATALOG
     assert defaults["schema"] == DEFAULT_SCHEMA
@@ -58,7 +64,7 @@ def test_remote_section_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> Non
     assert defaults["compute"] == COMPUTE_CLASSIC
     assert defaults["cloud"] == "azure"
     assert defaults["node_type_id"] == DEFAULT_NODE_TYPE
-    assert defaults["policy_id"] == ""
+    assert defaults["policy_id"] == DEFAULT_POLICY_ID
     monkeypatch.setenv("PROFILER_BENCH_REMOTE_CATALOG", "env_catalog")
     monkeypatch.setenv("PROFILER_BENCH_REMOTE_COMPUTE", "serverless")
     monkeypatch.setenv("PROFILER_BENCH_REMOTE_NODE_TYPE", "Standard_E8ds_v5")
@@ -66,10 +72,11 @@ def test_remote_section_defaults_and_env(monkeypatch: pytest.MonkeyPatch) -> Non
     assert from_env["catalog"] == "env_catalog"
     assert from_env["compute"] == COMPUTE_SERVERLESS
     assert from_env["node_type_id"] == "Standard_E8ds_v5"
-    # Policy overrides beat env.
-    from_policy = remote_section({"remote": {"catalog": "policy_catalog", "compute": "classic"}})
+    # Policy overrides beat env; empty policy_id omits the cluster policy.
+    from_policy = remote_section({"remote": {"catalog": "policy_catalog", "compute": "classic", "policy_id": ""}})
     assert from_policy["catalog"] == "policy_catalog"
     assert from_policy["compute"] == COMPUTE_CLASSIC
+    assert from_policy["policy_id"] == ""
 
 
 def test_remote_section_rejects_unknown_compute() -> None:
@@ -77,15 +84,31 @@ def test_remote_section_rejects_unknown_compute() -> None:
         remote_section({"remote": {"compute": "job-cluster"}})
 
 
+def test_cloud_spot_availability_maps_per_cloud() -> None:
+    assert cloud_spot_availability("azure", "SPOT_WITH_FALLBACK") == "SPOT_WITH_FALLBACK_AZURE"
+    assert cloud_spot_availability("azure", "SPOT") == "SPOT_AZURE"
+    assert cloud_spot_availability("azure", "ON_DEMAND") == "ON_DEMAND"
+    assert cloud_spot_availability("azure", "SPOT_WITH_FALLBACK_AZURE") == "SPOT_WITH_FALLBACK_AZURE"
+    assert cloud_spot_availability("aws", "SPOT_WITH_FALLBACK") == "SPOT_WITH_FALLBACK"
+    assert cloud_spot_availability("aws", "ON_DEMAND") == "ON_DEMAND"
+
+
 def test_cluster_spec_classic_azure_single_node_pinned() -> None:
-    remote = _remote({"compute": "classic", "cloud": "azure", "node_type_id": "Standard_E4ds_v5"})
+    remote = _remote(
+        {
+            "compute": "classic",
+            "cloud": "azure",
+            "node_type_id": "Standard_E4ds_v5",
+            "policy_id": "000AEF15D6527E3D",
+        }
+    )
     spec = new_cluster_spec(remote, experiment_id="exp", role="baseline", dataset="numeric")
     assert spec["spark_version"] == PINNED_SPARK_VERSION
     assert spec["node_type_id"] == "Standard_E4ds_v5"
     assert spec["num_workers"] == 0
     assert "aws_attributes" not in spec
-    assert spec["azure_attributes"]["availability"] == "SPOT_WITH_FALLBACK"
-    assert "policy_id" not in spec
+    assert spec["azure_attributes"]["availability"] == "SPOT_WITH_FALLBACK_AZURE"
+    assert spec["policy_id"] == "000AEF15D6527E3D"
     assert "singleNode" not in json.dumps(spec.get("spark_conf", {}))
     assert spec["custom_tags"]["profiler_bench_experiment"] == "exp"
     assert spec["custom_tags"]["profiler_bench_role"] == "baseline"
@@ -106,6 +129,49 @@ def test_cluster_spec_classic_aws_with_policy() -> None:
     assert spec["aws_attributes"]["availability"] == "SPOT_WITH_FALLBACK"
     assert "azure_attributes" not in spec
     assert spec["policy_id"] == "job-compute-policy"
+
+
+class _ProbeClient:
+    def __init__(self, missing: set[str]) -> None:
+        self.missing = missing
+
+    def _json(self, method: str, path: str, **_kwargs: object) -> dict[str, Any]:
+        del method
+        for name in self.missing:
+            if path.endswith(f"/{name}") or path.endswith(f"/{name}".replace(".", "/")) or name in path:
+                raise Unavailable(f"Catalog '{name}' does not exist.")
+        return {}
+
+
+def test_workspace_skip_reason_for_missing_retail_catalog() -> None:
+    client = _ProbeClient({RETAIL_CATALOG})
+    reason = workspace_skip_reason(SIMULATED_RETAIL, client)
+    assert reason is not None
+    assert RETAIL_CATALOG in reason
+    assert "not installing" in reason
+
+
+def test_filter_remote_real_moves_missing_retail_to_skipped() -> None:
+    probe = RealDataset(
+        name="ok",
+        description="x",
+        license="x",
+        terms="x",
+        tables=(RealTable("t", "samples.nyctaxi.trips", 1, "a int"),),
+        hashes={"t": "0" * 64},
+    )
+    client = _ProbeClient({RETAIL_CATALOG})
+    kept, skipped, reports = filter_remote_real_datasets(
+        ["ok", "simulated_retail"],
+        {},
+        {"ok": {"rows": 1}, "simulated_retail": {"rows": 1}},
+        datasets={"ok": probe, "simulated_retail": SIMULATED_RETAIL},
+        client=client,
+    )
+    assert kept == ["ok"]
+    assert "simulated_retail" in skipped
+    assert "not installing" in skipped["simulated_retail"]
+    assert "simulated_retail" not in reports
 
 
 def test_wave_scheduling_never_exceeds_cap() -> None:

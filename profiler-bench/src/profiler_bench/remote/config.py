@@ -21,8 +21,10 @@ COMPUTE_CLASSIC = "classic"
 COMPUTE_SERVERLESS = "serverless"
 COMPUTE_MODES = (COMPUTE_CLASSIC, COMPUTE_SERVERLESS)
 
-# Exact DBR 18 LTS key (Scala 2.13 / Spark 4.1.0); override via policy.remote.spark_version.
+# Exact DBR 18 LTS key as reported by clusters/spark-versions on the Azure target workspace.
 PINNED_SPARK_VERSION = "18.x-scala2.13"
+# Human-readable label for the pin above (Spark 4.1.0 / Scala 2.13), recorded in run.json.
+PINNED_SPARK_VERSION_LABEL = "18 LTS (Scala 2.13, Spark 4.1.0)"
 # Azure classic default; override via policy.remote.node_type_id (e.g. i3.xlarge on AWS).
 DEFAULT_NODE_TYPE = "Standard_E4ds_v5"
 DEFAULT_CLOUD = "azure"
@@ -32,10 +34,13 @@ DEFAULT_MAX_CONCURRENT_CLUSTERS = 24
 DEFAULT_ENVIRONMENT_VERSION = "4"
 DEFAULT_COMPUTE = COMPUTE_CLASSIC
 
-DEFAULT_CATALOG = "main"
+# Documented default catalog for the Azure target workspace; override via policy/env.
+DEFAULT_CATALOG = "gh_workspace_001"
 DEFAULT_SCHEMA = "profiler_bench"
 WHEELS_VOLUME = "wheels"
 RUNS_VOLUME = "runs"
+# Azure Job Compute policy id (optional; omit via empty PROFILER_BENCH_REMOTE_POLICY_ID).
+DEFAULT_POLICY_ID = "000AEF15D6527E3D"
 
 PROFILE_ENV = "PROFILER_BENCH_DATABRICKS_PROFILE"
 CATALOG_ENV = "PROFILER_BENCH_REMOTE_CATALOG"
@@ -71,7 +76,13 @@ def remote_section(policy: dict[str, Any] | None = None) -> dict[str, Any]:
     if compute not in COMPUTE_MODES:
         raise ValueError(f"remote.compute must be one of {COMPUTE_MODES}, got {compute!r}")
     cloud = _pick(overrides, "cloud", CLOUD_ENV, DEFAULT_CLOUD).lower()
-    policy_id = _pick(overrides, "policy_id", POLICY_ID_ENV, "")
+    # Empty policy_id in policy or env intentionally omits the cluster policy.
+    if "policy_id" in overrides and overrides["policy_id"] is not None:
+        policy_id = str(overrides["policy_id"])
+    elif POLICY_ID_ENV in os.environ:
+        policy_id = os.environ[POLICY_ID_ENV]
+    else:
+        policy_id = DEFAULT_POLICY_ID
     return {
         "max_concurrent_clusters": int(overrides.get("max_concurrent_clusters", DEFAULT_MAX_CONCURRENT_CLUSTERS)),
         "spark_version": str(overrides.get("spark_version", PINNED_SPARK_VERSION)),

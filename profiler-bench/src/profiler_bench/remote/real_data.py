@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,13 +15,82 @@ from profiler_bench.catalog.real import (
     SPLIT,
     SPLIT_REPORT,
     RealDataset,
+    Unavailable,
     _write,
     part_dir,
     split,
     split_dir,
     split_report,
 )
+from profiler_bench.catalog.real_datasets import RETAIL_CATALOG
 from profiler_bench.remote.config import REMOTE_REAL_SUBSET_CAP, REMOTE_REAL_SUBSET_METHOD
+
+
+def source_catalog_schema(source: str) -> tuple[str, str, str]:
+    """Splits a three-level UC table name into `(catalog, schema, table)`."""
+    parts = source.split(".")
+    if len(parts) != 3:
+        raise ValueError(f"expected catalog.schema.table source, got {source!r}")
+    return parts[0], parts[1], parts[2]
+
+
+def _retail_missing_reason(catalog: str, detail: str) -> str:
+    return (
+        f"Unavailable: catalog {catalog!r} is not installed in this workspace "
+        f"(Marketplace listing Simulated Retail Customer Data); not installing. ({detail})"
+    )
+
+
+def _probe_failure(kind: str, name: str, error: BaseException) -> str:
+    if name == RETAIL_CATALOG or name.startswith(f"{RETAIL_CATALOG}."):
+        catalog = RETAIL_CATALOG
+        return _retail_missing_reason(catalog, str(error))
+    return f"Unavailable: {kind} {name!r} is not readable in this workspace ({error})"
+
+
+def workspace_skip_reason(dataset: RealDataset, client: Any) -> str | None:
+    """Returns a skip reason when `dataset` sources are missing in the workspace, else None.
+
+    Used so remote suite runs report datasets like ``simulated_retail`` as unavailable when the
+    Marketplace catalog is not installed, instead of failing fidelity cells. Does not install anything.
+    """
+    catalogs_needed = {source_catalog_schema(table.source)[0] for table in dataset.tables}
+    for catalog in sorted(catalogs_needed):
+        try:
+            client.request_json("GET", f"/api/2.1/unity-catalog/catalogs/{catalog}")
+        except (Unavailable, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return _probe_failure("catalog", catalog, error)
+    for table in dataset.tables:
+        catalog, schema, name = source_catalog_schema(table.source)
+        full = f"{catalog}.{schema}.{name}"
+        try:
+            client.request_json("GET", f"/api/2.1/unity-catalog/tables/{full}")
+        except (Unavailable, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return _probe_failure("table", full, error)
+    return None
+
+
+def filter_remote_real_datasets(
+    ready: Sequence[str],
+    skipped: Mapping[str, str],
+    reports: Mapping[str, Any],
+    *,
+    datasets: Mapping[str, RealDataset],
+    client: Any,
+) -> tuple[list[str], dict[str, str], dict[str, Any]]:
+    """Drops ready datasets whose workspace sources are missing; reasons go into `skipped`."""
+    kept: list[str] = []
+    out_skipped = dict(skipped)
+    out_reports = dict(reports)
+    for name in ready:
+        dataset = datasets[name]
+        reason = workspace_skip_reason(dataset, client)
+        if reason is None:
+            kept.append(name)
+            continue
+        out_skipped[name] = reason
+        out_reports.pop(name, None)
+    return kept, out_skipped, out_reports
 
 
 def read_export_tables(dataset: RealDataset, spark: SparkSession) -> dict[str, pa.Table]:

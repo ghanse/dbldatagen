@@ -27,13 +27,14 @@
     "environment_version": "4",
     "spark_version": "18.x-scala2.13",
     "node_type_id": "Standard_E4ds_v5",
+    "policy_id": "000AEF15D6527E3D",
     "availability": "SPOT_WITH_FALLBACK",
-    "catalog": "main",
+    "catalog": "gh_workspace_001",
     "schema": "profiler_bench",
     "wheels_volume": "wheels",
     "runs_volume": "runs",
     "result_retention_days": 14,
-    "note": "Databricks fidelity backend (--fidelity-backend databricks). Profile: PROFILER_BENCH_DATABRICKS_PROFILE. Catalog/schema/volumes: policy.remote or PROFILER_BENCH_REMOTE_{CATALOG,SCHEMA,WHEELS_VOLUME,RUNS_VOLUME} (defaults main / profiler_bench / wheels / runs). compute=classic: one single-node job cluster per cell (pinned spark_version, node_type_id default Standard_E4ds_v5 on cloud=azure; set cloud=aws and node_type_id for AWS; optional policy_id). compute=serverless: jobs environments (environment_version); each task records the actual Spark version. Cap concurrent cells at max_concurrent_clusters (client-side waves). Cleanup older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
+    "note": "Databricks fidelity backend (--fidelity-backend databricks). Profile: PROFILER_BENCH_DATABRICKS_PROFILE (e.g. gh-workspace-001). Catalog/schema/volumes: policy.remote or PROFILER_BENCH_REMOTE_* (defaults gh_workspace_001 / profiler_bench / wheels / runs). compute=classic: one single-node job cluster per cell (pinned spark_version 18.x-scala2.13, node_type_id Standard_E4ds_v5, Job Compute policy_id); Azure spot maps SPOT_WITH_FALLBACK → SPOT_WITH_FALLBACK_AZURE. compute=serverless: jobs environments; each task records the actual Spark version. Cap concurrent cells at max_concurrent_clusters (client-side waves). Cleanup older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
   },
   "speed_tiers": ["s", "m"],
   "dataset_seed": 0,

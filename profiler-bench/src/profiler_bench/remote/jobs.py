@@ -181,6 +181,25 @@ def cluster_minutes_from_run(run: Mapping[str, Any]) -> float:
     return total_ms / 60_000.0
 
 
+def cloud_spot_availability(cloud: str, availability: str | None = None) -> str:
+    """Returns the cloud-specific spot/on-demand availability enum for classic clusters.
+
+    Azure Job Compute expects ``SPOT_WITH_FALLBACK_AZURE``; AWS keeps ``SPOT_WITH_FALLBACK``.
+    Explicit ``ON_DEMAND`` (or an already-qualified Azure value) is left unchanged.
+    """
+    cloud_name = cloud.lower()
+    raw = str(availability or "SPOT_WITH_FALLBACK")
+    if raw == "ON_DEMAND" or raw.endswith("_AZURE") or raw.endswith("_GCP"):
+        return raw
+    if cloud_name == "azure":
+        if raw == "SPOT_WITH_FALLBACK":
+            return "SPOT_WITH_FALLBACK_AZURE"
+        if raw == "SPOT":
+            return "SPOT_AZURE"
+        return raw
+    return raw
+
+
 def new_cluster_spec(
     remote: Mapping[str, Any],
     *,
@@ -192,7 +211,7 @@ def new_cluster_spec(
     spark_version = str(remote.get("spark_version", PINNED_SPARK_VERSION))
     node_type = str(remote["node_type_id"])
     cloud = str(remote.get("cloud", "azure")).lower()
-    availability = str(remote.get("availability", "SPOT_WITH_FALLBACK"))
+    availability = cloud_spot_availability(cloud, str(remote.get("availability", "SPOT_WITH_FALLBACK")))
     spec: dict[str, Any] = {
         "spark_version": spark_version,
         "spark_conf": {"spark.sql.session.timeZone": "UTC"},

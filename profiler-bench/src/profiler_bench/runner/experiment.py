@@ -221,6 +221,17 @@ def run_experiment(config: ExperimentConfig) -> Path:
     fidelity_parallelism = int(policy.get("fidelity_parallelism", 1))
     real_root = config.cache_dir
     real_datasets, real_skipped, real_reports = prepare_real(real_requested, fidelity_tier, real_root)
+    if fidelity_backend == "databricks" and real_datasets:
+        from profiler_bench.remote.client import default_client  # noqa: PLC0415
+        from profiler_bench.remote.real_data import filter_remote_real_datasets  # noqa: PLC0415
+
+        real_datasets, real_skipped, real_reports = filter_remote_real_datasets(
+            real_datasets,
+            real_skipped,
+            real_reports,
+            datasets=REAL_DATASETS,
+            client=default_client(),
+        )
     real_speed_n = {fidelity_tier: speed_n[fidelity_tier]}
 
     fidelity_spark = fidelity_spark_config(
