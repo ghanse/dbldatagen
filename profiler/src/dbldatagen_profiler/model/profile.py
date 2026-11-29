@@ -1085,18 +1085,26 @@ def _check_column_privacy(
     if stats is not None and stats.quantiles and non_null_rows < k * QUANTILE_INTERVALS:
         raise ValueError(f"column {column.name!r}: quantiles require at least {k * QUANTILE_INTERVALS} non-null values")
     if strict and stats is not None and stats.quantiles:
-        points = sorted({0.0, *(quantile.q for quantile in stats.quantiles), 1.0})
-        narrow = [
-            (left, right) for left, right in pairwise(points) if not interval_holds_k(right - left, non_null_rows, k)
-        ]
-        if narrow:
-            raise ValueError(f"column {column.name!r}: quantile intervals cover fewer than {k} rows: {narrow}")
+        _check_quantile_intervals(column.name, [quantile.q for quantile in stats.quantiles], non_null_rows, k)
     if histogram is not None:
         _check_histogram_privacy(column.name, histogram, non_null_rows, k)
     rare = [entry.value for entry in string.top_values or [] if round(entry.frequency * non_null_rows) < k]
     rare += [pattern.regex for pattern in string.patterns or [] if round(pattern.coverage * non_null_rows) < k]
     if rare:
         raise ValueError(f"column {column.name!r}: top_values or patterns cover fewer than {k} rows: {rare}")
+
+
+def _check_quantile_intervals(name: str, published: list[float], non_null_rows: float, k: int) -> None:
+    """Rejects quantile positions that are not strictly increasing or leave an interval with fewer than `k` rows.
+
+    The intervals include those from q=0 to the first position and from the last position to q=1.
+    """
+    if any(left >= right for left, right in pairwise(published)):
+        raise ValueError(f"column {name!r}: quantile positions must be strictly increasing: {published}")
+    points = [0.0] * (published[0] > 0.0) + published + [1.0] * (published[-1] < 1.0)
+    narrow = [(left, right) for left, right in pairwise(points) if not interval_holds_k(right - left, non_null_rows, k)]
+    if narrow:
+        raise ValueError(f"column {name!r}: quantile intervals cover fewer than {k} rows: {narrow}")
 
 
 def _check_suppressed_extremes(name: str, stats: NumericStats | TemporalStats, histogram: Histogram | None) -> None:

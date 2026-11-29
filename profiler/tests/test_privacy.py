@@ -311,6 +311,23 @@ def test_strict_quantile_intervals_include_the_implicit_ends(
             load_profile(minimal_profile, strict=True)
 
 
+@pytest.mark.parametrize(
+    "positions",
+    [[0.0, 0.5, 0.5, 1.0], [0.0, 0.25, 0.75, 0.5, 1.0], [0.0, 0.0, 0.5, 1.0], [0.5, 1.0, 1.0]],
+)
+def test_strict_quantile_positions_must_be_strictly_increasing(
+    minimal_profile: dict[str, Any], positions: list[float]
+) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10}
+    minimal_profile["tables"][0]["row_count"] = 1000
+    quantiles = [{"q": q, "value": float(i)} for i, q in enumerate(positions)]
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(copy.deepcopy(minimal_profile))
+    with pytest.raises(ValidationError, match="quantile positions must be strictly increasing"):
+        load_profile(minimal_profile, strict=True)
+
+
 def test_strict_quantile_intervals_tolerate_float_rounding(minimal_profile: dict[str, Any]) -> None:
     minimal_profile["privacy"] = {"min_value_count": 10}
     minimal_profile["tables"][0]["row_count"] = 200
