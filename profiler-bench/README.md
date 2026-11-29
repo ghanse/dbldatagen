@@ -481,15 +481,17 @@ so the evaluator's hard guard rejects them. Tests can explicitly inject a `FakeS
 `--fidelity-backend local|databricks` (default `local`) keeps speed on the Mac and optionally scores fidelity on the
 FEVM workspace. With `databricks`, the runner builds profiler and profiler-bench wheels from each role's worktree,
 uploads them to `/Volumes/gh_ws_001_catalog/profiler_bench/wheels/<experiment_id>/<role>/`, and submits one multi-task
-job run (`runs/submit`) with one task per fidelity cell (build × dataset; all K seeds in one Spark session). Each task
-gets its own single-node job cluster: DBR `18.x-scala2.13` (pinned), node `i3.xlarge` (configurable via
-`policy.remote.node_type_id`), `SPOT_WITH_FALLBACK`, Job Compute policy. Concurrency is capped at
-`policy.remote.max_concurrent_clusters` (default **24**) by client-side task dependency waves. Synthetic catalog data is
-regenerated on the cluster; real datasets are read from workspace tables and given the same root-entity 3-way split as
-local, without the 50k subset cap (`real_subset.method=none`). Results land under
-`/Volumes/gh_ws_001_catalog/profiler_bench/runs/<experiment_id>/...` and are downloaded into the local experiment dir
-after identity checks. `run.json` records `fidelity_backend`, `remote.cluster_count`, and `remote.cluster_minutes`.
-Schema/volumes are created if absent. Cleanup of wheels/results older than N days is **explicit only**:
+job run (`runs/submit`) with one task per fidelity cell (build × dataset; all K seeds in one Spark session). FEVM is
+**serverless-only** (classic Job Compute / `i3.xlarge` submits are rejected), so each role uses a jobs environment
+(`policy.remote.environment_version`, default `4`) that installs that role's wheels; the preferred classic pins
+(`spark_version=18.x-scala2.13`, `node_type_id=i3.xlarge`, Job Compute `policy_id`, `SPOT_WITH_FALLBACK`) stay in the
+policy for workspaces that allow them. Concurrency is capped at `policy.remote.max_concurrent_clusters` (default
+**24**) by client-side task dependency waves. Synthetic catalog data is regenerated on the cluster; real datasets are
+read from workspace tables and given the same root-entity 3-way split as local, without the 50k subset cap
+(`real_subset.method=none`). Results land under `/Volumes/gh_ws_001_catalog/profiler_bench/runs/<experiment_id>/...`
+and are downloaded into the local experiment dir after identity checks. `run.json` records `fidelity_backend`,
+`remote.compute`, `remote.cluster_count`, and `remote.cluster_minutes`. Schema/volumes are created if absent. Cleanup
+of wheels/results older than N days is **explicit only**:
 
 ```bash
 export PROFILER_BENCH_DATABRICKS_PROFILE=fevm-gh-ws-001   # unset stale DATABRICKS_WORKSPACE_ID if needed

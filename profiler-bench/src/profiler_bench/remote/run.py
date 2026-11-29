@@ -86,7 +86,7 @@ def run_remote_fidelity(
     if not cells:
         return records, _empty_cost(remote)
     _upload_cell_specs(workspace, cells)
-    payload = submit_payload(experiment_id=experiment_id, tasks=cells, remote=remote)
+    payload = submit_payload(experiment_id=experiment_id, tasks=cells, remote=remote, wheels=wheels)
     assert_wave_concurrency(payload["tasks"], int(remote["max_concurrent_clusters"]))
     run_id = workspace.submit_run(payload)
     run = _poll_run(workspace, run_id, timeout_s=float(remote["run_timeout_s"]), poll_s=float(remote["poll_seconds"]))
@@ -106,13 +106,19 @@ def run_remote_fidelity(
     )
     return records, {
         "fidelity_backend": BACKEND_DATABRICKS,
+        "compute": "serverless",
         "run_id": run_id,
         "cluster_count": len(cells),
         "cluster_minutes": cluster_minutes_from_run(run),
         "spark_version": remote["spark_version"],
+        "environment_version": remote.get("environment_version"),
         "node_type_id": remote["node_type_id"],
         "max_concurrent_clusters": remote["max_concurrent_clusters"],
         "runs_volume": runs_root(remote, experiment_id),
+        "note": (
+            "FEVM workspace accepts serverless job environments only; classic Job Compute "
+            "clusters (i3.xlarge / SPOT) are rejected. Wave cap still limits concurrent tasks."
+        ),
     }
 
 

@@ -16,6 +16,7 @@ DEFAULT_POLICY_ID = "0002B6975ADD0D72"  # Job Compute
 DEFAULT_AVAILABILITY = "SPOT_WITH_FALLBACK"
 DEFAULT_AUTOTERMINATION_MINUTES = 30
 DEFAULT_MAX_CONCURRENT_CLUSTERS = 24
+DEFAULT_ENVIRONMENT_VERSION = "4"
 
 DEFAULT_CATALOG = "gh_ws_001_catalog"
 DEFAULT_SCHEMA = "profiler_bench"
@@ -37,6 +38,7 @@ def remote_section(policy: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "max_concurrent_clusters": int(overrides.get("max_concurrent_clusters", DEFAULT_MAX_CONCURRENT_CLUSTERS)),
         "spark_version": str(overrides.get("spark_version", PINNED_SPARK_VERSION)),
+        "environment_version": str(overrides.get("environment_version", DEFAULT_ENVIRONMENT_VERSION)),
         "node_type_id": str(overrides.get("node_type_id", DEFAULT_NODE_TYPE)),
         "policy_id": str(overrides.get("policy_id", DEFAULT_POLICY_ID)),
         "availability": str(overrides.get("availability", DEFAULT_AVAILABILITY)),
@@ -48,6 +50,7 @@ def remote_section(policy: dict[str, Any] | None = None) -> dict[str, Any]:
         "result_retention_days": int(overrides.get("result_retention_days", 14)),
         "poll_seconds": float(overrides.get("poll_seconds", DEFAULT_POLL_SECONDS)),
         "run_timeout_s": float(overrides.get("run_timeout_s", DEFAULT_RUN_TIMEOUT_S)),
+        "compute": str(overrides.get("compute", "serverless")),
     }
 
 

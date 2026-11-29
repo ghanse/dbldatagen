@@ -22,6 +22,8 @@
   "fidelity_parallelism": 3,
   "remote": {
     "max_concurrent_clusters": 24,
+    "compute": "serverless",
+    "environment_version": "4",
     "spark_version": "18.x-scala2.13",
     "node_type_id": "i3.xlarge",
     "policy_id": "0002B6975ADD0D72",
@@ -31,7 +33,7 @@
     "wheels_volume": "wheels",
     "runs_volume": "runs",
     "result_retention_days": 14,
-    "note": "Databricks fidelity backend (--fidelity-backend databricks). Cap concurrent single-node job clusters at max_concurrent_clusters (client-side waves). Change the cap here; cleanup of wheels/runs older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
+    "note": "Databricks fidelity backend (--fidelity-backend databricks). FEVM is serverless-only, so cells use jobs environments (environment_version) rather than classic i3.xlarge Job Compute clusters; spark_version/node_type_id/policy_id remain the preferred classic pins when a workspace allows them. Cap concurrent tasks at max_concurrent_clusters (client-side waves). Cleanup of wheels/runs older than result_retention_days is explicit only: python -m profiler_bench.remote cleanup --older-than-days N --yes."
   },
   "speed_tiers": ["s", "m"],
   "dataset_seed": 0,

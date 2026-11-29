@@ -214,13 +214,16 @@ def test_run_remote_fidelity_with_fake_client(tmp_path: Path) -> None:
     assert all(record["ok"] for record in records)
     assert cost["cluster_count"] == 2
     assert cost["cluster_minutes"] >= 0
+    assert cost["compute"] == "serverless"
     assert len(client.submitted) == 1
-    submitted_tasks = client.submitted[0]["tasks"]
-    assert all(task["new_cluster"]["spark_version"] == PINNED_SPARK_VERSION for task in submitted_tasks)
-    assert all(task["new_cluster"]["num_workers"] == 0 for task in submitted_tasks)
+    submitted = client.submitted[0]
+    assert {env["environment_key"] for env in submitted["environments"]} == {"baseline", "candidate"}
+    submitted_tasks = submitted["tasks"]
+    assert all(task["environment_key"] in {"baseline", "candidate"} for task in submitted_tasks)
+    assert all("new_cluster" not in task for task in submitted_tasks)
 
 
-def test_build_cell_task_libraries_and_entry_point() -> None:
+def test_build_cell_task_serverless_entry_point() -> None:
     task = build_cell_task(
         role="baseline",
         dataset="numeric",
@@ -236,6 +239,7 @@ def test_build_cell_task_libraries_and_entry_point() -> None:
         wheel_paths=["/Volumes/c/s/v/a.whl"],
         remote=_remote(),
     )
-    assert task["libraries"] == [{"whl": "/Volumes/c/s/v/a.whl"}]
+    assert task["environment_key"] == "baseline"
+    assert "new_cluster" not in task
     assert task["python_wheel_task"]["entry_point"] == "profiler-bench-fidelity-task"
     assert task["python_wheel_task"]["package_name"] == "dbldatagen-profiler-bench"
