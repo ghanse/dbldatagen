@@ -58,14 +58,33 @@ def build_fidelity_spark(
 
 
 def active_spark() -> SparkSession:
-    """Returns the active SparkSession, or a new local one whose driver binds and advertises loopback."""
+    """Returns the active SparkSession, or a new local one whose driver binds and advertises loopback.
+
+    An active local session must already be on loopback. The driver address settings cannot be changed after
+    startup, so a local session bound elsewhere raises `RuntimeError`. Non-local sessions are returned as they are.
+    """
     active = SparkSession.getActiveSession()
     if active is not None:
+        require_loopback(active)
         return active
     builder = SparkSession.builder
     for key, value in LOOPBACK_CONFIGS.items():
         builder = builder.config(key, value)
     return builder.getOrCreate()
+
+
+def require_loopback(session: SparkSession) -> None:
+    """Raises `RuntimeError` when a local `session` binds or advertises a non-loopback driver address."""
+    master = session.conf.get("spark.master", None) or ""
+    if re.fullmatch(r"local(\[.*\])?", master.strip()) is None:
+        return
+    host = session.conf.get("spark.driver.host", None)
+    bind = session.conf.get("spark.driver.bindAddress", None) or host
+    if host != LOOPBACK or bind != LOOPBACK:
+        raise RuntimeError(
+            f"active local SparkSession uses driver host {host!r} and bind address {bind!r}; "
+            f"stop it and start one with {LOOPBACK_CONFIGS}"
+        )
 
 
 def local_shuffle_partitions(master: str) -> int:

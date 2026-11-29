@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 from pyspark.sql import SparkSession
 
+from profiler_bench.runner import spark_conf
 from profiler_bench.runner.policy import DEFAULT_POLICY, load_policy
-from profiler_bench.runner.spark_conf import LOOPBACK_CONFIGS, fidelity_spark_config
+from profiler_bench.runner.spark_conf import LOOPBACK_CONFIGS, active_spark, fidelity_spark_config
 
 
 TWICE_DEFAULT_MAX_DIRECT_RESULT_SIZE = 2 * 1024 * 1024
@@ -34,3 +36,58 @@ def test_collect_above_max_direct_result_size(spark: SparkSession) -> None:
         .collect()
     )
     assert len(rows[0]["s"]) == TWICE_DEFAULT_MAX_DIRECT_RESULT_SIZE
+
+
+class _Conf:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        return self.values.get(key, default)
+
+
+class _Session:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.conf = _Conf(values)
+
+
+def _activate(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> _Session:
+    session = _Session(values)
+    monkeypatch.setattr(spark_conf.SparkSession, "getActiveSession", staticmethod(lambda: session))
+    return session
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"spark.master": "local[4]", "spark.driver.host": "10.8.0.5"},
+        {"spark.master": "local", "spark.driver.host": "127.0.0.1", "spark.driver.bindAddress": "0.0.0.0"},
+        {"spark.master": "local[*]"},
+    ],
+)
+def test_active_spark_rejects_non_loopback_local_session(
+    monkeypatch: pytest.MonkeyPatch, values: dict[str, str]
+) -> None:
+    _activate(monkeypatch, values)
+    with pytest.raises(RuntimeError, match="active local SparkSession"):
+        active_spark()
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"spark.master": "local[2]", "spark.driver.host": "127.0.0.1"},
+        {"spark.master": "spark://10.0.0.1:7077", "spark.driver.host": "10.0.0.1"},
+        {"spark.driver.host": "10.0.0.1"},
+    ],
+)
+def test_active_spark_returns_loopback_or_non_local_session(
+    monkeypatch: pytest.MonkeyPatch, values: dict[str, str]
+) -> None:
+    session = _activate(monkeypatch, values)
+    assert active_spark() is cast(SparkSession, session)
+    assert session.conf.values == values
+
+
+def test_active_spark_accepts_the_test_session(spark: SparkSession) -> None:
+    assert active_spark() is spark

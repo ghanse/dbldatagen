@@ -95,7 +95,7 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
     monkeypatch.setattr("dbldatagen_profiler.model.load_profile", lambda value, strict: loaded_profile)
     monkeypatch.setattr(
         "pyspark.sql.SparkSession.getActiveSession",
-        lambda: SimpleNamespace(conf=SimpleNamespace(set=lambda *args: None)),
+        lambda: SimpleNamespace(conf=SimpleNamespace(set=lambda *args: None, get=lambda key, default=None: default)),
     )
     scorer = _real_scorer(
         tmp_path,
@@ -290,7 +290,7 @@ def test_real_dataset_scores_parts_and_skips_structure(monkeypatch: Any, tmp_pat
     monkeypatch.setattr("dbldatagen_profiler.model.load_profile", lambda value, strict: loaded_profile)
     monkeypatch.setattr(
         "pyspark.sql.SparkSession.getActiveSession",
-        lambda: SimpleNamespace(conf=SimpleNamespace(set=lambda *args: None)),
+        lambda: SimpleNamespace(conf=SimpleNamespace(set=lambda *args: None, get=lambda key, default=None: default)),
     )
     scorer = _real_scorer(
         tmp_path,
