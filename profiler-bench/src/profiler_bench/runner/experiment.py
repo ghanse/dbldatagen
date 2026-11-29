@@ -520,10 +520,11 @@ def _cache_keys(
         backend=fidelity_backend,
         remote=(
             {
-                "compute": remote.get("compute", "serverless"),
+                "compute": remote.get("compute", "classic"),
                 "environment_version": remote.get("environment_version"),
                 "spark_version": remote.get("spark_version"),
                 "node_type_id": remote.get("node_type_id"),
+                "cloud": remote.get("cloud"),
                 "spark_conf": {"spark.sql.session.timeZone": "UTC"},
             }
             if remote is not None

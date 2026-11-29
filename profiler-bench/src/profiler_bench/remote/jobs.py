@@ -1,16 +1,17 @@
-"""Build multi-task job submit payloads with per-cell serverless tasks and concurrency waves."""
+"""Build multi-task job submit payloads with classic or serverless cells and concurrency waves."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from profiler_bench.remote.config import PINNED_SPARK_VERSION, runs_root
-
-
-# Databricks serverless environment client version (workspace is serverless-only; classic
-# Job Compute / i3.xlarge clusters are rejected with "Only serverless compute is supported").
-DEFAULT_ENVIRONMENT_VERSION = "4"
+from profiler_bench.remote.config import (
+    COMPUTE_CLASSIC,
+    COMPUTE_SERVERLESS,
+    DEFAULT_ENVIRONMENT_VERSION,
+    PINNED_SPARK_VERSION,
+    runs_root,
+)
 
 
 def environment_spec(
@@ -48,8 +49,12 @@ def build_cell_task(
     remote: Mapping[str, Any],
     depends_on: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Returns one jobs task that scores every seed for `(role, dataset)` on serverless compute."""
-    del wheel_paths  # wheels are attached via the per-role environment, not task libraries
+    """Returns one jobs task that scores every seed for `(role, dataset)`.
+
+    Classic compute uses a single-node `new_cluster` plus wheel libraries. Serverless uses a
+    per-role jobs environment (`environment_key`) that installs the wheels.
+    """
+    compute = str(remote.get("compute", COMPUTE_CLASSIC)).lower()
     result_dir = f"{runs_root(dict(remote), experiment_id)}/{role}/{dataset}"
     cell = {
         "experiment_id": experiment_id,
@@ -65,18 +70,18 @@ def build_cell_task(
         "harness": dict(harness),
         "result_dir": result_dir,
         "remote": {
-            "compute": "serverless",
+            "compute": compute,
             "environment_version": str(remote.get("environment_version", DEFAULT_ENVIRONMENT_VERSION)),
             "spark_version": str(remote.get("spark_version", PINNED_SPARK_VERSION)),
-            "node_type_id": str(remote.get("node_type_id", "serverless")),
+            "node_type_id": str(remote.get("node_type_id", "serverless" if compute == COMPUTE_SERVERLESS else "")),
             "catalog": remote["catalog"],
             "schema": remote["schema"],
+            "cloud": remote.get("cloud"),
         },
     }
     cell_path = f"{result_dir}/cell.json"
     task: dict[str, Any] = {
         "task_key": cell_task_key(role, dataset),
-        "environment_key": role,
         "python_wheel_task": {
             "package_name": "dbldatagen-profiler-bench",
             "entry_point": "profiler-bench-fidelity-task",
@@ -86,6 +91,11 @@ def build_cell_task(
         "_cell": cell,
         "_cell_path": cell_path,
     }
+    if compute == COMPUTE_SERVERLESS:
+        task["environment_key"] = role
+    else:
+        task["new_cluster"] = new_cluster_spec(remote, experiment_id=experiment_id, role=role, dataset=dataset)
+        task["libraries"] = [{"whl": path} for path in wheel_paths]
     if depends_on:
         task["depends_on"] = [{"task_key": key} for key in depends_on]
     return task
@@ -132,30 +142,31 @@ def submit_payload(
     remote: Mapping[str, Any],
     wheels: Mapping[str, Sequence[str]],
 ) -> dict[str, Any]:
-    """Returns a jobs/runs/submit body for one experiment's fidelity cells on serverless."""
+    """Returns a jobs/runs/submit body for one experiment's fidelity cells."""
+    compute = str(remote.get("compute", COMPUTE_CLASSIC)).lower()
     capped = apply_wave_dependencies(tasks, int(remote["max_concurrent_clusters"]))
-    version = str(remote.get("environment_version", DEFAULT_ENVIRONMENT_VERSION))
-    environments = []
-    roles = sorted({str(task["environment_key"]) for task in capped if task.get("environment_key")})
-    for role in roles:
-        environments.append(
-            {
-                "environment_key": role,
-                "spec": environment_spec(wheel_paths=wheels[role], environment_version=version),
-            }
-        )
-    return {
+    payload: dict[str, Any] = {
         "run_name": f"profiler-bench-fidelity-{experiment_id}"[:100],
         "tasks": capped,
-        "environments": environments,
         "timeout_seconds": int(float(remote.get("run_timeout_s", 6 * 60 * 60))),
         "format": "MULTI_TASK",
         "idempotency_token": f"profiler-bench-{experiment_id}"[:64],
     }
+    if compute == COMPUTE_SERVERLESS:
+        version = str(remote.get("environment_version", DEFAULT_ENVIRONMENT_VERSION))
+        roles = sorted({str(task["environment_key"]) for task in capped if task.get("environment_key")})
+        payload["environments"] = [
+            {
+                "environment_key": role,
+                "spec": environment_spec(wheel_paths=wheels[role], environment_version=version),
+            }
+            for role in roles
+        ]
+    return payload
 
 
 def cluster_minutes_from_run(run: Mapping[str, Any]) -> float:
-    """Estimates total task-minutes from a jobs/runs/get payload (serverless task duration)."""
+    """Estimates total cluster-/task-minutes from a jobs/runs/get payload."""
     tasks = list(run.get("tasks") or [])
     if not tasks:
         start, end = int(run.get("start_time") or 0), int(run.get("end_time") or 0)
@@ -170,7 +181,6 @@ def cluster_minutes_from_run(run: Mapping[str, Any]) -> float:
     return total_ms / 60_000.0
 
 
-# Kept for unit tests that assert the historical classic-cluster pin when the workspace allows it.
 def new_cluster_spec(
     remote: Mapping[str, Any],
     *,
@@ -178,17 +188,14 @@ def new_cluster_spec(
     role: str,
     dataset: str,
 ) -> dict[str, Any]:
-    """Returns the classic single-node job cluster spec (not used on serverless-only workspaces)."""
+    """Returns a classic single-node job cluster spec (pinned DBR, configurable node type)."""
     spark_version = str(remote.get("spark_version", PINNED_SPARK_VERSION))
     node_type = str(remote["node_type_id"])
-    return {
+    cloud = str(remote.get("cloud", "azure")).lower()
+    availability = str(remote.get("availability", "SPOT_WITH_FALLBACK"))
+    spec: dict[str, Any] = {
         "spark_version": spark_version,
         "spark_conf": {"spark.sql.session.timeZone": "UTC"},
-        "aws_attributes": {
-            "availability": str(remote["availability"]),
-            "first_on_demand": 1,
-            "spot_bid_price_percent": 100,
-        },
         "node_type_id": node_type,
         "driver_node_type_id": node_type,
         "custom_tags": {
@@ -198,8 +205,27 @@ def new_cluster_spec(
             "profiler_bench_single_node": "true",
         },
         "enable_elastic_disk": True,
-        "policy_id": str(remote["policy_id"]),
         "data_security_mode": "SINGLE_USER",
         "runtime_engine": "STANDARD",
         "num_workers": 0,
+        "autotermination_minutes": int(remote.get("autotermination_minutes", 30)),
     }
+    if cloud == "aws":
+        spec["aws_attributes"] = {
+            "availability": availability,
+            "first_on_demand": 1,
+            "spot_bid_price_percent": 100,
+        }
+    else:
+        # Azure (default) and other non-AWS clouds use azure_attributes for spot/on-demand.
+        azure: dict[str, Any] = {
+            "availability": availability,
+            "first_on_demand": 1,
+        }
+        if availability != "ON_DEMAND":
+            azure["spot_bid_max_price"] = -1
+        spec["azure_attributes"] = azure
+    policy_id = str(remote.get("policy_id") or "").strip()
+    if policy_id:
+        spec["policy_id"] = policy_id
+    return spec

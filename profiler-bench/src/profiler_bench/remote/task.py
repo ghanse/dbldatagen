@@ -141,32 +141,56 @@ def _safe_snapshot_spark_conf(spark: object) -> dict[str, str] | None:
 
 
 def _reported_environment(spark: object, cell: dict[str, Any]) -> dict[str, Any]:
-    """Collects environment identity without using JVM-only Spark APIs.
+    """Collects environment identity; serverless avoids JVM-only Spark APIs.
 
-    Serverless job environments use Spark Connect, which rejects `sparkContext` / JVM access.
+    Serverless job environments use Spark Connect (no `sparkContext`). Classic clusters
+    report Java/Scala from the JVM when available. Both modes record the actual
+    ``spark.version`` the task ran (serverless especially: the runtime is not the pin).
     """
     remote = dict(cell.get("remote") or {})
+    compute = str(remote.get("compute") or "classic")
     spark_ver = "missing"
     try:
         spark_ver = str(getattr(spark, "version", None) or "missing")
     except Exception:
         spark_ver = "missing"
+    java_ver, scala_ver = _jvm_versions(spark) if compute != "serverless" else ("spark-connect", "spark-connect")
     reported = {
         "python": platform.python_version(),
-        "java": "spark-connect",
-        "scala": "spark-connect",
+        "java": java_ver,
+        "scala": scala_ver,
         "spark": spark_ver,
         "spark_version_pin": remote.get("spark_version"),
-        "compute": remote.get("compute", "serverless"),
+        "compute": compute,
         "environment_version": remote.get("environment_version"),
         **package_versions(),
     }
+    # Serverless: identity spark_version is the actual runtime; classic keeps the DBR pin.
+    identity_spark = (
+        spark_ver
+        if compute == "serverless" and spark_ver != "missing"
+        else str(remote.get("spark_version") or spark_ver)
+    )
     return remote_fidelity_environment(
-        spark_version=str(remote.get("spark_version") or ""),
-        node_type_id=str(remote.get("node_type_id") or "serverless"),
+        spark_version=identity_spark,
+        node_type_id=str(remote.get("node_type_id") or ("serverless" if compute == "serverless" else "")),
         spark_conf={"spark.sql.session.timeZone": "UTC"},
         reported=reported,
     )
+
+
+def _jvm_versions(spark: object) -> tuple[str, str]:
+    """Best-effort Java/Scala versions from classic JVM Spark; never raises."""
+    try:
+        context = getattr(spark, "sparkContext", None)
+        if context is None:
+            return "unavailable", "unavailable"
+        java_ver = str(getattr(context, "javaVersion", lambda: "unavailable")())
+        version_info = getattr(getattr(context, "_jsc", None), "version", None)
+        scala_ver = str(version_info() if callable(version_info) else version_info or "unavailable")
+        return java_ver, scala_ver
+    except Exception:
+        return "unavailable", "unavailable"
 
 
 def _write_seed_result(result_dir: Path, record: dict[str, Any]) -> None:

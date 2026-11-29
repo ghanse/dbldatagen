@@ -106,7 +106,8 @@ def run_remote_fidelity(
     )
     return records, {
         "fidelity_backend": BACKEND_DATABRICKS,
-        "compute": "serverless",
+        "compute": remote["compute"],
+        "cloud": remote.get("cloud"),
         "run_id": run_id,
         "cluster_count": len(cells),
         "cluster_minutes": cluster_minutes_from_run(run),
@@ -114,11 +115,9 @@ def run_remote_fidelity(
         "environment_version": remote.get("environment_version"),
         "node_type_id": remote["node_type_id"],
         "max_concurrent_clusters": remote["max_concurrent_clusters"],
+        "catalog": remote["catalog"],
+        "schema": remote["schema"],
         "runs_volume": runs_root(remote, experiment_id),
-        "note": (
-            "FEVM workspace accepts serverless job environments only; classic Job Compute "
-            "clusters (i3.xlarge / SPOT) are rejected. Wave cap still limits concurrent tasks."
-        ),
     }
 
 
@@ -350,10 +349,14 @@ def _representative_profiles(
 def _empty_cost(remote: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "fidelity_backend": BACKEND_DATABRICKS,
+        "compute": remote["compute"],
+        "cloud": remote.get("cloud"),
         "run_id": None,
         "cluster_count": 0,
         "cluster_minutes": 0.0,
         "spark_version": remote["spark_version"],
         "node_type_id": remote["node_type_id"],
         "max_concurrent_clusters": remote["max_concurrent_clusters"],
+        "catalog": remote["catalog"],
+        "schema": remote["schema"],
     }

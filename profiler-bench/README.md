@@ -478,23 +478,43 @@ so the evaluator's hard guard rejects them. Tests can explicitly inject a `FakeS
 
 ### Remote fidelity backend (Databricks)
 
-`--fidelity-backend local|databricks` (default `local`) keeps speed on the Mac and optionally scores fidelity on the
-FEVM workspace. With `databricks`, the runner builds profiler and profiler-bench wheels from each role's worktree,
-uploads them to `/Volumes/gh_ws_001_catalog/profiler_bench/wheels/<experiment_id>/<role>/`, and submits one multi-task
-job run (`runs/submit`) with one task per fidelity cell (build × dataset; all K seeds in one Spark session). FEVM is
-**serverless-only** (classic Job Compute / `i3.xlarge` submits are rejected), so each role uses a jobs environment
-(`policy.remote.environment_version`, default `4`) that installs that role's wheels; the preferred classic pins
-(`spark_version=18.x-scala2.13`, `node_type_id=i3.xlarge`, Job Compute `policy_id`, `SPOT_WITH_FALLBACK`) stay in the
-policy for workspaces that allow them. Concurrency is capped at `policy.remote.max_concurrent_clusters` (default
-**24**) by client-side task dependency waves. Synthetic catalog data is regenerated on the cluster; real datasets are
-read from workspace tables and given the same root-entity 3-way split as local, without the 50k subset cap
-(`real_subset.method=none`). Results land under `/Volumes/gh_ws_001_catalog/profiler_bench/runs/<experiment_id>/...`
-and are downloaded into the local experiment dir after identity checks. `run.json` records `fidelity_backend`,
-`remote.compute`, `remote.cluster_count`, and `remote.cluster_minutes`. Schema/volumes are created if absent. Cleanup
-of wheels/results older than N days is **explicit only**:
+`--fidelity-backend local|databricks` (default `local`) keeps speed on the Mac and optionally scores fidelity on a
+configured Databricks workspace. With `databricks`, the runner builds profiler and profiler-bench wheels from each
+role's worktree, uploads them to `/Volumes/<catalog>/<schema>/wheels/<experiment_id>/<role>/`, and submits one
+multi-task job run (`runs/submit`) with one task per fidelity cell (build × dataset; all K seeds in one Spark
+session).
+
+**Workspace selection** is entirely via profile / policy / env — nothing host- or workspace-id-specific is hard-coded:
+
+| Variable / key | Default | Purpose |
+| --- | --- | --- |
+| `PROFILER_BENCH_DATABRICKS_PROFILE` | `DATABRICKS_CONFIG_PROFILE` → `DEFAULT` | CLI profile (`~/.databrickscfg`); unset stale `DATABRICKS_WORKSPACE_ID` |
+| `policy.remote.catalog` / `PROFILER_BENCH_REMOTE_CATALOG` | `main` | UC catalog for schema/volumes |
+| `policy.remote.schema` / `PROFILER_BENCH_REMOTE_SCHEMA` | `profiler_bench` | Schema hosting the volumes |
+| `…WHEELS_VOLUME` / `…RUNS_VOLUME` | `wheels` / `runs` | Volume names under that schema |
+| `policy.remote.compute` / `PROFILER_BENCH_REMOTE_COMPUTE` | `classic` | `classic` or `serverless` |
+| `policy.remote.cloud` / `PROFILER_BENCH_REMOTE_CLOUD` | `azure` | Classic cluster attributes (`azure` → `azure_attributes`, `aws` → `aws_attributes`) |
+| `policy.remote.node_type_id` / `PROFILER_BENCH_REMOTE_NODE_TYPE` | `Standard_E4ds_v5` | Classic single-node type (Azure default; use e.g. `i3.xlarge` on AWS) |
+| `policy.remote.spark_version` | `18.x-scala2.13` | Classic DBR pin |
+| `policy.remote.policy_id` / `PROFILER_BENCH_REMOTE_POLICY_ID` | _(omit)_ | Optional job-compute policy id |
+| `policy.remote.environment_version` | `4` | Serverless jobs environment client version |
+
+- **`classic`**: each cell gets its own single-node job cluster (pinned DBR, configurable node type, spot with
+  fallback, optional `policy_id`), with wheels attached as task libraries.
+- **`serverless`**: each role uses a jobs environment that installs that role's wheels; the task records the
+  **actual** Spark version it ran in the environment identity (the DBR pin is not the runtime).
+
+Concurrency is capped at `policy.remote.max_concurrent_clusters` (default **24**) by client-side task dependency
+waves. Synthetic catalog data is regenerated on the cluster; real datasets are read from workspace tables and given
+the same root-entity 3-way split as local, without the 50k subset cap (`real_subset.method=none`). Results land under
+`/Volumes/<catalog>/<schema>/runs/<experiment_id>/...` and are downloaded into the local experiment dir after
+identity checks. `run.json` records `fidelity_backend`, `remote.compute`, `remote.cluster_count`, and
+`remote.cluster_minutes`. Schema/volumes are created if absent. Cleanup of wheels/results older than N days is
+**explicit only**:
 
 ```bash
-export PROFILER_BENCH_DATABRICKS_PROFILE=fevm-gh-ws-001   # unset stale DATABRICKS_WORKSPACE_ID if needed
+export PROFILER_BENCH_DATABRICKS_PROFILE=<profile>   # unset stale DATABRICKS_WORKSPACE_ID if needed
+export PROFILER_BENCH_REMOTE_CATALOG=<catalog>       # or set policy.remote.catalog
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi run \
   --fidelity-backend databricks --baseline . --candidate . --control \
   --policy profiler-bench/policies/default.json --experiment-id remote-demo --suite synthetic

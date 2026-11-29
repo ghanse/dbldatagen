@@ -1,4 +1,4 @@
-"""Opt-in end-to-end remote fidelity smoke (xs, 1 seed) against the FEVM workspace."""
+"""Opt-in end-to-end remote fidelity smoke (xs, 1 seed) against the configured workspace."""
 
 from __future__ import annotations
 
