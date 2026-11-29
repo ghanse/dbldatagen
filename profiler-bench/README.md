@@ -489,6 +489,7 @@ session).
 | Variable / key | Default | Purpose |
 | --- | --- | --- |
 | `PROFILER_BENCH_DATABRICKS_PROFILE` | `DATABRICKS_CONFIG_PROFILE` → `DEFAULT` | CLI profile (`~/.databrickscfg`); unset stale `DATABRICKS_WORKSPACE_ID` |
+| `PROFILER_BENCH_DATABRICKS_CLI` | `/opt/homebrew/bin/databricks` if present | Databricks CLI v1+ binary for `auth token` (avoids PATH picking `/usr/local/bin/databricks` 0.x) |
 | `policy.remote.catalog` / `PROFILER_BENCH_REMOTE_CATALOG` | `main` | UC catalog for schema/volumes |
 | `policy.remote.schema` / `PROFILER_BENCH_REMOTE_SCHEMA` | `profiler_bench` | Schema hosting the volumes |
 | `…WHEELS_VOLUME` / `…RUNS_VOLUME` | `wheels` / `runs` | Volume names under that schema |

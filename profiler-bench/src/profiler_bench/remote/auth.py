@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,13 @@ from profiler_bench.remote.config import PROFILE_ENV
 
 
 TIMEOUT = 120.0
+CLI_ENV = "PROFILER_BENCH_DATABRICKS_CLI"
+# Prefer the Homebrew CLI (v1.x has `auth login` / `auth token`). The older
+# `/usr/local/bin/databricks` (0.x) does not and must not win via PATH.
+_CLI_CANDIDATES = (
+    "/opt/homebrew/bin/databricks",
+    "/home/linuxbrew/.linuxbrew/bin/databricks",
+)
 
 
 def resolve_host_token() -> tuple[str, str]:
@@ -26,6 +34,26 @@ def resolve_host_token() -> tuple[str, str]:
         return _normalize_host(host), token
     profile = os.environ.get(PROFILE_ENV) or os.environ.get("DATABRICKS_CONFIG_PROFILE") or "DEFAULT"
     return _normalize_host(host or _profile_host(profile)), token or _cli_token(profile)
+
+
+def databricks_cli() -> str:
+    """Returns the Databricks CLI binary path used for `auth token`.
+
+    Order: ``PROFILER_BENCH_DATABRICKS_CLI``, then known Homebrew paths, then ``PATH``.
+    """
+    override = os.environ.get(CLI_ENV)
+    if override:
+        return override
+    for candidate in _CLI_CANDIDATES:
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("databricks")
+    if found:
+        return found
+    raise Unavailable(
+        f"set DATABRICKS_TOKEN, or install the Databricks CLI v1+ "
+        f"(expected one of {_CLI_CANDIDATES}, or `{CLI_ENV}`)"
+    )
 
 
 def _normalize_host(host: str) -> str:
@@ -42,9 +70,13 @@ def _profile_host(profile: str) -> str:
 
 
 def _cli_token(profile: str) -> str:
-    command = ["databricks", "auth", "token", "-p", profile]
+    command = [databricks_cli(), "auth", "token", "-p", profile]
+    # Stale DATABRICKS_WORKSPACE_ID can make auth token fail against the wrong workspace.
+    env = {key: value for key, value in os.environ.items() if key != "DATABRICKS_WORKSPACE_ID"}
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+        result = subprocess.run(
+            command, capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env
+        )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Unavailable(f"set DATABRICKS_TOKEN, or install the databricks CLI ({error})") from error
     if result.returncode != 0:
