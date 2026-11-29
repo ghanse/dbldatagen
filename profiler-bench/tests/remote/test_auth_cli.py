@@ -18,9 +18,7 @@ def test_databricks_cli_prefers_env_override(monkeypatch: pytest.MonkeyPatch, tm
     assert auth.databricks_cli() == str(fake)
 
 
-def test_databricks_cli_prefers_homebrew_over_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_databricks_cli_prefers_homebrew_over_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     homebrew = tmp_path / "opt" / "homebrew" / "bin" / "databricks"
     homebrew.parent.mkdir(parents=True)
     homebrew.write_text("#!/bin/sh\n")

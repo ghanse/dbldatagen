@@ -74,9 +74,7 @@ def _cli_token(profile: str) -> str:
     # Stale DATABRICKS_WORKSPACE_ID can make auth token fail against the wrong workspace.
     env = {key: value for key, value in os.environ.items() if key != "DATABRICKS_WORKSPACE_ID"}
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env
-        )
+        result = subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Unavailable(f"set DATABRICKS_TOKEN, or install the databricks CLI ({error})") from error
     if result.returncode != 0:
