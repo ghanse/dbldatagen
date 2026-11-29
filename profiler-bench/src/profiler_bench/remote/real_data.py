@@ -26,6 +26,7 @@ from profiler_bench.catalog.real import (
     split_report,
 )
 from profiler_bench.catalog.real_datasets import RETAIL_CATALOG
+from profiler_bench.catalog.store import spark_fs_path
 from profiler_bench.remote.config import REMOTE_REAL_SUBSET_CAP, REMOTE_REAL_SUBSET_METHOD
 
 
@@ -121,7 +122,8 @@ def read_export_tables(dataset: RealDataset, spark: SparkSession) -> dict[str, p
     try:
         for spec in dataset.tables:
             target = scratch / spec.name
-            spark.table(spec.source).write.mode("overwrite").parquet(str(target))
+            # file:// so Spark writes the driver-local disk, matching pyarrow's local read.
+            spark.table(spec.source).write.mode("overwrite").parquet(spark_fs_path(target))
             tables[spec.name] = pq.read_table(target)
         return tables
     finally:

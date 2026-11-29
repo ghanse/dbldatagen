@@ -21,11 +21,12 @@ class _FakeWriter:
 
     def parquet(self, path: str) -> None:
         self.parquet_paths.append(path)
+        local = Path(path.removeprefix("file://") if path.startswith("file:") else path)
         table = pa.Table.from_pylist(self._rows)
-        Path(path).mkdir(parents=True, exist_ok=True)
+        local.mkdir(parents=True, exist_ok=True)
         import pyarrow.parquet as pq
 
-        pq.write_table(table, str(Path(path) / "part-0.parquet"))
+        pq.write_table(table, str(local / "part-0.parquet"))
 
 
 class _FakeFrame:
@@ -56,6 +57,14 @@ class _FakeSpark:
         return frame
 
 
+def test_spark_fs_path_uses_file_uri() -> None:
+    from profiler_bench.catalog.store import spark_fs_path
+
+    uri = spark_fs_path("/tmp/rsi-cache/example.parquet")
+    assert uri.startswith("file:")
+    assert "rsi-cache/example.parquet" in uri
+
+
 def test_read_export_tables_writes_parquet_not_toarrow(tmp_path: Path) -> None:
     del tmp_path
     dataset = RealDataset(
@@ -72,4 +81,6 @@ def test_read_export_tables_writes_parquet_not_toarrow(tmp_path: Path) -> None:
     tables = read_export_tables(dataset, spark)  # type: ignore[arg-type]
     assert set(tables) == {"customers"}
     assert tables["customers"].num_rows == 2
-    assert spark.frames["cat.sch.customers"].writer.parquet_paths
+    written = spark.frames["cat.sch.customers"].writer.parquet_paths
+    assert written
+    assert all(path.startswith("file:") for path in written)

@@ -62,6 +62,16 @@ def cache_dir() -> Path:
     return Path(os.environ.get(CACHE_ENV, DEFAULT_CACHE))
 
 
+def spark_fs_path(path: Path | str) -> str:
+    """Returns a Spark path that targets the local filesystem (``file://``), not DBFS.
+
+    On Databricks, a bare absolute path like ``/tmp/...`` is resolved as ``dbfs:/tmp/...``,
+    so catalog parquet written with pyarrow on the local disk becomes unreadable via
+    ``spark.read.parquet("/tmp/...")``. ``Path.resolve().as_uri()`` yields ``file:///...``.
+    """
+    return Path(path).resolve().as_uri()
+
+
 def get(name: str) -> Dataset:
     """Returns the catalog entry called `name`.
 
@@ -212,4 +222,6 @@ def load(
     if session is None:
         raise RuntimeError("load needs a SparkSession")
     instance = materialize(name, tier, seed, check_hash=check_hash, sample_seed=sample_seed)
-    return {t.name: session.read.parquet(str(instance.table_path(t.name))) for t in instance.manifest.tables}
+    return {
+        t.name: session.read.parquet(spark_fs_path(instance.table_path(t.name))) for t in instance.manifest.tables
+    }
