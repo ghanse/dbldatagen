@@ -82,7 +82,15 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
     spark = SparkSession.builder.getOrCreate()
     _configure_remote_spark(spark)
     reported = _reported_environment(spark, cell)
-    with tempfile.TemporaryDirectory(prefix="rsi-remote-cache-") as tmp:
+    # Prefer driver-local disk over ephemeral NFS /tmp so pyarrow + Spark file:// agree
+    # and fcntl ceiling locks do not stall.
+    local_root = Path(os.environ.get("PROFILER_BENCH_REMOTE_TMP", "/local_disk0/rsi-remote"))
+    try:
+        local_root.mkdir(parents=True, exist_ok=True)
+        tmp_context = tempfile.TemporaryDirectory(prefix="rsi-remote-cache-", dir=str(local_root))
+    except OSError:
+        tmp_context = tempfile.TemporaryDirectory(prefix="rsi-remote-cache-")
+    with tmp_context as tmp:
         cache_dir = Path(tmp) / "cache"
         real_root = Path(tmp) / "real"
         cache_dir.mkdir()
@@ -99,6 +107,8 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
         conf_snapshot = _safe_snapshot_spark_conf(spark)
         records: list[dict[str, Any]] = []
         seeds = [int(seed) for seed in cell["seeds"]]
+        result_dir = Path(str(cell["result_dir"]))
+        result_dir.mkdir(parents=True, exist_ok=True)
         for index, seed in enumerate(seeds):
             record = score_one_seed(
                 role=str(cell["role"]),
@@ -123,6 +133,13 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
             }
             record["real_subset"] = {"cap": REMOTE_REAL_SUBSET_CAP, "method": REMOTE_REAL_SUBSET_METHOD}
             records.append(record)
+            # Write each seed immediately so a mid-cell timeout still leaves partial evidence.
+            _write_seed_result(result_dir, record)
+            print(
+                f"profiler-bench-fidelity-task seed done role={cell.get('role')} "
+                f"dataset={cell.get('dataset')} seed={seed} ok={record.get('ok')}",
+                flush=True,
+            )
             if index + 1 < len(seeds) and conf_snapshot is not None:
                 _reset_remote_spark_between_seeds(spark, conf_snapshot)
         return records, reported
@@ -165,24 +182,22 @@ def _reset_remote_spark_between_seeds(spark: object, conf_snapshot: dict[str, st
 
 
 def _configure_remote_spark(spark: object) -> None:
-    """Applies remote-safe Spark conf: UTC + disable Arrow collects that hang on DBR jobs."""
+    """Applies remote-safe Spark conf (UTC). Local catalog I/O uses ``file://`` paths.
+
+    UC export reads avoid ``DataFrame.toArrow()`` (see ``real_data.read_export_tables``);
+    Arrow pyspark conversion stays enabled for local parquet collects so tier-s scoring
+    does not crawl.
+    """
     conf = getattr(spark, "conf", None)
     if conf is None:
         return
     setter = getattr(conf, "set", None)
     if setter is None:
         return
-    setter("spark.sql.session.timeZone", "UTC")
-    # Arrow pyspark conversion uses SocketAuthServer; on classic job clusters that path
-    # has hung for hours mid-collect. Fall back to non-Arrow pandas conversion.
-    for key, value in (
-        ("spark.sql.execution.arrow.pyspark.enabled", "false"),
-        ("spark.sql.execution.arrow.pyspark.fallback.enabled", "true"),
-    ):
-        try:
-            setter(key, value)
-        except Exception:
-            pass
+    try:
+        setter("spark.sql.session.timeZone", "UTC")
+    except Exception:
+        pass
 
 
 def _safe_snapshot_spark_conf(spark: object) -> dict[str, str] | None:
