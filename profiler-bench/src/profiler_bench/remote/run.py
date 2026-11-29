@@ -118,8 +118,14 @@ def run_remote_fidelity(
         "cluster_count": len(cells),
         "cluster_minutes": cluster_minutes_from_run(run),
         "spark_version": remote["spark_version"],
+        "spark_version_label": (
+            PINNED_SPARK_VERSION_LABEL
+            if remote["spark_version"] == PINNED_SPARK_VERSION
+            else remote["spark_version"]
+        ),
         "environment_version": remote.get("environment_version"),
         "node_type_id": remote["node_type_id"],
+        "policy_id": remote.get("policy_id") or None,
         "max_concurrent_clusters": remote["max_concurrent_clusters"],
         "catalog": remote["catalog"],
         "schema": remote["schema"],
@@ -361,7 +367,13 @@ def _empty_cost(remote: Mapping[str, Any]) -> dict[str, Any]:
         "cluster_count": 0,
         "cluster_minutes": 0.0,
         "spark_version": remote["spark_version"],
+        "spark_version_label": (
+            PINNED_SPARK_VERSION_LABEL
+            if remote["spark_version"] == PINNED_SPARK_VERSION
+            else remote["spark_version"]
+        ),
         "node_type_id": remote["node_type_id"],
+        "policy_id": remote.get("policy_id") or None,
         "max_concurrent_clusters": remote["max_concurrent_clusters"],
         "catalog": remote["catalog"],
         "schema": remote["schema"],
