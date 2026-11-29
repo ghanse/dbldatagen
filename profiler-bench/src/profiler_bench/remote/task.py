@@ -129,25 +129,29 @@ def _run_cell(cell: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any
 
 
 def _reported_environment(spark: object, cell: dict[str, Any]) -> dict[str, Any]:
+    """Collects environment identity without using JVM-only Spark APIs.
+
+    Serverless job environments use Spark Connect, which rejects `sparkContext` / JVM access.
+    """
     remote = dict(cell.get("remote") or {})
-    sc = spark.sparkContext  # type: ignore[attr-defined]
-    java = "missing"
+    spark_ver = "missing"
     try:
-        jvm = getattr(sc, "_jvm", None)
-        java = str(jvm.System.getProperty("java.version")) if jvm is not None else "missing"
+        spark_ver = str(getattr(spark, "version", None) or "missing")
     except Exception:
-        java = "missing"
+        spark_ver = "missing"
     reported = {
         "python": platform.python_version(),
-        "java": java,
-        "scala": getattr(sc, "version", "missing"),
-        "spark": getattr(sc, "version", "missing"),
+        "java": "spark-connect",
+        "scala": "spark-connect",
+        "spark": spark_ver,
         "spark_version_pin": remote.get("spark_version"),
+        "compute": remote.get("compute", "serverless"),
+        "environment_version": remote.get("environment_version"),
         **package_versions(),
     }
     return remote_fidelity_environment(
         spark_version=str(remote.get("spark_version") or ""),
-        node_type_id=str(remote.get("node_type_id") or ""),
+        node_type_id=str(remote.get("node_type_id") or "serverless"),
         spark_conf={"spark.sql.session.timeZone": "UTC"},
         reported=reported,
     )
