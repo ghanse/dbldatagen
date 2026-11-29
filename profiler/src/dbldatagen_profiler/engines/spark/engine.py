@@ -65,6 +65,11 @@ _INTEGER_BITS: dict[type[T.DataType], int] = {T.ByteType: 7, T.ShortType: 15, T.
 # inverse relative-error bound; 10,000 therefore targets 1e-4 rank error.
 _QUANTILE_GRID = (0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
 _TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
+# Numeric columns get a denser percentile grid so piecewise-linear reconstruction keeps
+# mixture modes, heavy tails, and wide dynamic ranges. It is thinned per column to k rows
+# per interval; the sketch is the same, so this costs no extra job.
+_NUMERIC_QUANTILE_STEPS = 100
+_NUMERIC_QUANTILE_GRID = tuple(step / _NUMERIC_QUANTILE_STEPS for step in range(_NUMERIC_QUANTILE_STEPS + 1))
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
 
@@ -404,7 +409,9 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
                 F.max(column).alias(f"{prefix}_max"),
                 F.avg(approximate).alias(f"{prefix}_mean"),
                 F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
-                F.percentile_approx(column, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
+                F.percentile_approx(column, list(_NUMERIC_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(
+                    f"{prefix}_quantiles"
+                ),
             ]
         )
     elif isinstance(data_type, _string_types()):
@@ -572,7 +579,7 @@ def _numeric_stats(
 ) -> NumericStats:
     include_extremes = privacy.extremes != ValueTreatment.SUPPRESSED
     histogram = _histogram(values.get(f"{prefix}_value_counts"), data_type, privacy)
-    raw_quantiles = None if histogram else _supported_quantiles(values, prefix, privacy)
+    raw_quantiles = None if histogram else _supported_numeric_quantiles(values, prefix, privacy)
     if not _exact_quantile_types(raw_quantiles, data_type):
         raw_quantiles = None
     return NumericStats(
@@ -641,6 +648,26 @@ def _supported_quantiles(
         return None
     pairs = zip(_QUANTILE_GRID, raw, strict=True)
     return [(q, value) for q, value in pairs if q not in _TAIL_QUANTILES or support * min(q, 1 - q) >= k]
+
+
+def _supported_numeric_quantiles(
+    values: Mapping[str, Any], prefix: str, privacy: PrivacyPolicy
+) -> list[tuple[float, Any]] | None:
+    """Returns (q, value) pairs from the dense numeric grid, thinned so every interval holds k rows.
+
+    Knots are kept every `stride` grid steps, where `stride` is the fewest steps that cover
+    `min_value_count` non-null rows; a short last interval is merged into the one before it.
+    """
+    raw = values.get(f"{prefix}_quantiles")
+    support = values.get(f"{prefix}_non_null")
+    k = privacy.min_value_count
+    if not isinstance(raw, list) or not isinstance(support, int) or support < k * QUANTILE_INTERVALS:
+        return None
+    stride = -(-k * _NUMERIC_QUANTILE_STEPS // support)
+    steps = list(range(0, _NUMERIC_QUANTILE_STEPS, stride))
+    if _NUMERIC_QUANTILE_STEPS - steps[-1] < stride:
+        steps.pop()
+    return [(_NUMERIC_QUANTILE_GRID[step], raw[step]) for step in [*steps, _NUMERIC_QUANTILE_STEPS]]
 
 
 def _exact_quantile_types(pairs: list[tuple[float, Any]] | None, data_type: T.DataType) -> bool:
