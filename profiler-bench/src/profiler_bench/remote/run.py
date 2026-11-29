@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from profiler_bench.remote.client import DatabricksClient, assert_wave_concurrency, default_client
-from profiler_bench.remote.config import BACKEND_DATABRICKS, remote_section, runs_root
+from profiler_bench.remote.config import (
+    BACKEND_DATABRICKS,
+    PINNED_SPARK_VERSION,
+    PINNED_SPARK_VERSION_LABEL,
+    remote_section,
+    runs_root,
+)
 from profiler_bench.remote.jobs import (
     build_cell_task,
     cluster_minutes_from_run,

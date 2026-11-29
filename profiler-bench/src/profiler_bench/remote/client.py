@@ -49,6 +49,16 @@ class DatabricksClient(Protocol):
     def get_run_output(self, run_id: str) -> dict[str, Any]:
         """Returns the jobs/runs/get-output payload for a task run id."""
 
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Performs a workspace JSON REST call (used for UC catalog/table probes)."""
+
 
 @dataclass
 class RestDatabricksClient:
@@ -112,6 +122,16 @@ class RestDatabricksClient:
 
     def get_run_output(self, run_id: str) -> dict[str, Any]:
         return self._json("GET", "/api/2.1/jobs/runs/get-output", params={"run_id": str(run_id)})
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return self._json(method, path, body=dict(body) if body is not None else None, params=params)
 
     def _ensure_schema(self, catalog: str, schema: str) -> None:
         try:
@@ -319,6 +339,17 @@ class FakeDatabricksClient:
 
     def get_run_output(self, run_id: str) -> dict[str, Any]:
         return {"metadata": self.get_run(run_id), "logs": "", "error": None}
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        del method, path, body, params
+        return {}
 
     def complete(self, run_id: str, *, result_state: str = "SUCCESS") -> None:
         """Marks a previously submitted run terminated (for polling tests)."""

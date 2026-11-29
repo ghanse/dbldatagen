@@ -135,7 +135,7 @@ class _ProbeClient:
     def __init__(self, missing: set[str]) -> None:
         self.missing = missing
 
-    def _json(self, method: str, path: str, **_kwargs: object) -> dict[str, Any]:
+    def request_json(self, method: str, path: str, **_kwargs: object) -> dict[str, Any]:
         del method
         for name in self.missing:
             if path.endswith(f"/{name}") or path.endswith(f"/{name}".replace(".", "/")) or name in path:

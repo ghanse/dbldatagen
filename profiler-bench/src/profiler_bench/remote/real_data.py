@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import pyarrow as pa
 from pyspark.sql import SparkSession
@@ -24,6 +24,18 @@ from profiler_bench.catalog.real import (
 )
 from profiler_bench.catalog.real_datasets import RETAIL_CATALOG
 from profiler_bench.remote.config import REMOTE_REAL_SUBSET_CAP, REMOTE_REAL_SUBSET_METHOD
+
+
+class _ProbeClient(Protocol):
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Mapping[str, Any] | None = None,
+        params: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Performs a workspace JSON REST call."""
 
 
 def source_catalog_schema(source: str) -> tuple[str, str, str]:
@@ -48,7 +60,7 @@ def _probe_failure(kind: str, name: str, error: BaseException) -> str:
     return f"Unavailable: {kind} {name!r} is not readable in this workspace ({error})"
 
 
-def workspace_skip_reason(dataset: RealDataset, client: Any) -> str | None:
+def workspace_skip_reason(dataset: RealDataset, client: _ProbeClient) -> str | None:
     """Returns a skip reason when `dataset` sources are missing in the workspace, else None.
 
     Used so remote suite runs report datasets like ``simulated_retail`` as unavailable when the
@@ -76,7 +88,7 @@ def filter_remote_real_datasets(
     reports: Mapping[str, Any],
     *,
     datasets: Mapping[str, RealDataset],
-    client: Any,
+    client: _ProbeClient,
 ) -> tuple[list[str], dict[str, str], dict[str, Any]]:
     """Drops ready datasets whose workspace sources are missing; reasons go into `skipped`."""
     kept: list[str] = []
