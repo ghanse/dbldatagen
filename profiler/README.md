@@ -183,6 +183,13 @@ The Spark profiler emits numeric and temporal quantiles on the fixed grid
 Quantiles require at least six times `privacy.min_value_count` (k) non-null values, one k-sized support interval per
 core grid step. A tail point `q` also needs k rows beyond it (`non_null * min(q, 1 - q) >= k`); otherwise it is dropped.
 
+Spark merges `percentile_approx` sketches from executors in task-completion order, so a distributed sketch can
+differ between runs. To keep profiles repeatable, quantiles for every column with at most 10,000,000 non-null values
+(`_DETERMINISTIC_QUANTILE_MAX_VALUES`) come from one extra aggregate per table (or nested level) over the input
+coalesced to a single partition. Given the same input partitions, repeated runs give byte-identical quantiles.
+Columns above the threshold share one distributed aggregate; their quantiles stay within sketch accuracy but may
+vary slightly from run to run.
+
 Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles, from one extra grouped Spark
 job per table (or nested level: all sibling fields of a struct/map share that job). Each bin starts as one value and
 merges with its upper neighbour until it holds at least k rows. When `privacy.extremes` is `suppressed`, the outer

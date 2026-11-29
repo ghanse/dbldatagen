@@ -123,6 +123,54 @@ def test_default_chunks_produce_byte_identical_profiles_across_runs(spark: Spark
     assert normalized[0].model_dump_json() == normalized[1].model_dump_json()
 
 
+def test_repartitioned_input_produces_byte_identical_profiles_across_runs(spark: SparkSession) -> None:
+    frame = (
+        spark.range(60_000)
+        .selectExpr(
+            "(4611686018427387904 + (id * 2654435761) % 1000000007 * 1000)::BIGINT AS amount",
+            "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+            "SIN(id) * 1e9 AS score",
+            "TIMESTAMP_MICROS(946684800000000 + (id * 7919) % 100000 * 1000001) AS seen_at",
+        )
+        .repartition(8)
+    )
+
+    profiles = [
+        profile_dataframe("repartitioned", frame, detect_pii=False).model_copy(
+            update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}
+        )
+        for _ in range(2)
+    ]
+
+    assert profiles[0].tables[0].columns[0].numeric is not None
+    assert profiles[0].tables[0].columns[0].numeric.quantiles is not None
+    assert profiles[0].model_dump_json() == profiles[1].model_dump_json()
+
+
+def test_quantiles_coalesce_to_one_partition_up_to_the_value_threshold(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = spark.range(100).selectExpr("id AS dense", "IF(id < 40, id, NULL) AS sparse").repartition(4)
+    columns = [(f"c{index}", frame[field.name], field.dataType) for index, field in enumerate(frame.schema.fields)]
+    values = spark_engine._collect_column_aggregates(frame)
+    calls: list[tuple[int, list[str]]] = []
+    collect = spark_engine._collect_aggregate
+
+    def recording_collect(df: DataFrame, expressions: list[Column]) -> dict[str, object]:
+        result = collect(df, expressions)
+        calls.append((df.rdd.getNumPartitions(), sorted(result)))
+        return result
+
+    monkeypatch.setattr(spark_engine, "_collect_aggregate", recording_collect)
+
+    split = spark_engine._with_quantiles(frame, columns, dict(values), max_deterministic_values=40)
+    single = spark_engine._with_quantiles(frame, columns, dict(values))
+
+    assert calls == [(1, ["c1_quantiles"]), (4, ["c0_quantiles"]), (1, ["c0_quantiles", "c1_quantiles"])]
+    assert split["c0_quantiles"] == single["c0_quantiles"]
+    assert split["c1_quantiles"] == single["c1_quantiles"]
+
+
 def test_chunked_aggregate_merge_order_follows_schema(spark: SparkSession) -> None:
     frame = spark.range(20).selectExpr("id AS z", "id + 1 AS a", "id + 2 AS m")
 
@@ -322,10 +370,11 @@ def test_pearson_dependencies_use_a_separate_aggregate(spark: SparkSession, monk
 
     profile_dataframe("separate", frame, detect_pii=False)
 
-    assert len(calls) == 2
+    assert len(calls) == 3
     assert all("p0_" not in expression for expression in calls[0])
-    assert len(calls[1]) == 2
-    assert all("p0_" in expression for expression in calls[1])
+    assert all("_quantiles" in expression for expression in calls[1])
+    assert len(calls[2]) == 2
+    assert all("p0_" in expression for expression in calls[2])
 
 
 def test_pearson_dependencies_skip_near_deterministic_and_key_like_pairs(spark: SparkSession) -> None:

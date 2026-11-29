@@ -68,6 +68,11 @@ _TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
 
+# Spark merges percentile_approx partial sketches in task-completion order, so a distributed
+# sketch can vary between runs. Columns with at most this many non-null values are sketched in
+# one task over the input coalesced to a single partition, which reads rows in partition order.
+_DETERMINISTIC_QUANTILE_MAX_VALUES = 10_000_000
+
 # Pearson pairs are selected in increasing schema-index distance, then by the
 # left index. This puts adjacent columns first and caps wide-table aggregate
 # growth deterministically instead of constructing every possible pair.
@@ -165,10 +170,9 @@ def _profile_table(
                 ),
             ]
         )
-    values = _with_value_counts(
-        df,
-        [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(df.schema.fields)],
-        _collect_column_aggregates(df, aggregate_columns_per_chunk),
+    top_level = [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(df.schema.fields)]
+    values = _with_quantiles(
+        df, top_level, _with_value_counts(df, top_level, _collect_column_aggregates(df, aggregate_columns_per_chunk))
     )
     if pearson_expressions:
         values.update(_collect_aggregate(df, pearson_expressions))
@@ -404,7 +408,6 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
                 F.max(column).alias(f"{prefix}_max"),
                 F.avg(approximate).alias(f"{prefix}_mean"),
                 F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
-                F.percentile_approx(column, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
             ]
         )
     elif isinstance(data_type, _string_types()):
@@ -421,9 +424,6 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
             [
                 _temporal_extreme_literal(F.min(column), data_type).alias(f"{prefix}_min"),
                 _temporal_extreme_literal(F.max(column), data_type).alias(f"{prefix}_max"),
-                F.percentile_approx(
-                    _temporal_quantile_key(column, data_type), list(_QUANTILE_GRID), _QUANTILE_ACCURACY
-                ).alias(f"{prefix}_quantiles"),
             ]
         )
     elif isinstance(data_type, T.BooleanType):
@@ -518,11 +518,8 @@ def _profile_nested_fields(
     expressions: list[Column] = [F.count(F.lit(1)).alias("__row_count")]
     for index, (field, column) in enumerate(children):
         expressions.extend(_aggregate_expressions(column, field.dataType, index))
-    values = _with_value_counts(
-        df,
-        [(f"c{index}", column, field.dataType) for index, (field, column) in enumerate(children)],
-        _collect_aggregate(df, expressions),
-    )
+    columns = [(f"c{index}", column, field.dataType) for index, (field, column) in enumerate(children)]
+    values = _with_quantiles(df, columns, _with_value_counts(df, columns, _collect_aggregate(df, expressions)))
     row_count = int(values["__row_count"])
     return [
         _column_from_aggregate(
@@ -544,6 +541,38 @@ def _collect_aggregate(df: DataFrame, expressions: list[Column]) -> dict[str, An
     if row is None:
         raise RuntimeError("Spark aggregate returned no row")
     return row.asDict()
+
+
+def _with_quantiles(
+    df: DataFrame,
+    columns: list[tuple[str, Column, T.DataType]],
+    values: dict[str, Any],
+    max_deterministic_values: int = _DETERMINISTIC_QUANTILE_MAX_VALUES,
+) -> dict[str, Any]:
+    """Adds quantile sketches for numeric and temporal columns with at least one non-null value.
+
+    Columns with at most ``max_deterministic_values`` non-null values share one aggregate over ``df``
+    coalesced to a single partition, so repeated runs over the same input give identical quantiles.
+    Larger columns share one distributed aggregate whose quantiles may vary within sketch accuracy.
+    """
+    eligible = [
+        (prefix, column, data_type)
+        for prefix, column, data_type in columns
+        if isinstance(data_type, (*_NUMERIC_TYPES, *_temporal_types())) and values[f"{prefix}_non_null"]
+    ]
+    for frame, deterministic in ((df.coalesce(1), True), (df, False)):
+        expressions = [
+            F.percentile_approx(
+                _temporal_quantile_key(column, data_type) if isinstance(data_type, _temporal_types()) else column,
+                list(_QUANTILE_GRID),
+                _QUANTILE_ACCURACY,
+            ).alias(f"{prefix}_quantiles")
+            for prefix, column, data_type in eligible
+            if (values[f"{prefix}_non_null"] <= max_deterministic_values) == deterministic
+        ]
+        if expressions:
+            values.update(_collect_aggregate(frame, expressions))
+    return values
 
 
 def _with_value_counts(
