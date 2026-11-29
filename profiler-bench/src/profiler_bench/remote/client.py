@@ -241,7 +241,9 @@ class RestDatabricksClient:
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")
             if error.code in (401, 403):
-                raise Unavailable(f"{self.host} rejected the credentials (HTTP {error.code})") from error
+                raise Unavailable(
+                    f"{self.host} rejected the request (HTTP {error.code}): {detail}"
+                ) from error
             if error.code == 429 or error.code >= 500:
                 raise Unavailable(f"{self.host} is unavailable (HTTP {error.code}): {detail}") from error
             raise Unavailable(
