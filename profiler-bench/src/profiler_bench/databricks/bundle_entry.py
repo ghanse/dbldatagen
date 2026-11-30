@@ -17,6 +17,8 @@ from pathlib import Path
 
 
 TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
+INSTALLED_ROLE_ENV = "PROFILER_BENCH_INSTALLED_ROLE"
+INSTALLED_PROFILER_SHA_ENV = "PROFILER_BENCH_INSTALLED_PROFILER_SHA256"
 TASK_ROOT = Path("/local_disk0/profiler-bench-task-envs")
 TASK_PACKAGE_PREFIXES = ("profiler_bench", "dbldatagen_profiler")
 
@@ -36,12 +38,12 @@ def _argument(argv: list[str], name: str) -> str:
     return str(getattr(known, name.removeprefix("--").replace("-", "_")))
 
 
-def _profiler_wheel(argv: list[str]) -> tuple[str, str]:
+def _profiler_wheel(argv: list[str]) -> tuple[str, str, str]:
     command = argv[0] if argv else ""
     if command == "run-fidelity-cell":
         role = _argument(argv, "--cell").split("|", 1)[0]
         prefix = "baseline" if role == "baseline" else "candidate"
-        return _argument(argv, f"--{prefix}-profiler-wheel"), _argument(
+        return role, _argument(argv, f"--{prefix}-profiler-wheel"), _argument(
             argv, f"--{prefix}-profiler-wheel-sha256"
         )
     if command == "run-speed-position":
@@ -53,8 +55,10 @@ def _profiler_wheel(argv: list[str]) -> tuple[str, str]:
             else ("candidate", "baseline")
         )
         role = order[position]
-        return _argument(argv, f"--{role}-profiler-wheel"), _argument(argv, f"--{role}-profiler-wheel-sha256")
-    return _argument(argv, "--profiler-wheel"), _argument(argv, "--profiler-wheel-sha256")
+        return role, _argument(argv, f"--{role}-profiler-wheel"), _argument(
+            argv, f"--{role}-profiler-wheel-sha256"
+        )
+    return "profiler", _argument(argv, "--profiler-wheel"), _argument(argv, "--profiler-wheel-sha256")
 
 
 def _activate(wheels: list[tuple[str, str]]) -> tuple[Path, Path]:
@@ -107,9 +111,11 @@ def main(argv: list[str] | None = None) -> int:
     effective = list(sys.argv[1:] if argv is None else argv)
     harness_wheel = _argument(effective, "--harness-wheel")
     harness_sha = _argument(effective, "--harness-wheel-sha256")
-    profiler_wheel, profiler_sha = _profiler_wheel(effective)
+    profiler_role, profiler_wheel, profiler_sha = _profiler_wheel(effective)
     task_root, environment = _activate([(harness_wheel, harness_sha), (profiler_wheel, profiler_sha)])
     try:
+        os.environ[INSTALLED_ROLE_ENV] = profiler_role
+        os.environ[INSTALLED_PROFILER_SHA_ENV] = profiler_sha
         _purge_preloaded_task_packages()
         wheel_shim = importlib.import_module("profiler_bench.databricks.bundle_entry")
         if not Path(str(wheel_shim.__file__)).resolve().is_relative_to(environment.resolve()):
@@ -122,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         if str(environment) in sys.path:
             sys.path.remove(str(environment))
         os.environ.pop(TASK_SITE_ENV, None)
+        os.environ.pop(INSTALLED_ROLE_ENV, None)
+        os.environ.pop(INSTALLED_PROFILER_SHA_ENV, None)
         shutil.rmtree(task_root, ignore_errors=True)
 
 

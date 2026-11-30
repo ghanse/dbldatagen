@@ -44,6 +44,21 @@ def test_speed_order_is_stable_and_can_reverse() -> None:
     assert orders == {("baseline", "candidate"), ("candidate", "baseline")}
 
 
+def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    args = SimpleNamespace(
+        command="run-speed-position",
+        baseline_profiler_wheel="baseline.whl",
+        baseline_profiler_wheel_sha256="a" * 64,
+        candidate_profiler_wheel="candidate.whl",
+        candidate_profiler_wheel_sha256="b" * 64,
+    )
+    monkeypatch.setenv(task.INSTALLED_ROLE_ENV, "candidate")
+    monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
+
+    with pytest.raises(RuntimeError, match="installed profiler SHA-256 mismatch"):
+        task._installed_profiler_identity(args)
+
+
 class _Conf:
     def __init__(self, values: dict[str, str]) -> None:
         self.values = values

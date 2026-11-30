@@ -26,6 +26,8 @@ import pyarrow.parquet as pq
 
 
 TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
+INSTALLED_ROLE_ENV = "PROFILER_BENCH_INSTALLED_ROLE"
+INSTALLED_PROFILER_SHA_ENV = "PROFILER_BENCH_INSTALLED_PROFILER_SHA256"
 
 
 def _sha256(path: str) -> str:
@@ -107,6 +109,33 @@ def speed_order(experiment_id: str) -> list[str]:
         if int(hashlib.sha256(experiment_id.encode()).hexdigest(), 16) % 2 == 0
         else ["candidate", "baseline"]
     )
+
+
+def _installed_profiler_identity(args: argparse.Namespace) -> tuple[str, str, str]:
+    installed_role = os.environ.get(INSTALLED_ROLE_ENV)
+    installed_sha = os.environ.get(INSTALLED_PROFILER_SHA_ENV)
+    expected_role = "profiler"
+    if args.command == "run-fidelity-cell":
+        expected_role = args.cell.split("|", 1)[0]
+    elif args.command == "run-speed-position":
+        if installed_role not in {"baseline", "candidate"}:
+            raise RuntimeError(f"invalid installed profiler role for speed task: {installed_role!r}")
+        expected_role = installed_role
+    if installed_role != expected_role:
+        raise RuntimeError(f"installed profiler role mismatch: expected={expected_role} actual={installed_role}")
+    profiler_wheel = (
+        args.profiler_wheel
+        if expected_role == "profiler"
+        else getattr(args, f"{expected_role}_profiler_wheel")
+    )
+    expected_sha = (
+        args.profiler_wheel_sha256
+        if expected_role == "profiler"
+        else getattr(args, f"{expected_role}_profiler_wheel_sha256")
+    )
+    if installed_sha != expected_sha:
+        raise RuntimeError(f"installed profiler SHA-256 mismatch: expected={expected_sha} actual={installed_sha}")
+    return expected_role, profiler_wheel, expected_sha
 
 
 def _assert_speed_isolated(spark: Any) -> None:
@@ -687,24 +716,7 @@ def _initialize(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(effective_argv)
-    if args.command == "run-fidelity-cell":
-        args.role, _, _ = args.cell.split("|", 2)
-    elif args.command == "run-speed-position":
-        args.role = speed_order(args.experiment_id)[int(args.position)]
-    profiler_wheel = (
-        args.profiler_wheel
-        if args.command not in {"run-fidelity-cell", "run-speed-position"}
-        else (args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel)
-    )
-    profiler_wheel_sha256 = (
-        args.profiler_wheel_sha256
-        if args.command not in {"run-fidelity-cell", "run-speed-position"}
-        else (
-            args.baseline_profiler_wheel_sha256
-            if args.role == "baseline"
-            else args.candidate_profiler_wheel_sha256
-        )
-    )
+    args.role, profiler_wheel, profiler_wheel_sha256 = _installed_profiler_identity(args)
     args.profiler_wheel = profiler_wheel
     task_environment = None
     if not os.environ.get(TASK_SITE_ENV):
