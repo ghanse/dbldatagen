@@ -210,10 +210,13 @@ Spark merges executor partial results in task-completion order. For floating-poi
 sketches the order changes the result, so distributed moments and quantiles can differ between runs. To keep profiles
 repeatable, every column with at most 10,000,000 non-null values (`_DETERMINISTIC_MAX_VALUES`) gets its mean, standard
 deviation, quantiles, length mean and standard deviation, and boolean true fraction from one extra aggregate per
-table (or nested level) over the input coalesced to a single partition. Pearson pairs whose columns are both under the
-threshold share that aggregate. Given the same input partitions, repeated runs give byte-identical profiles. Columns and
-pairs above the threshold share one distributed aggregate; their moments and quantiles may vary slightly from run to
-run. Counts, distinct counts, min, max, and histograms are exact and stay in the distributed aggregates.
+table (or nested level). That aggregate runs in one task: the input (after any explode) is coalesced to a single
+partition and sorted by the aggregated values, because row order inside a partition read from a shuffle is not stable
+between runs. Pearson pairs whose columns are both under the threshold share that aggregate. The same rows give
+byte-identical profiles however they are partitioned or ordered; the cost is a single-task sort of up to 10,000,000
+rows per table and nested level. Columns and pairs above the threshold share one distributed aggregate; their moments
+and quantiles may vary slightly from run to run. Counts, distinct counts, min, max, and histograms are exact and stay
+in the distributed aggregates.
 
 Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles, from one extra grouped Spark
 job per table (or nested level: all sibling fields of a struct/map share that job). Each bin starts as one value and

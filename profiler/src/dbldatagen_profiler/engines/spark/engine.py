@@ -185,12 +185,13 @@ def _profile_table(
         _collect_order_sensitive_aggregates(
             df,
             [
-                (support[index], _order_sensitive_expressions(df[field.name], field.dataType, index))
+                (support[index], *_order_sensitive_expressions(df[field.name], field.dataType, index))
                 for index, field in enumerate(fields)
             ]
             + [
                 (
                     max(support[df.columns.index(left_name)], support[df.columns.index(right_name)]),
+                    [left, right],
                     _pearson_expressions(left, right, pair_index),
                 )
                 for pair_index, (left_name, right_name, left, right) in enumerate(pairs)
@@ -733,30 +734,33 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
     return expressions
 
 
-def _order_sensitive_expressions(column: Column, data_type: T.DataType, index: int) -> list[Column]:
-    """Returns a column's aggregates whose results depend on the order Spark merges partial results."""
+def _order_sensitive_expressions(
+    column: Column, data_type: T.DataType, index: int
+) -> tuple[list[Column], list[Column]]:
+    """Returns a column's order-sensitive aggregates and the orderable inputs they are computed from."""
     prefix = f"c{index}"
     if isinstance(data_type, _NUMERIC_TYPES):
         approximate = column.cast("double")
-        return [
+        return [column], [
             F.avg(approximate).alias(f"{prefix}_mean"),
             F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
             F.percentile_approx(column, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
         ]
     if isinstance(data_type, _string_types()):
-        return [F.avg(F.length(column)).alias(f"{prefix}_length_mean")]
+        length = F.length(column)
+        return [length], [F.avg(length).alias(f"{prefix}_length_mean")]
     if isinstance(data_type, _temporal_types()):
-        return [
-            F.percentile_approx(
-                _temporal_quantile_key(column, data_type), list(_QUANTILE_GRID), _QUANTILE_ACCURACY
-            ).alias(f"{prefix}_quantiles")
-        ]
+        key = _temporal_quantile_key(column, data_type)
+        return [key], [F.percentile_approx(key, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles")]
     if isinstance(data_type, T.BooleanType):
-        return [F.avg(column.cast("double")).alias(f"{prefix}_true_fraction")]
+        return [column], [F.avg(column.cast("double")).alias(f"{prefix}_true_fraction")]
     if isinstance(data_type, (T.ArrayType, T.MapType)):
         length = F.size(column)
-        return [F.avg(length).alias(f"{prefix}_length_mean"), F.stddev_samp(length).alias(f"{prefix}_length_stddev")]
-    return []
+        return [length], [
+            F.avg(length).alias(f"{prefix}_length_mean"),
+            F.stddev_samp(length).alias(f"{prefix}_length_stddev"),
+        ]
+    return [], []
 
 
 def _column_from_aggregate(
@@ -845,7 +849,7 @@ def _profile_nested_fields(
         _collect_order_sensitive_aggregates(
             df,
             [
-                (values[f"c{index}_non_null"], _order_sensitive_expressions(column, field.dataType, index))
+                (values[f"c{index}_non_null"], *_order_sensitive_expressions(column, field.dataType, index))
                 for index, (field, column) in enumerate(children)
             ],
         )
@@ -875,25 +879,26 @@ def _collect_aggregate(df: DataFrame, expressions: list[Column]) -> dict[str, An
 
 def _collect_order_sensitive_aggregates(
     df: DataFrame,
-    groups: list[tuple[int, list[Column]]],
+    groups: list[tuple[int, list[Column], list[Column]]],
     max_deterministic_values: int = _DETERMINISTIC_MAX_VALUES,
 ) -> dict[str, Any]:
-    """Collects order-sensitive aggregate groups, each tagged with its non-null support.
+    """Collects order-sensitive aggregate groups, each given as (non-null support, inputs, aggregates).
 
-    Groups with support at most ``max_deterministic_values`` share one aggregate over ``df`` coalesced
-    to a single partition, so repeated runs over the same input give identical results. Larger groups
-    share one distributed aggregate whose floating-point moments and quantiles may vary slightly.
+    Groups with support at most ``max_deterministic_values`` share one aggregate over ``df`` coalesced to
+    a single partition and sorted by every group's inputs. Rows tied on all inputs feed identical values,
+    so the results depend only on the rows, not on how upstream shuffles ordered them. Larger groups share
+    one distributed aggregate whose floating-point moments and quantiles may vary slightly between runs.
     """
+    small = [group for group in groups if group[0] <= max_deterministic_values]
+    large = [group for group in groups if group[0] > max_deterministic_values]
     values: dict[str, Any] = {}
-    for frame, deterministic in ((df.coalesce(1), True), (df, False)):
-        expressions = [
-            expression
-            for support, group in groups
-            if (support <= max_deterministic_values) == deterministic
-            for expression in group
-        ]
-        if expressions:
-            values.update(_collect_aggregate(frame, expressions))
+    if any(aggregates for _, _, aggregates in small):
+        ordered = df.coalesce(1).sortWithinPartitions(*(key for _, keys, _ in small for key in keys))
+        values.update(
+            _collect_aggregate(ordered, [aggregate for _, _, aggregates in small for aggregate in aggregates])
+        )
+    if any(aggregates for _, _, aggregates in large):
+        values.update(_collect_aggregate(df, [aggregate for _, _, aggregates in large for aggregate in aggregates]))
     return values
 
 

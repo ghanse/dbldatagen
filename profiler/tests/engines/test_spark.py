@@ -7,6 +7,7 @@ from decimal import Decimal
 import jsonschema
 import pytest
 from pyspark.sql import Column, DataFrame, Row, SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
@@ -150,12 +151,60 @@ def test_repartitioned_input_produces_byte_identical_profiles_across_runs(spark:
     assert profiles[0].model_dump_json() == profiles[1].model_dump_json()
 
 
+def _row_orders(frame: DataFrame, column: str) -> list[DataFrame]:
+    return [
+        frame,
+        frame.repartition(16),
+        frame.orderBy(F.desc(column)).coalesce(3),
+        frame.repartition(5).orderBy(column),
+    ]
+
+
+def test_profiles_do_not_depend_on_input_row_order(spark: SparkSession) -> None:
+    frame = spark.range(20_000).selectExpr(
+        "SIN(id) * 1e9 AS score",
+        "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+        "REPEAT('x', CAST(id % 9 AS INT)) AS label",
+        "id % 3 = 0 AS flagged",
+        "TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> COS(id + x) * 1e6) AS readings",
+        "MAP('a', SIN(id) * 1e3) AS tags",
+        "NAMED_STRUCT('weight', TAN(id) * 1e3) AS detail",
+    )
+
+    profiles = [
+        profile_dataframe("ordered", variant, detect_pii=False)
+        .model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)})
+        .model_dump_json()
+        for variant in _row_orders(frame, "score")
+    ]
+
+    assert all(profile == profiles[0] for profile in profiles)
+
+
+def test_nested_moments_do_not_depend_on_exploded_row_order(spark: SparkSession) -> None:
+    exploded = (
+        spark.range(20_000)
+        .selectExpr("TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> SIN(id * 7 + x) * 1e6) AS readings")
+        .select(F.explode("readings").alias(spark_engine._VALUE))
+    )
+    field = T.StructField("element", T.DoubleType(), False)
+
+    profiles = [
+        spark_engine._profile_nested_fields(variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy())
+        for variant in _row_orders(exploded, spark_engine._VALUE)
+    ]
+
+    assert profiles[0][0].numeric is not None
+    assert profiles[0][0].numeric.stddev is not None
+    assert all(profile == profiles[0] for profile in profiles)
+
+
 def test_order_sensitive_aggregates_coalesce_to_one_partition_up_to_the_value_threshold(
     spark: SparkSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     frame = spark.range(100).selectExpr("id AS dense", "IF(id < 40, id, NULL) AS sparse").repartition(4)
     groups = [
-        (support, spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
+        (support, *spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
         for index, (name, support) in enumerate((("dense", 100), ("sparse", 40)))
     ]
     calls: list[tuple[bool, list[str]]] = []
