@@ -11,6 +11,7 @@ import pytest
 
 from profiler_bench.databricks import bundle_entry, task
 from profiler_bench.databricks.task import _shared_profile_root, _verify_wheel_hashes, speed_order
+from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys
 
 
 def _digest(path: Path) -> str:
@@ -57,6 +58,31 @@ def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pyt
 
     with pytest.raises(RuntimeError, match="installed profiler SHA-256 mismatch"):
         task._installed_profiler_identity(args)
+
+
+def test_bundle_speed_handoff_preserves_full_fidelity_sample_count() -> None:
+    args = SimpleNamespace(seeds="", fidelity_seeds="0,1,2,3,4")
+    fidelity_seed_count = task._fidelity_seed_count(args)
+    run = {
+        "datasets": ["edge"],
+        "fidelity_tier": "s",
+        "speed_tiers": ["s"],
+        "speed_samples_effective": {"s": 2},
+        "policy": {"fidelity_seeds": fidelity_seed_count},
+    }
+    expected = expected_sample_keys(run)
+    speed = [
+        {"kind": "speed", "role": role, "dataset": "edge", "tier": "s", "sample_index": index, "ok": True}
+        for role in ("baseline", "candidate")
+        for index in range(2)
+    ]
+    fidelity = [
+        {"kind": "fidelity", "role": role, "dataset": "edge", "tier": "s", "seed": seed, "ok": True}
+        for role in ("baseline", "candidate")
+        for seed in range(5)
+    ]
+
+    assert _sample_completeness(speed, fidelity, expected).status == "pass"
 
 
 class _Conf:
@@ -114,6 +140,24 @@ def test_speed_isolation_rejects_interactive_spark_job(monkeypatch: pytest.Monke
 
     with pytest.raises(RuntimeError, match="interactive Spark commands"):
         task._assert_speed_isolated(_spark(active_jobs=[7]))
+
+
+def test_current_run_id_uses_dbutils_java_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    class JavaLong:
+        def __str__(self) -> str:
+            return "42"
+
+    current_run = SimpleNamespace(isDefined=lambda: True, get=lambda: JavaLong())
+    context = SimpleNamespace(currentRunId=lambda: current_run)
+    notebook = SimpleNamespace(getContext=lambda: context)
+    dbutils_api = SimpleNamespace(notebook=lambda: notebook)
+    entry_point = SimpleNamespace(getDbutils=lambda: dbutils_api)
+    dbutils = SimpleNamespace(notebook=SimpleNamespace(entry_point=entry_point))
+    shell = SimpleNamespace(user_ns={"dbutils": dbutils})
+    monkeypatch.setitem(sys.modules, "IPython", SimpleNamespace(get_ipython=lambda: shell))
+    spark = SimpleNamespace(conf=_Conf({}))
+
+    assert task._current_run_id(spark) == (42, "dbutils.currentRunId")
 
 
 def test_shim_self_check_rejects_changed_bundle_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

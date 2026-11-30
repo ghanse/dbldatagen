@@ -185,7 +185,7 @@ def _current_run_id(spark: Any) -> tuple[int, str]:
         run_id = context.currentRunId()
         if not run_id.isDefined():
             raise RuntimeError("Databricks task context has no current run id") from None
-        return int(run_id.get()), "dbutils.currentRunId"
+        return int(str(run_id.get())), "dbutils.currentRunId"
 
 
 def _cluster_spec(spark: Any) -> dict[str, Any]:
@@ -214,6 +214,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     run.add_argument("--tier", required=True)
     run.add_argument("--seeds", required=True)
+    run.add_argument("--fidelity-seeds", default=None)
     fidelity = sub.add_parser("run-fidelity-cell")
     fidelity.add_argument("--cell", required=True)
     fidelity.add_argument("--experiment-id", required=True)
@@ -247,6 +248,7 @@ def _parser() -> argparse.ArgumentParser:
     speed.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     speed.add_argument("--tier", required=True)
     speed.add_argument("--seeds", required=True)
+    speed.add_argument("--fidelity-seeds", required=True)
     initialize = sub.add_parser("initialize")
     initialize.add_argument("--experiment-id", required=True)
     initialize.add_argument("--profiler-wheel", required=True)
@@ -285,6 +287,11 @@ def _datasets(suite: str, selected: str) -> list[str]:
     if unknown:
         raise ValueError(f"datasets outside suite {suite}: {unknown}")
     return requested
+
+
+def _fidelity_seed_count(args: argparse.Namespace) -> int:
+    configured = args.fidelity_seeds if args.fidelity_seeds is not None else args.seeds
+    return len([seed for seed in configured.split(",") if seed != ""])
 
 
 def _profile(
@@ -430,7 +437,7 @@ def _run_build(args: argparse.Namespace) -> int:
     policy.pop("spark", None)
     policy["fidelity_tier"] = args.tier
     seeds = [int(seed) for seed in args.seeds.split(",") if seed != ""]
-    policy["fidelity_seeds"] = len(seeds)
+    policy["fidelity_seeds"] = _fidelity_seed_count(args)
     datasets = _datasets(args.suite, args.datasets)
     from profiler_bench.catalog import REAL_DATASETS
 
@@ -525,6 +532,7 @@ def _run_build(args: argparse.Namespace) -> int:
                 "fidelity_tier": args.tier,
                 "speed_tiers": [args.tier],
                 "speed_samples_effective": {args.tier: speed_n},
+                "fidelity_seeds": policy["fidelity_seeds"],
                 "policy": policy,
                 "proposal_type": args.proposal_type,
                 "environment": environment,

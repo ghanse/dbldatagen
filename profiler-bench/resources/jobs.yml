@@ -104,6 +104,7 @@ resources:
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
               - --seeds=
+              - --fidelity-seeds={{job.parameters.seeds}}
         - task_key: speed_second
           depends_on: [{task_key: speed_first}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
@@ -125,6 +126,7 @@ resources:
               - --suite={{job.parameters.suite}}
               - --tier={{job.parameters.tier}}
               - --seeds=
+              - --fidelity-seeds={{job.parameters.seeds}}
         - task_key: evaluate
           depends_on: [{task_key: speed_second}]
           existing_cluster_id: ${resources.clusters.profiler_cluster.id}
