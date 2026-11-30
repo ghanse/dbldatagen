@@ -175,17 +175,21 @@ def score_privacy(
         if category in VALUE_LEAK_CATEGORIES
     }
     risks = _pattern_risks(profile, config, sensitive)
-    leaks = _profile_leaks(profile, manifest, real, risks, seed, config)
+    safe = _k_safe_top_values(profile, manifest, real)
+    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
     violations = _k_violations(profile, real, risks, seed, config, sensitive)
     structural = _structural_paths(profile.model_dump(mode="json"), real)
-    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural)
-    text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found)
+    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural, safe)
+    excused = leaks.get(EXCUSED, 0.0) + profile_hits.get(EXCUSED, 0.0)
+    text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found, safe)
     if text_hits:
         leaks = {**leaks, "sensitive_value_in_profile_text": text_hits}
         violations = {**violations, "sensitive_value_in_profile_text": text_hits}
     if profile_hits:
         leaks = {**leaks, **profile_hits}
         violations = {**violations, **profile_hits}
+    if excused:
+        leaks = {**leaks, EXCUSED: excused}
     unexpected = _unexpected_profile_strings(profile, real)
     if unexpected:
         leaks = {**leaks, **unexpected}
@@ -213,6 +217,7 @@ def score_privacy(
 
 
 COPY_CHECKS = ("copy_rate_excess", "partial_copy_rate_excess", "dcr_ratio")
+EXCUSED = "excused_cross_column_collisions"
 
 
 def _status(checks: Sequence[GuardCheck], *, real_dataset: bool) -> Literal["pass", "fail", "unmeasured"]:
@@ -225,8 +230,11 @@ def _status(checks: Sequence[GuardCheck], *, real_dataset: bool) -> Literal["pas
 
 
 def _hits(detail: Mapping[str, float]) -> float:
-    """Returns the number of hits: counters only, since `<reason>:<path>` keys locate hits a counter already holds."""
-    return float(sum(value for key, value in detail.items() if ":" not in key))
+    """Returns the number of hits: counters only, since `<reason>:<path>` keys locate hits a counter already holds.
+
+    `EXCUSED` counts collisions that are not hits.
+    """
+    return float(sum(value for key, value in detail.items() if ":" not in key and key != EXCUSED))
 
 
 def shuffled_columns(frame: DataFrame, seed: int, salt: str = "") -> DataFrame:
@@ -668,26 +676,73 @@ def _closest(encoder: stats.Encoder, reference: pd.DataFrame, rows: pd.DataFrame
     return closest
 
 
-def _profile_strings(profile: Profile) -> set[str]:
+def _profile_strings(profile: Profile, skip: frozenset[str] = frozenset()) -> set[str]:
+    """Returns every string and key of the profile JSON and every regex literal, leaving out strings at `skip` paths."""
     found: set[str] = set()
 
-    def walk(node: object) -> None:
+    def walk(node: object, path: str) -> None:
         if isinstance(node, str):
-            found.add(node)
+            if path not in skip:
+                found.add(node)
         elif isinstance(node, dict):
             for key, value in node.items():
                 found.add(str(key))
-                walk(value)
+                walk(value, f"{path}.{key}")
         elif isinstance(node, list):
-            for value in node:
-                walk(value)
+            for index, value in enumerate(node):
+                walk(value, f"{path}[{index}]")
 
-    walk(profile.model_dump(mode="json"))
+    walk(profile.model_dump(mode="json"), "$")
     for table in profile.tables:
         for column in _profile_columns(table.columns):
             for pattern in (column.string.patterns or []) if column.string else []:
                 found.update(regex.literals(pattern.regex))
     return found
+
+
+def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, DataFrame]) -> dict[str, str]:
+    """Returns the lowercased `top_values` literals that a sensitive value may equal, by JSON path.
+
+    A literal qualifies when its column is not sensitive (no manifest privacy class, in no quasi-identifier set, and
+    no profile semantic) and it occurs in at least `privacy.min_value_count` real rows of that column. Such a literal
+    is a published categorical value of another column, so a sensitive value equal to it gives nothing away.
+    """
+    k = profile.privacy.min_value_count
+    tables = {t.name: t for t in manifest.tables}
+    safe: dict[str, str] = {}
+    for table_index, table in enumerate(profile.tables):
+        if table.name not in real:
+            continue
+        truth = tables.get(table.name)
+        covered = (
+            set(sensitive_columns(truth)) | {c for qi in quasi_identifier_sets(truth) for c in qi} if truth else set()
+        )
+        prefixes = {
+            id(column): prefix for prefix, column in _indexed_columns(table.columns, f"$.tables[{table_index}].columns")
+        }
+        for path, values, column in _literal_columns(real[table.name], table.columns):
+            if not (column.string and column.string.top_values) or path in covered or column.semantic is not None:
+                continue
+            literals = [v.value for v in column.string.top_values]
+            counts = {
+                r["v"]: r["count"]
+                for r in values.selectExpr("CAST(v AS STRING) AS v")
+                .where(F.col("v").isin(literals))
+                .groupBy("v")
+                .count()
+                .collect()
+            }
+            for index, literal in enumerate(literals):
+                if counts.get(literal, 0) >= k:
+                    safe[f"{prefixes[id(column)]}.string.top_values[{index}].value"] = literal.lower()
+    return safe
+
+
+def _indexed_columns(columns: Sequence[ColumnProfile], prefix: str) -> Iterator[tuple[str, ColumnProfile]]:
+    for index, column in enumerate(columns):
+        path = f"{prefix}[{index}]"
+        yield path, column
+        yield from _indexed_columns(column.children or [], f"{path}.children")
 
 
 def _profile_columns(columns: Sequence[ColumnProfile]) -> Iterator[ColumnProfile]:
@@ -865,15 +920,54 @@ def _profile_string_list(data: object) -> list[str]:
     return found
 
 
-def _scan_blobs(data: object, skip: frozenset[str] = frozenset()) -> list[str]:
-    """Returns the text blobs searched for sensitive values: each string, each decoded string, and concatenations.
+@dataclass(frozen=True)
+class _ProfileText:
+    """Non-structural profile strings in document order, case-folded with backslashes stripped.
 
-    Strings at the JSON paths in `skip` (structural text, see `_structural_paths`) are left out.
+    Each form pairs the strings with their concatenation: `raw` as written, `decoded` after percent-decoding and
+    unicode-unescaping (the concatenation is decoded whole).
     """
-    strings = [raw for path, raw in _string_entries(data) if path not in skip]
-    decoded = [_decode_profile_text(s) for s in strings]
-    blobs = [*strings, *decoded, "".join(strings), "".join(decoded)]
-    return [blob.casefold().replace("\\", "") for blob in blobs]
+
+    paths: tuple[str, ...]
+    forms: tuple[tuple[tuple[str, ...], str], ...]
+
+
+def _fold(text: str) -> str:
+    return text.casefold().replace("\\", "")
+
+
+def _profile_text(data: object, skip: frozenset[str] = frozenset()) -> _ProfileText:
+    """Returns the profile text searched for sensitive values, leaving out strings at `skip` paths (structural text,
+    see `_structural_paths`)."""
+    entries = [(path, raw) for path, raw in _string_entries(data) if path not in skip]
+    strings = [raw for _, raw in entries]
+    raw = tuple(_fold(s) for s in strings)
+    decoded = tuple(_fold(_decode_profile_text(s)) for s in strings)
+    return _ProfileText(
+        paths=tuple(path for path, _ in entries),
+        forms=((raw, "".join(raw)), (decoded, _fold(_decode_profile_text("".join(strings))))),
+    )
+
+
+def _in_profile_text(value: str, text: _ProfileText, safe: Mapping[str, str]) -> bool:
+    """Returns whether `value` occurs in the profile text other than as a whole k-safe literal at its `safe` path.
+
+    That is: inside any other string, or in a concatenation more often than the whole literals account for, which
+    means it spans adjacent strings. Without `safe` paths this is plain containment in any string or concatenation.
+    """
+    if not value:
+        return False
+    whole = {i for i, path in enumerate(text.paths) if safe.get(path) == value}
+    for strings, joined in text.forms:
+        literals = 0
+        for i, string in enumerate(strings):
+            if value in string:
+                if i not in whole or string != value:
+                    return True
+                literals += 1
+        if value in joined and len(re.findall(f"(?={re.escape(value)})", joined)) > literals:
+            return True
+    return False
 
 
 _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
@@ -1311,16 +1405,19 @@ def _sensitive_values_in_profile_text(
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
     found: frozenset[str] = frozenset(),
+    safe: Mapping[str, str] | None = None,
 ) -> float:
     """Returns how many sampled sensitive values appear in the profile's string blobs.
 
     Searches each non-structural string alone and the concatenation of those strings in document order, after
     case-folding and backslash stripping, and again after percent-decoding and unicode-unescaping. Values shorter than
-    `privacy.min_literal_len` are ignored, and so are values in `found`, which the full scan already counted.
+    `privacy.min_literal_len` are ignored, and so are values in `found`, which the full scan already counted. A value
+    found only as whole k-safe literals at their `safe` paths is not counted (see `_in_profile_text`).
     """
     if not real:
         return 0.0
-    blobs = _scan_blobs(profile.model_dump(mode="json"), structural)
+    text = _profile_text(profile.model_dump(mode="json"), structural)
+    safe = safe or {}
     min_len = config.privacy.min_literal_len
     cap = config.sampling.privacy_rows
     hits = 0
@@ -1340,7 +1437,7 @@ def _sensitive_values_in_profile_text(
                 if key in seen or value.lower() in found:
                     continue
                 seen.add(key)
-                if any(key in blob for blob in blobs):
+                if _in_profile_text(key, text, safe):
                     hits += 1
     return float(hits)
 
@@ -1537,6 +1634,7 @@ def _sensitive_values_in_profile(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
+    safe: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], frozenset[str]]:
     """Checks every sensitive value (all rows) against the profile candidate set and small-language branches.
 
@@ -1547,9 +1645,16 @@ def _sensitive_values_in_profile(
     smaller than max(k, `privacy.min_regex_language`), fail with `sensitive_value_in_profile` naming the sensitive
     column, JSON path, and (for language hits) branch index — never the value. Language counts are computed once per
     distinct `(branch, length)` under the shared regex work budget; exhaustion fails conservatively.
+
+    A value whose only hits are whole k-safe literals at `safe` paths is a cross-column collision with a published
+    categorical value: those hits are counted under `EXCUSED` instead (see `_k_safe_top_values`), and the value is
+    left out of the returned set so no other scan skips it. Such a value still fails at `$` when it also spans
+    adjacent profile strings (see `_in_profile_text`).
     """
     if not real:
         return {}, frozenset()
+    safe = safe or {}
+    text = _profile_text(profile.model_dump(mode="json"), structural)
     candidates = _build_candidate_set(profile, risks, config, structural)
     found: set[str] = set()
     detail: dict[str, float] = {}
@@ -1582,9 +1687,15 @@ def _sensitive_values_in_profile(
                 )
             )
             hits = _candidate_substring_hits(values, session, exacts, texts, factors, min_len)
-            found.update(hits)
-            for json_path in sorted(set().union(*hits.values())):
+            collided = {v for v, paths in hits.items() if all(safe.get(p) == v for p in paths)}
+            leaked = (set(hits) - collided) | {v for v in collided if _in_profile_text(v, text, safe)}
+            found.update(leaked)
+            flagged = {p for v in leaked for p in hits[v] if safe.get(p) != v} | ({"$"} if leaked & collided else set())
+            for json_path in sorted(flagged):
                 _record_profile_hit(detail, f"sensitive_value_in_profile:{column}:{json_path}")
+            excused = set().union(*hits.values()) - flagged
+            if excused:
+                detail[EXCUSED] = detail.get(EXCUSED, 0.0) + len(excused)
             pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
             _language_size_hits(
                 pairs,
@@ -1660,18 +1771,21 @@ def _profile_leaks(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     seed: int,
     config: MetricsConfig,
+    safe: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     """Counts sensitive real values the profile gives away, per column.
 
     A value leaks when it equals a string of the profile JSON, when any alternation branch of a non-structural profile
     regex fully matches it and that branch has fewer than max(k, `privacy.min_regex_language`) strings of length at
     most min(len(value), `privacy.max_regex_length`), or when it contains a rare required literal of such a branch.
+    A value equal only to strings at `safe` paths (see `_k_safe_top_values`) is counted under `EXCUSED` instead.
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
     limit = max(float(k), limits.min_regex_language)
     cap = config.sampling.privacy_rows
     strings = sorted(_profile_strings(profile))
+    outside = _profile_strings(profile, frozenset(safe or {}))
     if not real:
         return {}
     session = next(iter(real.values())).sparkSession
@@ -1681,6 +1795,7 @@ def _profile_leaks(
     cache: dict[tuple[str, int], int | regex._BudgetExceeded] = {}
     budget_hits = 0
     leaks: dict[str, float] = {}
+    excused = 0
     for table in manifest.tables:
         if table.name not in real:
             continue
@@ -1691,6 +1806,8 @@ def _profile_leaks(
             rows = real[table.name].selectExpr(f"CAST({expr} AS STRING) AS v").dropna()
             values = rows.distinct()
             exact = {r["v"] for r in values.join(candidates, F.col("c") == F.col("v"), "left_semi").collect()}
+            excused += len(exact - outside)
+            exact &= outside
             sample = _sample_values(values, cap, seed)
             matched: set[str] = set()
             for value in sample:
@@ -1716,7 +1833,7 @@ def _profile_leaks(
             leaks[f"{table.name}.{path}"] = float(len(exact | matched | contained))
     if budget_hits:
         leaks["regex_budget_exceeded"] = float(budget_hits)
-    return leaks
+    return {**leaks, **({EXCUSED: float(excused)} if excused else {})}
 
 
 def _k_violations(
@@ -1828,7 +1945,7 @@ def _parents_in_conditioning_cell(
 
 
 def _conditioning_label(relationship: Relationship, index: int | None = None) -> str:
-    base = f"{relationship.child_table}{list(relationship.child_columns)}->" f"{relationship.parent_table}.conditioning"
+    base = f"{relationship.child_table}{list(relationship.child_columns)}->{relationship.parent_table}.conditioning"
     return base if index is None else f"{base}[{index}]"
 
 
