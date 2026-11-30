@@ -43,6 +43,16 @@ def test_missing_experiment_is_available(monkeypatch: pytest.MonkeyPatch) -> Non
     client.ensure_new_experiment("new-run")
 
 
+def test_missing_volume_directory_is_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        client.subprocess,
+        "run",
+        lambda *_args, **_kwargs: CompletedProcess([], 1, stdout="", stderr="Error: no such directory: /Volumes/run"),
+    )
+
+    client.ensure_new_experiment("new-run")
+
+
 def test_experiment_check_propagates_cli_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         client.subprocess,

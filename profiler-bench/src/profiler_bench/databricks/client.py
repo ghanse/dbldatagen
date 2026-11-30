@@ -77,7 +77,8 @@ def ensure_new_experiment(experiment_id: str) -> None:
     if completed.returncode == 0:
         raise FileExistsError(f"experiment already exists: {experiment_id}")
     message = f"{completed.stdout}\n{completed.stderr}".lower()
-    if "does not exist" not in message and "not found" not in message:
+    missing_markers = ("does not exist", "not found", "no such directory")
+    if not any(marker in message for marker in missing_markers):
         raise RuntimeError(f"failed to check experiment path: {completed.stderr.strip() or completed.stdout.strip()}")
 
 
