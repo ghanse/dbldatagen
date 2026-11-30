@@ -457,8 +457,10 @@ def test_real_spark_session_reuse_matches_fresh_score_json(tmp_path: Path, spark
     assert len(baseline_reused) == 3 and len(baseline_fresh) == 3
     assert all(record["ok"] for record in baseline_reused)
     assert all(record["ok"] for record in baseline_fresh)
-    assert json.dumps(baseline_reused, sort_keys=True, separators=(",", ":")) == json.dumps(
-        baseline_fresh, sort_keys=True, separators=(",", ":")
+    reused_scores = [{key: value for key, value in record.items() if key != "timings"} for record in baseline_reused]
+    fresh_scores = [{key: value for key, value in record.items() if key != "timings"} for record in baseline_fresh]
+    assert json.dumps(reused_scores, sort_keys=True, separators=(",", ":")) == json.dumps(
+        fresh_scores, sort_keys=True, separators=(",", ":")
     )
 
 
