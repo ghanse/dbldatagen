@@ -75,8 +75,9 @@ _HISTOGRAM_MAX_DISTINCT = 64
 
 # Spark merges floating-point partial sums and percentile_approx sketches in task-completion
 # order, so distributed moments and quantiles can vary between runs. Columns with at most this
-# many non-null values get them from one task over the input coalesced to a single partition.
-_DETERMINISTIC_MAX_VALUES = 10_000_000
+# many non-null values get them from one task over the input coalesced to a single partition and
+# sorted; the cap bounds that single-task sort's time and memory on wide tables.
+_DETERMINISTIC_MAX_VALUES = 1_000_000
 
 # Pearson pairs are selected in increasing schema-index distance, then by the
 # left index. This puts adjacent columns first and caps wide-table aggregate

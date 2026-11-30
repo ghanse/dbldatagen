@@ -203,10 +203,13 @@ def test_order_sensitive_aggregates_coalesce_to_one_partition_up_to_the_value_th
     spark: SparkSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     frame = spark.range(100).selectExpr("id AS dense", "IF(id < 40, id, NULL) AS sparse").repartition(4)
-    groups = [
-        (support, *spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
-        for index, (name, support) in enumerate((("dense", 100), ("sparse", 40)))
-    ]
+
+    def groups(dense: int, sparse: int) -> list[tuple[int, list[Column], list[Column]]]:
+        return [
+            (support, *spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
+            for index, (name, support) in enumerate((("dense", dense), ("sparse", sparse)))
+        ]
+
     calls: list[tuple[bool, list[str]]] = []
     collect = spark_engine._collect_aggregate
 
@@ -217,13 +220,17 @@ def test_order_sensitive_aggregates_coalesce_to_one_partition_up_to_the_value_th
 
     monkeypatch.setattr(spark_engine, "_collect_aggregate", recording_collect)
 
-    split = spark_engine._collect_order_sensitive_aggregates(frame, groups, max_deterministic_values=40)
-    single = spark_engine._collect_order_sensitive_aggregates(frame, groups)
+    split = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40), max_deterministic_values=40)
+    single = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40))
+    spark_engine._collect_order_sensitive_aggregates(frame, groups(1_000_001, 1_000_000))
 
+    assert spark_engine._DETERMINISTIC_MAX_VALUES == 1_000_000
     assert calls == [
         (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
         (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
         (True, ["c0_mean", "c0_quantiles", "c0_stddev", "c1_mean", "c1_quantiles", "c1_stddev"]),
+        (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
+        (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
     ]
     assert split.keys() == single.keys()
     for key, value in split.items():
