@@ -198,7 +198,9 @@ def test_nested_moments_do_not_depend_on_exploded_row_order(spark: SparkSession)
     field = T.StructField("element", T.DoubleType(), False)
 
     profiles = [
-        spark_engine._profile_nested_fields(variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy())
+        spark_engine._profile_nested_fields(
+            variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy(), emit_string_values=True
+        )
         for variant in _row_orders(exploded, spark_engine._VALUE)
     ]
 
