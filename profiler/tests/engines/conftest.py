@@ -13,7 +13,12 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.fixture(scope="session")
 def spark() -> Iterator[SparkSession]:
-    """Provides a session-scoped local Spark session."""
+    """Provides the active Spark session, or a local session that is stopped afterwards."""
+    active = SparkSession.getActiveSession()
+    if active is not None:
+        active.conf.set("spark.sql.session.timeZone", "UTC")
+        yield active
+        return
     session = (
         SparkSession.builder.master("local[2]")
         .appName("dbldatagen_profiler_test")
