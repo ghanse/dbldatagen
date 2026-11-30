@@ -90,7 +90,8 @@ def _activate(wheels: list[tuple[str, str]]) -> tuple[Path, Path]:
 
 
 def _verify_shim(wheel_shim_file: str) -> None:
-    if _sha256(__file__) != _sha256(wheel_shim_file):
+    executed_shim_file = _verify_shim.__code__.co_filename
+    if _sha256(executed_shim_file) != _sha256(wheel_shim_file):
         raise RuntimeError("bundle shim differs from the immutable harness wheel")
 
 
