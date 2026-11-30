@@ -68,10 +68,10 @@ _TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
 
-# Spark merges percentile_approx partial sketches in task-completion order, so a distributed
-# sketch can vary between runs. Columns with at most this many non-null values are sketched in
-# one task over the input coalesced to a single partition, which reads rows in partition order.
-_DETERMINISTIC_QUANTILE_MAX_VALUES = 10_000_000
+# Spark merges floating-point partial sums and percentile_approx sketches in task-completion
+# order, so distributed moments and quantiles can vary between runs. Columns with at most this
+# many non-null values get them from one task over the input coalesced to a single partition.
+_DETERMINISTIC_MAX_VALUES = 10_000_000
 
 # Pearson pairs are selected in increasing schema-index distance, then by the
 # left index. This puts adjacent columns first and caps wide-table aggregate
@@ -156,26 +156,29 @@ def _profile_table(
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
-    pearson_expressions: list[Column] = []
-    for pair_index, (_, _, left, right) in enumerate(pairs):
-        paired = left.isNotNull() & right.isNotNull()
-        paired_left = F.when(paired, left)
-        paired_right = F.when(paired, right)
-        denominator = F.stddev_samp(paired_left) * F.stddev_samp(paired_right)
-        pearson_expressions.extend(
-            [
-                F.count(F.when(paired, 1)).alias(f"p{pair_index}_support"),
-                F.when(denominator != 0, F.covar_samp(paired_left, paired_right) / denominator).alias(
-                    f"p{pair_index}_correlation"
-                ),
-            ]
-        )
-    top_level = [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(df.schema.fields)]
-    values = _with_quantiles(
-        df, top_level, _with_value_counts(df, top_level, _collect_column_aggregates(df, aggregate_columns_per_chunk))
+    fields = df.schema.fields
+    values = _with_value_counts(
+        df,
+        [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(fields)],
+        _collect_column_aggregates(df, aggregate_columns_per_chunk),
     )
-    if pearson_expressions:
-        values.update(_collect_aggregate(df, pearson_expressions))
+    support = [values[f"c{index}_non_null"] for index in range(len(fields))]
+    values.update(
+        _collect_order_sensitive_aggregates(
+            df,
+            [
+                (support[index], _order_sensitive_expressions(df[field.name], field.dataType, index))
+                for index, field in enumerate(fields)
+            ]
+            + [
+                (
+                    max(support[df.columns.index(left_name)], support[df.columns.index(right_name)]),
+                    _pearson_expressions(left, right, pair_index),
+                )
+                for pair_index, (left_name, right_name, left, right) in enumerate(pairs)
+            ],
+        )
+    )
     row_count = int(values["__row_count"])
     columns = [
         _column_from_aggregate(field, values, index, row_count, privacy, nested=False, df=df)
@@ -254,6 +257,19 @@ def _key_like_name(name: str) -> bool:
     """Returns whether a top-level column name conventionally denotes a key."""
     normalized = name.casefold()
     return normalized in {"id", "key"} or normalized.endswith(("_id", "_key"))
+
+
+def _pearson_expressions(left: Column, right: Column, pair_index: int) -> list[Column]:
+    paired = left.isNotNull() & right.isNotNull()
+    paired_left = F.when(paired, left)
+    paired_right = F.when(paired, right)
+    denominator = F.stddev_samp(paired_left) * F.stddev_samp(paired_right)
+    return [
+        F.count(F.when(paired, 1)).alias(f"p{pair_index}_support"),
+        F.when(denominator != 0, F.covar_samp(paired_left, paired_right) / denominator).alias(
+            f"p{pair_index}_correlation"
+        ),
+    ]
 
 
 def _pearson_value(column: Column, data_type: T.DataType) -> Column:
@@ -401,24 +417,10 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
         F.countDistinct(distinct_value).alias(f"{prefix}_distinct"),
     ]
     if isinstance(data_type, _NUMERIC_TYPES):
-        approximate = column.cast("double")
-        expressions.extend(
-            [
-                F.min(column).alias(f"{prefix}_min"),
-                F.max(column).alias(f"{prefix}_max"),
-                F.avg(approximate).alias(f"{prefix}_mean"),
-                F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
-            ]
-        )
+        expressions.extend([F.min(column).alias(f"{prefix}_min"), F.max(column).alias(f"{prefix}_max")])
     elif isinstance(data_type, _string_types()):
         length = F.length(column)
-        expressions.extend(
-            [
-                F.min(length).alias(f"{prefix}_length_min"),
-                F.max(length).alias(f"{prefix}_length_max"),
-                F.avg(length).alias(f"{prefix}_length_mean"),
-            ]
-        )
+        expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
     elif isinstance(data_type, _temporal_types()):
         expressions.extend(
             [
@@ -426,19 +428,36 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
                 _temporal_extreme_literal(F.max(column), data_type).alias(f"{prefix}_max"),
             ]
         )
-    elif isinstance(data_type, T.BooleanType):
-        expressions.append(F.avg(column.cast("double")).alias(f"{prefix}_true_fraction"))
     elif isinstance(data_type, (T.ArrayType, T.MapType)):
         length = F.size(column)
-        expressions.extend(
-            [
-                F.min(length).alias(f"{prefix}_length_min"),
-                F.max(length).alias(f"{prefix}_length_max"),
-                F.avg(length).alias(f"{prefix}_length_mean"),
-                F.stddev_samp(length).alias(f"{prefix}_length_stddev"),
-            ]
-        )
+        expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
     return expressions
+
+
+def _order_sensitive_expressions(column: Column, data_type: T.DataType, index: int) -> list[Column]:
+    """Returns a column's aggregates whose results depend on the order Spark merges partial results."""
+    prefix = f"c{index}"
+    if isinstance(data_type, _NUMERIC_TYPES):
+        approximate = column.cast("double")
+        return [
+            F.avg(approximate).alias(f"{prefix}_mean"),
+            F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
+            F.percentile_approx(column, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
+        ]
+    if isinstance(data_type, _string_types()):
+        return [F.avg(F.length(column)).alias(f"{prefix}_length_mean")]
+    if isinstance(data_type, _temporal_types()):
+        return [
+            F.percentile_approx(
+                _temporal_quantile_key(column, data_type), list(_QUANTILE_GRID), _QUANTILE_ACCURACY
+            ).alias(f"{prefix}_quantiles")
+        ]
+    if isinstance(data_type, T.BooleanType):
+        return [F.avg(column.cast("double")).alias(f"{prefix}_true_fraction")]
+    if isinstance(data_type, (T.ArrayType, T.MapType)):
+        length = F.size(column)
+        return [F.avg(length).alias(f"{prefix}_length_mean"), F.stddev_samp(length).alias(f"{prefix}_length_stddev")]
+    return []
 
 
 def _column_from_aggregate(
@@ -518,8 +537,20 @@ def _profile_nested_fields(
     expressions: list[Column] = [F.count(F.lit(1)).alias("__row_count")]
     for index, (field, column) in enumerate(children):
         expressions.extend(_aggregate_expressions(column, field.dataType, index))
-    columns = [(f"c{index}", column, field.dataType) for index, (field, column) in enumerate(children)]
-    values = _with_quantiles(df, columns, _with_value_counts(df, columns, _collect_aggregate(df, expressions)))
+    values = _with_value_counts(
+        df,
+        [(f"c{index}", column, field.dataType) for index, (field, column) in enumerate(children)],
+        _collect_aggregate(df, expressions),
+    )
+    values.update(
+        _collect_order_sensitive_aggregates(
+            df,
+            [
+                (values[f"c{index}_non_null"], _order_sensitive_expressions(column, field.dataType, index))
+                for index, (field, column) in enumerate(children)
+            ],
+        )
+    )
     row_count = int(values["__row_count"])
     return [
         _column_from_aggregate(
@@ -543,32 +574,24 @@ def _collect_aggregate(df: DataFrame, expressions: list[Column]) -> dict[str, An
     return row.asDict()
 
 
-def _with_quantiles(
+def _collect_order_sensitive_aggregates(
     df: DataFrame,
-    columns: list[tuple[str, Column, T.DataType]],
-    values: dict[str, Any],
-    max_deterministic_values: int = _DETERMINISTIC_QUANTILE_MAX_VALUES,
+    groups: list[tuple[int, list[Column]]],
+    max_deterministic_values: int = _DETERMINISTIC_MAX_VALUES,
 ) -> dict[str, Any]:
-    """Adds quantile sketches for numeric and temporal columns with at least one non-null value.
+    """Collects order-sensitive aggregate groups, each tagged with its non-null support.
 
-    Columns with at most ``max_deterministic_values`` non-null values share one aggregate over ``df``
-    coalesced to a single partition, so repeated runs over the same input give identical quantiles.
-    Larger columns share one distributed aggregate whose quantiles may vary within sketch accuracy.
+    Groups with support at most ``max_deterministic_values`` share one aggregate over ``df`` coalesced
+    to a single partition, so repeated runs over the same input give identical results. Larger groups
+    share one distributed aggregate whose floating-point moments and quantiles may vary slightly.
     """
-    eligible = [
-        (prefix, column, data_type)
-        for prefix, column, data_type in columns
-        if isinstance(data_type, (*_NUMERIC_TYPES, *_temporal_types())) and values[f"{prefix}_non_null"]
-    ]
+    values: dict[str, Any] = {}
     for frame, deterministic in ((df.coalesce(1), True), (df, False)):
         expressions = [
-            F.percentile_approx(
-                _temporal_quantile_key(column, data_type) if isinstance(data_type, _temporal_types()) else column,
-                list(_QUANTILE_GRID),
-                _QUANTILE_ACCURACY,
-            ).alias(f"{prefix}_quantiles")
-            for prefix, column, data_type in eligible
-            if (values[f"{prefix}_non_null"] <= max_deterministic_values) == deterministic
+            expression
+            for support, group in groups
+            if (support <= max_deterministic_values) == deterministic
+            for expression in group
         ]
         if expressions:
             values.update(_collect_aggregate(frame, expressions))
