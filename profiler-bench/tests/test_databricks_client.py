@@ -41,3 +41,14 @@ def test_missing_experiment_is_available(monkeypatch: pytest.MonkeyPatch) -> Non
     )
 
     client.ensure_new_experiment("new-run")
+
+
+def test_experiment_check_propagates_cli_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        client.subprocess,
+        "run",
+        lambda *_args, **_kwargs: CompletedProcess([], 1, stdout="", stderr="authentication failed"),
+    )
+
+    with pytest.raises(RuntimeError, match="authentication failed"):
+        client.ensure_new_experiment("new-run")

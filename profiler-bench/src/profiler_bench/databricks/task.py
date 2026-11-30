@@ -68,14 +68,18 @@ def _verify_task_wheels(profiler_wheel: str, harness_wheel: str) -> None:
         if module_file is None:
             raise RuntimeError(f"{distribution_name} has no module file")
         module_path = Path(module_file).resolve()
+        if not module_path.is_relative_to(environment):
+            raise RuntimeError(
+                f"{distribution_name} escaped task environment {environment}: module={module_path}"
+            )
         distribution = importlib.metadata.distribution(distribution_name)
         distribution_path = Path(distribution.locate_file("")).resolve()
         direct = json.loads(distribution.read_text("direct_url.json") or "{}")
         installed_from = Path(unquote(urlparse(str(direct.get("url", ""))).path)).name
-        if not module_path.is_relative_to(environment) or not distribution_path.is_relative_to(environment):
+        if not distribution_path.is_relative_to(environment):
             raise RuntimeError(
                 f"{distribution_name} escaped task environment {environment}: "
-                f"module={module_path} distribution={distribution_path}"
+                f"distribution={distribution_path}"
             )
         if installed_from != Path(wheel).name:
             raise RuntimeError(f"{distribution_name} came from {installed_from!r}, expected {Path(wheel).name!r}")
@@ -110,7 +114,7 @@ def _assert_speed_isolated(spark: Any) -> None:
     from databricks.sdk import WorkspaceClient
 
     cluster_id = str(spark.conf.get("spark.databricks.clusterUsageTags.clusterId"))
-    current_run_id = int(spark.conf.get("spark.databricks.job.runId"))
+    current_run_id, run_id_source = _current_run_id(spark)
     conflicts: list[int] = []
     for run in WorkspaceClient().jobs.list_runs(active_only=True, expand_tasks=True):
         tasks = run.tasks or []
@@ -126,6 +130,44 @@ def _assert_speed_isolated(spark: Any) -> None:
             conflicts.append(int(run.run_id or 0))
     if conflicts:
         raise RuntimeError(f"speed timing requires exclusive cluster use; active conflicting runs={sorted(conflicts)}")
+    active_spark_jobs = list(spark.sparkContext.statusTracker().getActiveJobIds())
+    if active_spark_jobs:
+        raise RuntimeError(
+            f"speed timing requires no interactive Spark commands; active Spark jobs={active_spark_jobs}"
+        )
+    print(
+        f"phase=speed-isolation cluster_id={cluster_id} current_run_id={current_run_id} "
+        f"run_id_source={run_id_source}",
+        flush=True,
+    )
+
+
+def _current_run_id(spark: Any) -> tuple[int, str]:
+    try:
+        return int(spark.conf.get("spark.databricks.job.runId")), "spark.databricks.job.runId"
+    except Exception:
+        from IPython import get_ipython
+
+        shell = get_ipython()
+        dbutils = shell.user_ns.get("dbutils") if shell is not None else None
+        if dbutils is None:
+            raise RuntimeError("cannot identify the current Databricks job run") from None
+        context = dbutils.notebook.entry_point.getDbutils().notebook().getContext()
+        run_id = context.currentRunId()
+        if not run_id.isDefined():
+            raise RuntimeError("Databricks task context has no current run id") from None
+        return int(run_id.get()), "dbutils.currentRunId"
+
+
+def _cluster_spec(spark: Any) -> dict[str, Any]:
+    tags = "spark.databricks.clusterUsageTags."
+    return {
+        "spark_version": str(spark.conf.get(f"{tags}sparkVersion")),
+        "node_type_id": str(spark.conf.get(f"{tags}clusterNodeType")),
+        "driver_node_type_id": str(spark.conf.get(f"{tags}clusterDriverNodeType")),
+        "worker_count": int(spark.conf.get(f"{tags}clusterWorkers")),
+        "spark.sql.shuffle.partitions": spark.conf.get("spark.sql.shuffle.partitions"),
+    }
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -176,6 +218,12 @@ def _parser() -> argparse.ArgumentParser:
     speed.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     speed.add_argument("--tier", required=True)
     speed.add_argument("--seeds", required=True)
+    initialize = sub.add_parser("initialize")
+    initialize.add_argument("--experiment-id", required=True)
+    initialize.add_argument("--profiler-wheel", required=True)
+    initialize.add_argument("--profiler-wheel-sha256", required=True)
+    initialize.add_argument("--harness-wheel", required=True)
+    initialize.add_argument("--harness-wheel-sha256", required=True)
     return parser
 
 
@@ -319,15 +367,15 @@ def _real_cache_path(dataset: str, tier: str, harness_hash: str) -> Path:
     from profiler_bench.databricks.io import REAL_CACHE_ROOT
 
     spec = REAL_DATASETS[dataset]
-    identity = {
+    identity: dict[str, Any] = {
         "dataset": dataset,
         "hashes": dict(sorted(spec.hashes.items())),
         "harness_hash": harness_hash,
         "split": SPLIT,
         "tier": tier,
-        "subset_cap": REAL_SUBSET_CAP if tier == "s" else None,
-        "subset_method": REAL_SUBSET_METHOD if tier == "s" else None,
     }
+    if tier == "s":
+        identity.update(subset_cap=REAL_SUBSET_CAP, subset_method=REAL_SUBSET_METHOD)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return REAL_CACHE_ROOT / dataset / f"{tier}-{digest}"
 
@@ -376,14 +424,15 @@ def _run_build(args: argparse.Namespace) -> int:
     speed_n = int(effective_speed_samples(policy, args.proposal_type).get(args.tier, 0))
     records: list[dict[str, Any]] = []
     started = time.time()
-    _assert_speed_isolated(spark)
     for dataset in datasets:
         print(f"phase=dataset-start role={args.role} dataset={dataset}", flush=True)
         if dataset in REAL_DATASETS:
             _stage_real(dataset, args.tier, spark, cache)
         representative = None
         for sample_index in range(speed_n):
+            _assert_speed_isolated(spark)
             measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache)
+            _assert_speed_isolated(spark)
             representative = measured["profile"]
             order = speed_order(args.experiment_id)
             record = {
@@ -453,12 +502,7 @@ def _run_build(args: argparse.Namespace) -> int:
                 "baseline": role_meta["profiler"],
                 "harness": role_meta["harness"],
                 "not_measured": policy.get("not_measured", []),
-                "cluster_spec": {
-                    "spark_version": "18.x-scala2.13",
-                    "node_type_id": "Standard_E16ds_v5",
-                    "worker_count": int(spark.conf.get("spark.databricks.clusterUsageTags.clusterWorkers", "2")),
-                    "spark.sql.shuffle.partitions": spark.conf.get("spark.sql.shuffle.partitions"),
-                },
+                "cluster_spec": _cluster_spec(spark),
             },
         )
     else:
@@ -628,6 +672,18 @@ def _evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _initialize(args: argparse.Namespace) -> int:
+    from profiler_bench.databricks.io import experiment_root
+
+    root = experiment_root(args.experiment_id)
+    try:
+        root.mkdir()
+    except FileExistsError:
+        raise FileExistsError(f"experiment already exists: {args.experiment_id}") from None
+    print(f"phase=experiment-initialized experiment={args.experiment_id}", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(effective_argv)
@@ -665,6 +721,8 @@ def main(argv: list[str] | None = None) -> int:
             return _run_build(args)
         if args.command == "run-fidelity-cell":
             return _run_fidelity_cell(args)
+        if args.command == "initialize":
+            return _initialize(args)
         return _evaluate(args)
     finally:
         _clear_session(spark)

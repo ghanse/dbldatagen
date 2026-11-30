@@ -76,6 +76,9 @@ def ensure_new_experiment(experiment_id: str) -> None:
     )
     if completed.returncode == 0:
         raise FileExistsError(f"experiment already exists: {experiment_id}")
+    message = f"{completed.stdout}\n{completed.stderr}".lower()
+    if "does not exist" not in message and "not found" not in message:
+        raise RuntimeError(f"failed to check experiment path: {completed.stderr.strip() or completed.stdout.strip()}")
 
 
 def deploy(bundle_root: Path, variables: dict[str, str]) -> None:

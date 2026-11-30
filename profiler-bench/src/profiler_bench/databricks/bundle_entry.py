@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import importlib
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from pathlib import Path
 
 
 TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
+TASK_ROOT = Path("/local_disk0/profiler-bench-task-envs")
 
 
 def _sha256(path: str | Path) -> str:
@@ -44,45 +46,71 @@ def _profiler_wheel(argv: list[str]) -> tuple[str, str]:
     if command == "run-speed-position":
         experiment_id = _argument(argv, "--experiment-id")
         position = int(_argument(argv, "--position"))
-        from profiler_bench.databricks.task import speed_order  # imported after activation in main
-
-        role = speed_order(experiment_id)[position]
+        order = (
+            ("baseline", "candidate")
+            if int(hashlib.sha256(experiment_id.encode()).hexdigest(), 16) % 2 == 0
+            else ("candidate", "baseline")
+        )
+        role = order[position]
         return _argument(argv, f"--{role}-profiler-wheel"), _argument(argv, f"--{role}-profiler-wheel-sha256")
     return _argument(argv, "--profiler-wheel"), _argument(argv, "--profiler-wheel-sha256")
 
 
-def _activate(wheels: list[str]) -> Path:
-    root = Path("/local_disk0/profiler-bench-task-envs")
+def _activate(wheels: list[tuple[str, str]]) -> tuple[Path, Path]:
+    root = TASK_ROOT
     root.mkdir(parents=True, exist_ok=True)
-    environment = Path(tempfile.mkdtemp(prefix="task-", dir=root))
-    subprocess.run([sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", *wheels], check=True)
-    sys.path.insert(0, str(environment))
-    os.environ[TASK_SITE_ENV] = str(environment)
-    importlib.invalidate_caches()
-    return environment
+    task_root = Path(tempfile.mkdtemp(prefix="task-", dir=root))
+    try:
+        environment = task_root / "site"
+        local_wheels = task_root / "wheels"
+        environment.mkdir()
+        local_wheels.mkdir()
+        copies = []
+        for wheel, expected_sha256 in wheels:
+            local = local_wheels / Path(wheel).name
+            shutil.copyfile(wheel, local)
+            actual_sha256 = _sha256(local)
+            if actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    f"wheel SHA-256 does not match submitted identity: {Path(wheel).name} "
+                    f"expected={expected_sha256} actual={actual_sha256}"
+                )
+            copies.append(str(local))
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", *copies],
+            check=True,
+        )
+        sys.path.insert(0, str(environment))
+        os.environ[TASK_SITE_ENV] = str(environment)
+        importlib.invalidate_caches()
+        return task_root, environment
+    except BaseException:
+        shutil.rmtree(task_root, ignore_errors=True)
+        raise
+
+
+def _verify_shim(wheel_shim_file: str) -> None:
+    if _sha256(__file__) != _sha256(wheel_shim_file):
+        raise RuntimeError("bundle shim differs from the immutable harness wheel")
 
 
 def main(argv: list[str] | None = None) -> int:
     effective = list(sys.argv[1:] if argv is None else argv)
     harness_wheel = _argument(effective, "--harness-wheel")
     harness_sha = _argument(effective, "--harness-wheel-sha256")
-    # Speed role resolution lives in the wheel. Install the harness first, then resolve
-    # and install the selected profiler into the same task-scoped target.
-    environment = _activate([harness_wheel])
-    if _sha256(harness_wheel) != harness_sha:
-        raise RuntimeError("harness wheel SHA-256 does not match the submitted job identity")
     profiler_wheel, profiler_sha = _profiler_wheel(effective)
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--target", str(environment), "--no-deps", profiler_wheel], check=True
-    )
-    if _sha256(profiler_wheel) != profiler_sha:
-        raise RuntimeError("profiler wheel SHA-256 does not match the submitted job identity")
-    wheel_shim = importlib.import_module("profiler_bench.databricks.bundle_entry")
-    if _sha256(__file__) != _sha256(str(wheel_shim.__file__)):
-        raise RuntimeError("bundle shim differs from the immutable harness wheel")
-    from profiler_bench.databricks.task import main as task_main
+    task_root, environment = _activate([(harness_wheel, harness_sha), (profiler_wheel, profiler_sha)])
+    try:
+        wheel_shim = importlib.import_module("profiler_bench.databricks.bundle_entry")
+        _verify_shim(str(wheel_shim.__file__))
+        from profiler_bench.databricks.task import main as task_main
 
-    return task_main(effective)
+        return task_main(effective)
+    finally:
+        if str(environment) in sys.path:
+            sys.path.remove(str(environment))
+        os.environ.pop(TASK_SITE_ENV, None)
+        shutil.rmtree(task_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

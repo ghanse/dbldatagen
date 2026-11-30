@@ -23,7 +23,7 @@ resources:
       timeout_seconds: 10800
       max_concurrent_runs: 1
       parameters:
-        - {name: experiment_id, default: smoke}
+        - {name: experiment_id, default: ""}
         - {name: baseline_profiler_wheel, default: ""}
         - {name: baseline_profiler_wheel_sha256, default: ""}
         - {name: candidate_profiler_wheel, default: ""}
@@ -36,7 +36,20 @@ resources:
         - {name: tier, default: xs}
         - {name: seeds, default: "0"}
       tasks:
+        - task_key: initialize
+          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          timeout_seconds: 600
+          spark_python_task:
+            python_file: ../src/profiler_bench/databricks/bundle_entry.py
+            parameters:
+              - initialize
+              - --experiment-id={{job.parameters.experiment_id}}
+              - --profiler-wheel={{job.parameters.baseline_profiler_wheel}}
+              - --profiler-wheel-sha256={{job.parameters.baseline_profiler_wheel_sha256}}
+              - --harness-wheel={{job.parameters.harness_wheel}}
+              - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
         - task_key: fidelity
+          depends_on: [{task_key: initialize}]
           for_each_task:
             inputs: >-
               ["baseline|edge|0","baseline|edge|1","baseline|edge|2","baseline|edge|3","baseline|edge|4","candidate|edge|0","candidate|edge|1","candidate|edge|2","candidate|edge|3","candidate|edge|4",
