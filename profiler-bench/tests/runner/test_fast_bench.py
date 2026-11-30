@@ -25,14 +25,15 @@ from profiler_bench.runner.scorer import FakeScorer
 DATASETS = ["numeric", "retail"]
 
 
-def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> None:
+def test_default_policy_is_3_1_0_with_discriminator_and_screen_defaults() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert policy["version"] == "3.0.0"
+    assert policy["version"] == "3.1.0"
     assert policy["accuracy_metric"] == "discriminator"
     assert policy["discriminator"]["min_target_improvement"] == 0.02
     assert "spark" not in policy
     assert policy["speed_samples"] == {"xs": 2, "r": 2, "s": 15, "m": 15}
-    assert policy["speed_samples_accuracy"] == {"xs": 2, "r": 2, "s": 2, "m": 0}
+    assert policy["speed_samples_accuracy"] == {"xs": 1, "r": 1, "s": 1, "m": 0}
+    assert policy["speed"]["accuracy_max_wall_regression"] == 0.25
     assert policy["screen"]["tier"] == "r"
     assert policy["screen"]["fidelity_seeds"] == 3
     assert policy["screen"]["margin"] == 0.5
@@ -40,7 +41,7 @@ def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> Non
 
 def test_effective_speed_samples_by_proposal_type() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert effective_speed_samples(policy, "accuracy") == {"xs": 2, "r": 2, "s": 2, "m": 0}
+    assert effective_speed_samples(policy, "accuracy") == {"xs": 1, "r": 1, "s": 1, "m": 0}
     assert effective_speed_samples(policy, "speed") == {"xs": 2, "r": 2, "s": 15, "m": 15}
     assert effective_speed_samples(policy, "data_volume") == {"xs": 2, "r": 2, "s": 15, "m": 15}
     del policy["speed_samples_accuracy"]
@@ -118,8 +119,36 @@ def _run_json(policy: dict[str, Any], proposal_type: str | None) -> dict[str, An
 
 def test_accuracy_completeness_passes_with_smoke_speed_n() -> None:
     run = _run_json(load_policy(DEFAULT_POLICY), "accuracy")
-    assert run["speed_samples_effective"]["s"] == 2
-    assert _completeness(run, "accuracy", 2)["status"] == "pass"
+    assert run["speed_samples_effective"]["s"] == 1
+    assert _completeness(run, "accuracy", 1)["status"] == "pass"
+
+
+def test_accuracy_speed_guard_uses_simple_large_regression_threshold() -> None:
+    policy = load_policy(DEFAULT_POLICY)
+    run = _run_json(policy, "accuracy")
+    speed, fidelity = _matrix(1, int(run["policy"]["fidelity_seeds"]))
+    next(record for record in speed if record["role"] == "candidate")["wall_s"] = 1.24
+    passed = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=run["policy"],
+        proposal={"type": "accuracy"},
+        run=run,
+    )
+    pass_gate = next(gate for gate in passed["gates"] if gate["name"] == "accuracy_speed_guard")
+    assert pass_gate["status"] == "pass"
+
+    next(record for record in speed if record["role"] == "candidate")["wall_s"] = 1.26
+    failed = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=run["policy"],
+        proposal={"type": "accuracy"},
+        run=run,
+    )
+    fail_gate = next(gate for gate in failed["gates"] if gate["name"] == "accuracy_speed_guard")
+    assert fail_gate["status"] == "fail"
+    assert fail_gate["reason"] == "large_wall_regression"
 
 
 def test_speed_proposal_still_needs_full_n() -> None:
@@ -406,11 +435,11 @@ def test_accuracy_run_records_effective_n_and_passes_completeness(
     setup: dict[str, Path], speed_log: list[dict[str, Any]], fidelity_log: list[dict[str, Any]]
 ) -> None:
     run = _run(setup, "acc")
-    assert run["speed_samples_effective"] == {"xs": 2}
+    assert run["speed_samples_effective"] == {"xs": 1}
     assert "fidelity_parallelism" not in run
     assert "fidelity_spark" not in run
     assert run["baseline_cached"] is False
-    assert len(speed_log) == 2 * 2 * len(DATASETS)
+    assert len(speed_log) == 2 * len(DATASETS)
     verdict = json.loads((setup["repo"] / "profiler/rsi/experiments/acc/verdict.json").read_text())
     gate = next(gate for gate in verdict["gates"] if gate["name"] == "sample_completeness")
     assert gate["status"] == "pass"
@@ -580,7 +609,7 @@ def test_control_never_reuses_cache_for_candidate(
     assert run["baseline_cached"] is True
     assert _roles(speed_log) == ["candidate"]
     assert _roles(fidelity_log) == ["candidate"]
-    assert len(speed_log) == 2 * len(DATASETS)
+    assert len(speed_log) == len(DATASETS)
 
 
 def test_corrupt_cache_entry_is_recomputed(

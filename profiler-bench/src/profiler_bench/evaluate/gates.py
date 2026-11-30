@@ -94,6 +94,7 @@ def evaluate_gates(
         targets = _accuracy_targets(proposal)
         accuracy = _discriminator_gates if discriminator else _accuracy_gates
         gates.extend(accuracy(fidelity_records, policy, targets))
+        gates.append(_accuracy_speed_guard(speed_records, policy))
     elif proposal_type == "speed":
         gates.extend(_accuracy_regression_gates(fidelity_records, policy))
         gates.extend(_speed_gates(speed_records, policy, proposal))
@@ -911,6 +912,34 @@ def _speed_gates(
         boot=boot,
     )
     return [target_gate, guard]
+
+
+def _accuracy_speed_guard(speed_records: Sequence[dict[str, Any]], policy: dict[str, Any]) -> GateResult:
+    """Rejects only a large wall-time regression when accuracy runs record one speed pair."""
+    cfg = policy.get("speed", {})
+    configured = cfg.get("accuracy_max_wall_regression")
+    if configured is None:
+        return GateResult(
+            name="accuracy_speed_guard",
+            passed=True,
+            status="pass",
+            reason="not_configured",
+            detail={},
+        )
+    limit = float(configured)
+    regressions = {
+        f"{dataset}@{tier}": max((candidate - baseline) / baseline for baseline, candidate in pairs if baseline > 0)
+        for (dataset, tier), pairs in _paired_metric(speed_records, "wall_s").items()
+        if any(baseline > 0 for baseline, _ in pairs)
+    }
+    failed = {case: value for case, value in regressions.items() if value > limit}
+    return GateResult(
+        name="accuracy_speed_guard",
+        passed=not failed,
+        status="pass" if not failed else "fail",
+        reason="no_large_wall_regression" if not failed else "large_wall_regression",
+        detail={"max_wall_regression": limit, "regressions": regressions, "failed": failed},
+    )
 
 
 def _regression_guard(

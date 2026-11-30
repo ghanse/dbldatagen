@@ -83,14 +83,14 @@ def test_bundle_speed_handoff_preserves_full_fidelity_sample_count() -> None:
         "datasets": ["edge"],
         "fidelity_tier": "s",
         "speed_tiers": ["s"],
-        "speed_samples_effective": {"s": 2},
+        "speed_samples_effective": {"s": 1},
         "policy": {"fidelity_seeds": fidelity_seed_count},
     }
     expected = expected_sample_keys(run)
     speed = [
         {"kind": "speed", "role": role, "dataset": "edge", "tier": "s", "sample_index": index, "ok": True}
         for role in ("baseline", "candidate")
-        for index in range(2)
+        for index in range(1)
     ]
     fidelity = [
         {"kind": "fidelity", "role": role, "dataset": "edge", "tier": "s", "seed": seed, "ok": True}

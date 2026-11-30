@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +24,7 @@ from profiler_bench.runner.policy import (
     load_policy,
     screened_accuracy_thresholds,
 )
-from profiler_bench.runner.scorer import FakeScorer, FidelityScores, try_real_scorer
+from profiler_bench.runner.scorer import FakeScorer, try_real_scorer
 
 
 REPO = Path(__file__).resolve().parents[3]
@@ -116,7 +114,7 @@ def test_apply_screen_overrides_sets_tier_and_seeds() -> None:
     assert policy["fidelity_tier"] == "r"
     assert policy["fidelity_seeds"] == 3
     assert policy["speed_tiers"] == ["r"]
-    assert policy["speed_samples_accuracy"]["r"] == 2
+    assert policy["speed_samples_accuracy"]["r"] == 1
     assert policy["discriminator"]["min_mean_improvement"] == pytest.approx(0.005)
 
 
