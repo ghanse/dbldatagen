@@ -198,7 +198,7 @@ def _cluster_spec(spark: Any) -> dict[str, Any]:
     return {
         "spark_version": str(spark.conf.get(f"{tags}sparkVersion")),
         "node_type_id": str(spark.conf.get(f"{tags}clusterNodeType")),
-        "driver_node_type_id": str(spark.conf.get(f"{tags}clusterDriverNodeType")),
+        "driver_node_type_id": str(spark.conf.get(f"{tags}driverNodeType")),
         "worker_count": int(spark.conf.get(f"{tags}clusterWorkers")),
         "spark.sql.shuffle.partitions": spark.conf.get("spark.sql.shuffle.partitions"),
     }
