@@ -121,7 +121,7 @@ def _installed_profiler_identity(args: argparse.Namespace) -> tuple[str, str, st
     elif args.command == "run-speed-position":
         if installed_role not in {"baseline", "candidate"}:
             raise RuntimeError(f"invalid installed profiler role for speed task: {installed_role!r}")
-        expected_role = installed_role
+        expected_role = speed_order(args.experiment_id)[int(args.position)]
     if installed_role != expected_role:
         raise RuntimeError(f"installed profiler role mismatch: expected={expected_role} actual={installed_role}")
     profiler_wheel = (

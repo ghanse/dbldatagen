@@ -46,8 +46,12 @@ def test_speed_order_is_stable_and_can_reverse() -> None:
 
 
 def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment_id = "experiment-a"
+    position = speed_order(experiment_id).index("candidate")
     args = SimpleNamespace(
         command="run-speed-position",
+        experiment_id=experiment_id,
+        position=str(position),
         baseline_profiler_wheel="baseline.whl",
         baseline_profiler_wheel_sha256="a" * 64,
         candidate_profiler_wheel="candidate.whl",
@@ -57,6 +61,18 @@ def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pyt
     monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
 
     with pytest.raises(RuntimeError, match="installed profiler SHA-256 mismatch"):
+        task._installed_profiler_identity(args)
+
+
+def test_installed_profiler_identity_rejects_wrong_speed_position_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment_id = "experiment-a"
+    expected_role = speed_order(experiment_id)[0]
+    installed_role = "candidate" if expected_role == "baseline" else "baseline"
+    args = SimpleNamespace(command="run-speed-position", experiment_id=experiment_id, position="0")
+    monkeypatch.setenv(task.INSTALLED_ROLE_ENV, installed_role)
+    monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
+
+    with pytest.raises(RuntimeError, match="installed profiler role mismatch"):
         task._installed_profiler_identity(args)
 
 
