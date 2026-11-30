@@ -106,6 +106,7 @@ def test_synthetic_verdict_has_no_holdout_gate() -> None:
         "reconstruction_groups",
         "accuracy_per_dataset",
         "structure",
+        "accuracy_speed_guard",
     ]
 
 
