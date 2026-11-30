@@ -18,6 +18,7 @@ from pathlib import Path
 
 TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
 TASK_ROOT = Path("/local_disk0/profiler-bench-task-envs")
+TASK_PACKAGE_PREFIXES = ("profiler_bench", "dbldatagen_profiler")
 
 
 def _sha256(path: str | Path) -> str:
@@ -95,6 +96,13 @@ def _verify_shim(wheel_shim_file: str) -> None:
         raise RuntimeError("bundle shim differs from the immutable harness wheel")
 
 
+def _purge_preloaded_task_packages() -> None:
+    """Force task imports to resolve from the freshly installed wheel site."""
+    for name in tuple(sys.modules):
+        if any(name == prefix or name.startswith(f"{prefix}.") for prefix in TASK_PACKAGE_PREFIXES):
+            del sys.modules[name]
+
+
 def main(argv: list[str] | None = None) -> int:
     effective = list(sys.argv[1:] if argv is None else argv)
     harness_wheel = _argument(effective, "--harness-wheel")
@@ -102,7 +110,10 @@ def main(argv: list[str] | None = None) -> int:
     profiler_wheel, profiler_sha = _profiler_wheel(effective)
     task_root, environment = _activate([(harness_wheel, harness_sha), (profiler_wheel, profiler_sha)])
     try:
+        _purge_preloaded_task_packages()
         wheel_shim = importlib.import_module("profiler_bench.databricks.bundle_entry")
+        if not Path(str(wheel_shim.__file__)).resolve().is_relative_to(environment.resolve()):
+            raise RuntimeError(f"immutable harness shim escaped task environment: {wheel_shim.__file__}")
         _verify_shim(str(wheel_shim.__file__))
         from profiler_bench.databricks.task import main as task_main
 

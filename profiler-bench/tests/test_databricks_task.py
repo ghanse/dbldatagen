@@ -109,6 +109,32 @@ def test_shim_self_check_rejects_changed_bundle_file(monkeypatch: pytest.MonkeyP
         bundle_entry._verify_shim(str(wheel_shim))
 
 
+def test_purge_preloaded_task_packages_preserves_unrelated_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded_task_packages = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "profiler_bench"
+        or name.startswith("profiler_bench.")
+        or name == "dbldatagen_profiler"
+        or name.startswith("dbldatagen_profiler.")
+    }
+    preloaded_bench = SimpleNamespace(__file__="/cluster/profiler_bench/__init__.py")
+    preloaded_profiler = SimpleNamespace(__file__="/cluster/dbldatagen_profiler/__init__.py")
+    unrelated = SimpleNamespace(__file__="/cluster/unrelated.py")
+    monkeypatch.setitem(sys.modules, "profiler_bench.preloaded", preloaded_bench)
+    monkeypatch.setitem(sys.modules, "dbldatagen_profiler.preloaded", preloaded_profiler)
+    monkeypatch.setitem(sys.modules, "unrelated_preloaded", unrelated)
+
+    try:
+        bundle_entry._purge_preloaded_task_packages()
+
+        assert "profiler_bench.preloaded" not in sys.modules
+        assert "dbldatagen_profiler.preloaded" not in sys.modules
+        assert sys.modules["unrelated_preloaded"] is unrelated
+    finally:
+        sys.modules.update(loaded_task_packages)
+
+
 def test_activate_copies_wheels_and_prepends_isolated_site(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     wheel = tmp_path / "package.whl"
     wheel.write_bytes(b"wheel bytes")
