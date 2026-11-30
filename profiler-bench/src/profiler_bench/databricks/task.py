@@ -160,7 +160,7 @@ def _assert_speed_isolated(spark: Any) -> None:
             conflicts.append(int(run.run_id or 0))
     if conflicts:
         raise RuntimeError(f"speed timing requires exclusive cluster use; active conflicting runs={sorted(conflicts)}")
-    active_spark_jobs = list(spark.sparkContext.statusTracker().getActiveJobIds())
+    active_spark_jobs = list(spark.sparkContext.statusTracker().getActiveJobsIds())
     if active_spark_jobs:
         raise RuntimeError(
             f"speed timing requires no interactive Spark commands; active Spark jobs={active_spark_jobs}"

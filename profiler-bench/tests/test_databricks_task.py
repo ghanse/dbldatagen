@@ -102,7 +102,7 @@ def _spark(*, active_jobs: list[int] | None = None) -> SimpleNamespace:
             }
         ),
         sparkContext=SimpleNamespace(
-            statusTracker=lambda: SimpleNamespace(getActiveJobIds=lambda: active_jobs or [])
+            statusTracker=lambda: SimpleNamespace(getActiveJobsIds=lambda: active_jobs or [])
         ),
     )
 
