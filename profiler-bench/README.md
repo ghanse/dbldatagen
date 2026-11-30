@@ -22,7 +22,8 @@ dependency values, quasi-identifier uniqueness, and foreign-key coverage and fan
 | Tier | Base rows | Use |
 |---|---|---|
 | `xs` | 5,000 | unit tests |
-| `s` | 100,000 | default RSI loop tier |
+| `r` | 25,000 | screening stage (cheap pre-filter) |
+| `s` | 100,000 | default RSI loop / official fidelity tier |
 | `m` | 2,000,000 | speed tier |
 
 The base row count is the size of each dataset's largest table; the other tables scale with it, and
@@ -95,7 +96,9 @@ parquet writer, but a new numpy version may change the generated values and so t
 `profiler_bench.catalog.real_datasets` registers four real datasets (`REAL_DATASETS`). Each declares its source
 tables, the export SQL (`SELECT * FROM <source> ORDER BY <primary key>`, or `ORDER BY ALL` without one), the expected
 row counts, the schema, and the logical hash of every exported table, pinned after the first export. Data is
-never committed: it lives in the gitignored cache under `real/<dataset>/<tier>`.
+never committed. It lives outside every checkout, so it survives worktree cleanup: under `$PROFILER_BENCH_REAL_CACHE`,
+or `~/.cache/profiler-bench/real` by default, as `<dataset>/<tier>` (`real.real_cache_dir`). An explicit cache root
+(`--cache-dir`, `ExperimentConfig.cache_dir`) uses `<root>/real` instead.
 
 ```bash
 export PROFILER_BENCH_DATABRICKS_PROFILE=<profile> PROFILER_BENCH_DATABRICKS_WAREHOUSE_ID=<warehouse id>
@@ -120,13 +123,33 @@ any network or authentication failure, the export raises `Unavailable` with the 
 
 | Tier | Contents |
 |---|---|
-| `full` | the export |
-| `s` | a table over 100,000 rows keeps the rows whose primary key (all non-nested columns without one) hashes below `100,000 / rows`; then, parents first, rows that reference a dropped parent through a declared foreign key are dropped |
+| `full` | the export (pinned logical hashes unchanged) |
+| `s` | a deterministic root-entity subset capped at `REAL_SUBSET_CAP` (~50,000 rows): each root table over that cap keeps the rows whose primary key (all non-nested columns without one) hashes below `cap / rows`; descendants are not independently capped and remain only when they still reference a kept parent through a declared foreign key. After the benchmark root-entity split, the same cap applies to each part's root set |
 
 Real data has no planted truth. Its manifest is marked `ground_truth: none` and claims only the schema, row counts,
 documented primary, unique, and foreign keys that hold in the data, and privacy classes; it makes no distribution
-claims. `verify` checks just those. Structure scoring must skip these manifests. Reconstruction and privacy can still
-run, but each real dataset has one sample, so there is no independent holdout or ceiling (see COVERAGE.md).
+claims. `verify` checks just those, and structure scoring is skipped: it is recorded as `not_applicable`, never 0.
+
+For benchmarking, `real.split` divides each export into three parts (`real.SPLIT`, version 2, recorded in `run.json`
+and the baseline cache key). `profiled` is the only part the profiler sees; `holdout` is the privacy baseline;
+`ceiling` stands in for the synthetic data, so the ceiling is the reconstruction of `ceiling` against `profiled`. The
+split follows root entities (`RealDataset.split_roots`: `customer` for TPC-DS, `users` and `hosts` for Wanderbricks;
+by default, the tables that reference no other table). Every row has one home part:
+
+- a row of a root table, or of a table not connected to a root, gets the part `blake2b-64("split", table, key) mod 3`,
+  where the key is the primary key (all non-nested columns without one);
+- any other row takes the home of the parent row behind its first non-null foreign key, in declared order, to a table
+  connected to a root (a sale goes with its customer, a booking with its user).
+
+Then, children first, every parent row that a row of a part references is copied into that part. So each part
+satisfies the declared foreign keys and no row is dropped, but parts overlap on copied rows. `split_report.json` in
+`<dataset>/split-v2/` (and `run.json` `real_split_report`) gives each table's rows, share of the export, and copied
+rows per part. On the current exports, every table keeps at least 31.5% of its rows in every part. Copies are heavy in
+shared dimensions: TPC-DS `item` and Wanderbricks `properties`, `amenities`, and `destinations` are in every part in
+full, `customer_address` at 98%. They also reach sensitive tables: 28% of the holdout's TPC-DS `customer` rows, 42% of
+Wanderbricks `hosts`, and all of `properties` are also in `profiled`. The privacy checks that compare synth against
+the holdout use only holdout rows absent from `profiled` (see the privacy guard below).
+Tier `s` of a part is the tier-s subset of that part. Parts are cached under `<dataset>/split-v2/<part>/<tier>`.
 
 | Dataset | Source | Licence and terms |
 |---|---|---|
@@ -183,12 +206,44 @@ by total score. A dataset's score is the mean of its table scores.
 | `constraints` | 0.10 | share of synth rows satisfying each check; for functional dependencies, the largest share of rows that can be kept so the dependency holds |
 | `keys` | 0.05 | distinct non-null keys over rows (primary) or over rows with a key (unique) |
 | `foreign_keys` | 0.10 | mean of 1 - abs(coverage error), 1 - fan-out KS, and 1 - fan-out Wasserstein |
-| `discriminator` | 0.10 | 1 - abs(AUC - 0.5) * 2 on the held-out half for a scikit-learn `HistGradientBoostingClassifier` (100 iterations, fixed `random_state`, one thread) on 2,000 seeded rows per side, split in stratified halves; features include the derived string features |
+| `discriminator` | 0.10 | 1 - abs(AUC - 0.5) * 2 on the test fold of the discriminator below |
 
 A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores two row
 samples of the same dataset structure (same structure seed, sample seeds `s` and `s + 1`), which shows how far apart
 two real draws already are. `relative_to(ceiling)` divides each group by the ceiling's same group, caps each at 1,
 and then applies the table's effective weights, so a group above its ceiling cannot hide one below it.
+
+### Discriminator
+
+A scikit-learn `HistGradientBoostingClassifier` (up to 100 iterations, at least 50 rows per leaf, fixed
+`random_state`, one thread) tells synth rows from real rows on up to 4,000 seeded rows per side. It sees row values,
+not relational identities:
+
+- **Features** leave out primary and unique key columns, the columns of every foreign key from or to the table,
+  columns declared `unique` or `monotonic`, and integer columns whose sampled real values are at least 95% distinct
+  (undeclared ids, which real datasets have; `discriminator.id_min_distinct_share`). Low-cardinality categorical
+  strings keep their real top-value identities. High-cardinality strings omit value identity and use only shape:
+  length, character-class counts, and declared-format matches. The real sample alone decides which classification
+  applies. Key, foreign-key, and ordering quality keep their own metrics.
+- **Entity split.** A child table's entities are its foreign keys (a product, an order), a table without one its
+  primary key; otherwise rows split by position. Each entity value hashes into the train or test half; a row is in
+  the test fold when all its entities are, in training when all are, and dropped otherwise, so no product or order has
+  rows on both sides. One training row in five, held out by whole entities, picks the boosting iteration (zero
+  iterations, the constant 0.5, included) with the lowest log-loss, so memorizing entity values (a product's
+  sample-specific price) cannot make the classifier overconfident. A side whose entities leave a fold empty (a
+  constant synthetic key) splits by position and is recorded in `split_fallback`.
+- **Foreign-key joins.** Each foreign key adds a unit: child rows inner-joined to their parent's non-identifier
+  columns (one parent row per key), scored the same way. It catches children attached to the wrong parents, which
+  per-table discriminators cannot see.
+- **Stored per unit:** held-out AUC, log-loss, rows, test rows per side, and a 10-bin histogram of the predicted synth
+  probability per side; never row values, row identities, or per-row probabilities.
+
+The **discriminator gap** of a unit is `(r - logloss) / r` clipped to [0, 1], with
+`r = min(ceiling logloss, ln 2)`: 0 when synth rows are as hard to tell from real rows as two real samples are (or as
+the constant prior), 1 when they are perfectly separable. Unlike the AUC, which saturates at 1, log-loss keeps
+falling as the classifier grows confident, so the gap still moves near AUC 1. A dataset's gap is the
+**equal-weight mean over every table and
+foreign-key join** the ceiling scored; a unit the synth lacks counts as 1. Lower is better.
 
 ### Structure recovery
 
@@ -231,6 +286,49 @@ standard errors. Reports carry counts and rates, never values.
 | `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.01 |
 | `profile.sensitive_value_leaks` | no sensitive real value equals a string of the profile JSON or appears in a scanned profile-text blob; every sensitive value (all rows) is checked against a bounded profile candidate set (decoded strings, concat, required literals, and fully enumerated small branch languages) and fails with `sensitive_value_in_profile` on a hit; every profile string is closed (below); every profile regex is in the allowlisted dialect; sensitive-column patterns pass the structural rule below; and no sensitive value in a seeded sample of 2,000 per column is fully matched by a small-language alternation branch of any other profile regex or contains a rare required literal of one |
 | `profile.k_threshold` | the profile validates; every `top_values` entry and enumeration value occurs in at least `privacy.min_value_count` (k) real rows; closed-string, dialect, and structural pattern rules pass; and on non-sensitive columns no alternation branch is a small-language match or rare required literal against that column's values |
+
+The profile scans (`profile.sensitive_value_leaks` and `profile.k_threshold`) skip only canonical structural
+strings, each verified on its own terms (`privacy._structural_paths`):
+- a table or column name equal to the real schema, including references to one (key, dependency,
+  quasi-identifier, relationship, and constraint columns);
+- a `source_type` equal to the real column's `simpleString()`;
+- a value the model defines for that enum or `Literal` field;
+- the running engine's name and version.
+
+Everything else is scanned, including patterns, top values, enumerations, extrema, and free strings, so a real value
+planted in a pattern, a top value, or a column name the real schema lacks still fails. A sensitive value counts once
+for each profile string that holds it. The concatenation of all strings counts only for values no single string
+holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
+`<reason>:<path>` detail keys that locate them.
+
+**Real datasets** (`--suite real`) adjust the data checks:
+- The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).
+- Copy and partial-copy checks are a membership test on the non-key columns: the synth's match rate against the
+  profiled rows minus its match rate against the independent holdout rows. The larger reference is first cut to the
+  size of the smaller one by a seeded sample. A sampler that knows only the distribution, dependencies between
+  columns included, matches seen and unseen rows alike; one that memorised profiled rows matches them more.
+- Tables with no non-key columns (key-only bridge tables) compare the synth with the profiled part with each column
+  shuffled independently (`privacy.shuffled_columns`, seeded by the sampler seed), labelled `shuffled_control`.
+- **Power check.** Match rates are means over synth rows, so replacing 5% of the synth's rows with verbatim profiled
+  rows gives each rate `0.95 * rate + 0.05 * copied rate` (the shuffled control's rate does not move). The check is
+  rerun on those expected rates, with the pooled rate and noise allowance recomputed under that alternative. If it
+  would still pass, a pass could not rule out such a copy: the check is reported unmeasured with `underpowered`
+  (never as a pass), and a failure stays a failure. This happens on tiny tables, on tables whose non-key columns
+  repeat across rows, and when few independent holdout rows remain.
+- A table whose baseline has fewer than max(k, 100) independent rows reports those checks as unmeasured
+  (`GuardCheck.measured` false): recorded in `privacy_unmeasured`, neither a pass nor a fail.
+- **Privacy status** (`PrivacyScore.status`, the record's `privacy_status`): `fail` when a measured check failed;
+  `pass` only when, in addition, at least one copy, partial-copy, or distance-to-closest-record check was measured;
+  otherwise `unmeasured`. A guard that measured nothing about the rows never passes.
+- Each record's `holdout_overlap` gives, per table, the holdout rows and the share also in `profiled`. The
+  `real_holdout` gate lists each dataset's privacy status and its unmeasured, underpowered, and shuffled-control
+  checks.
+
+Known gap: on a key-only table, a 5% copy can stay below the shuffled chance level when the rest of the synth matches
+real key pairs less often than the shuffle does (Wanderbricks `property_amenities`). The power check then reports
+the check underpowered rather than passed; exact copies are caught. The profile carries only aggregates, so
+reproducing key edges requires memorising rows, which the exact-copy control catches. The synthetic suite is
+unchanged: its status is `pass` or `fail` as before.
 
 Profile regex and text privacy is layered (synth-data leakage is the last):
 
@@ -330,13 +428,27 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 harness. Each build is a git worktree plus commit; the **speed** worker imports that worktree's `profiler/src` via
 `PYTHONPATH` in a **fresh subprocess**. Speed samples time `profile_tables` (driver wall, process CPU, peak RSS)
 after an untimed warmup, rotate baseline/candidate order across cases, and record profile hashes under the policy's
-timed Spark config (unchanged by fidelity settings). Fidelity samples take one profile per build/dataset at the
-fidelity tier and score it with the reference sampler and fidelity metrics for K **paired** sampler seeds. Each
-`(build, dataset)` cell runs in its own fidelity worker subprocess with a fresh SparkSession (profile in via file,
-score JSON out via file; all K seeds share that process; default per-cell timeout 45 minutes via
-`ExperimentConfig.fidelity_cell_timeout_s`, recorded as `fidelity_cell_timeout_s`). On timeout the parent SIGTERMs
-then SIGKILLs the worker process group so orphan JVMs cannot survive. Builds rotate per dataset the same way speed
-samples do. A crash, timeout, or invalid worker payload in one cell cannot affect any other cell; that cell's seed
+timed Spark config (unchanged by fidelity settings). The default policy (version 3.0.0) times speed on `local[8]` with
+an 8 GiB driver (other confs unchanged; 1.x used `local[2]` and 2 GiB). Speed results under 1.x are not comparable
+with 2.0.0; old experiments re-evaluate against the policy recorded in their own `run.json`. The speed baselines in
+`profiler/rsi/BASELINE.md` were measured under 1.x and must be re-measured (P1.8e). The nested tier-m OOM at 2 GiB is
+no longer the binding limit, so rsi-0007 targets wall time rather than completion. Speed and data-volume proposals take
+N=15 speed samples per build and case for tiers `s` and `m`. Accuracy proposals, whose speed gates are off, take only
+a smoke check from `speed_samples_accuracy` (2 per build and case at tier `s`, none at `m`). `run.json` records the
+count actually used as `speed_samples_effective`, and the evaluator's expected matrix uses it (runs recorded before
+this field use the policy's `speed_samples`). Fidelity samples take one
+profile per build/dataset at the fidelity tier and score it with the reference sampler and fidelity metrics for K
+**paired** sampler seeds. Each
+`(build, dataset)` cell runs in its own fidelity worker subprocess with one SparkSession reused across all K seeds
+(profile in via file, score JSON out via file; cross-cell isolation and per-seed failure records unchanged; default
+per-cell timeout 45 minutes via `ExperimentConfig.fidelity_cell_timeout_s`, recorded as `fidelity_cell_timeout_s`).
+Results are byte-identical to creating a fresh session per seed; set `PROFILER_BENCH_FIDELITY_SESSION=fresh` only for
+equivalence or timing measurements. Speed samples keep one fresh process per sample so timing does not change. On
+timeout the parent SIGTERMs then SIGKILLs the worker process group so orphan JVMs cannot survive. Builds rotate per dataset the same way speed
+samples do. Up to `fidelity_parallelism` cells (policy default 3) run at once, each on `local[4]` with an 8 GiB
+driver; each cell writes only its own sample files and records keep the serial order, so results are byte-identical
+to serial execution. Fidelity always starts after every speed sample has finished, and speed samples run one at a
+time, so timing never shares the machine with other benchmark work. A crash, timeout, or invalid worker payload in one cell cannot affect any other cell; that cell's seed
 records are `ok=false` with `error_class` (`WorkerTimeout`, `WorkerCrashed`, `WorkerOutputInvalid`,
 `WorkerOutputMismatch`, or `MissingProfileError`). Fidelity workers use a fixed Spark config recorded in `run.json`
 as `fidelity_spark` (default `spark.driver.memory=8g`, override with `ExperimentConfig.fidelity_driver_memory`;
@@ -345,27 +457,94 @@ shuffle partitions sized for `local[N]`). Fidelity workers deliberately parse pr
 are frozen per experiment, and a candidate's profile JSON is the only candidate input. Speed workers keep importing
 the candidate profiler from its worktree. Each result includes the full reconstruction, structure, privacy, and
 real-vs-real ceiling detail. Ceilings are cached by dataset, tier, and harness hash in the experiment cache under an
-fcntl lock with atomic writes. `--control` runs the baseline against itself. Unmeasured privacy checks keep the
+fcntl lock with atomic writes. Baseline-build samples are also cached across experiments in
+`profiler/rsi/experiments/.cache/baseline/` (git-ignored). Fidelity entries (the baseline profile and its K per-seed
+scores) are reused for any proposal type. Speed entries (all N baseline samples of one dataset and tier) are reused
+only for accuracy proposals; speed and data-volume proposals always time both builds fresh in the same run, with
+rotated order. Keys cover the baseline `profiler/src` hash, harness hash, sampling-policy hash, metrics config hash, dataset,
+tier, dataset seed, Spark config hash, the catalog generator fingerprint and instance content hash (or the pinned
+hashes and split method of a real dataset), and the Python, PySpark, NumPy, pandas, scikit-learn, and pyarrow versions. Speed keys add
+the Java version, sample count, and machine; fidelity keys add the sampler seeds and scorer. Any mismatch, corrupt
+file, or failed sample recomputes. Gate thresholds are excluded from the sampling-policy hash, so cached samples can be
+reevaluated under new gates; sample counts, seeds, tiers, dataset seed, and Spark configuration remain key inputs. Writes
+use an fcntl lock with atomic replace. `run.json` records `baseline_cached`,
+`baseline_cache_parts` (whether speed caching was allowed and whether speed or fidelity came from the cache),
+`baseline_cache_sources`, and `baseline_cache_hits`. Pass `--no-baseline-cache` to measure the baseline fresh. The
+candidate role never reads the cache, including in control runs. `--control` runs the baseline against itself. Unmeasured privacy checks keep the
 sample successful with `privacy_passed=false` and are listed in `privacy_unmeasured`, so the evaluator's hard guard
 rejects them. Tests can explicitly inject a `FakeScorer`; command-line runs never use it.
 
-`profiler_bench.evaluate` applies `profiler-bench/policies/default.json`. The accuracy mean estimand is the equally
-weighted mean across datasets of each dataset's mean paired-seed difference; its CI uses a **stratified bootstrap**
-that resamples seeds within each dataset (datasets are fixed strata). A hierarchical bootstrap that also resamples
-datasets is a documented alternative and is not used. Per-dataset regression gates keep a within-dataset bootstrap.
+`profiler_bench.evaluate` applies `profiler-bench/policies/default.json`. Policy 3.0.0 judges accuracy proposals
+**discriminator first** (`accuracy_metric: discriminator`): improvement is the baseline minus candidate discriminator
+gap, paired by seed. A proposal is accepted on either path:
+
+- **global** (`accuracy_mean`): the equally weighted mean across datasets of each dataset's mean paired improvement
+  is at least `discriminator.min_mean_improvement` (0.01, to be calibrated from baseline-refresh noise) with a CI
+  lower bound above zero. The CI uses a **stratified bootstrap** that resamples seeds within each dataset (datasets
+  are fixed strata); a hierarchical bootstrap that also resamples datasets is not used.
+- **targeted** (`accuracy_targeted`, with `targets.datasets`): at least one target improves by at least
+  `discriminator.min_target_improvement` (0.02) with a CI lower bound above zero, and no target is worse beyond
+  noise (improvement CI upper bound below `-discriminator.noise_floor`). A target whose baseline gap is at most
+  `noise_floor` is saturated: it cannot carry the path, only block it.
+
+Guards reject on failure: privacy on every synthetic and real candidate sample; no dataset's gap worsens by more than
+`discriminator.max_dataset_regression` (0.02, `discriminator_per_dataset`); no `keys`, `foreign_keys`, or `constraints`
+group mean of any dataset drops by more than `discriminator.max_group_regression` (0.02, `reconstruction_groups`);
+the composite relative reconstruction does not regress beyond `accuracy.max_dataset_regression`
+(`accuracy_per_dataset`, kept as a guard); and structure, completeness, and control as before. Speed proposals are
+unchanged. The verdict records `accuracy_metric`, the accepting `accuracy_path`, and per dataset both builds' gap,
+AUC, and log-loss with the paired regression CI (`discriminator`, also in `REPORT.md`); the composite stays in the
+summary as a diagnostic. Policies without `accuracy_metric` (2.x and earlier) judge the composite as before, so old
+experiments re-evaluate under the policy in their own `run.json`.
 Each gate reports a two-sided 95% percentile interval with **no family-wise guarantee** across gates. Privacy is a
 hard guard (not policy-disableable). Completeness is checked against the expected matrix from `run.json`. Control runs
 and identical `profiler_src_hash` builds can never be `accepted`. Results land in `profiler/rsi/experiments/<id>/` as
 `run.json`, `samples/*.json`, `summary.json`, `verdict.json`, `REPORT.md`, and `benchmark_entry.json` (shaped for
 `rsi_log.py append` kind `benchmark`).
 
+### Real holdout suite
+
+`--suite` (`ExperimentConfig.suite`) picks the datasets: `synthetic` (default, the catalog generators; behaviour and cache keys
+as before), `real` (the four real datasets), or `all`. Before any timing, each requested real dataset's parts are
+materialized at the fidelity tier. A dataset whose export is neither cached nor exportable (no warehouse, rejected
+credentials, offline), fails its pinned checks, or has no such tier (real datasets have only `s` and `full`) is
+skipped with the reason in `run.json` `real_skipped`; the run continues. Scored real datasets are listed in
+`real_datasets` and take speed samples only at the fidelity tier, for their profile.
+
+The evaluator treats the real suite as a **holdout**, not part of acceptance: real samples are excluded from
+completeness, privacy, accuracy mean, per-dataset, structure, and speed gates, and checked only by the `real_holdout`
+gate. It reports each real dataset's baseline and candidate relative reconstruction with bootstrap CIs, the paired
+regression CI, and the candidate's privacy status. A candidate sample that fails privacy on a real dataset
+**rejects** (`real_holdout_privacy_failed`). A candidate sample whose privacy is `unmeasured` makes the verdict
+**inconclusive** (`real_holdout_privacy_unmeasured`), never accepted. So does a regression CI whose upper bound
+exceeds `accuracy.max_dataset_regression` (`real_holdout_regression`), and failed or missing real samples
+(`real_holdout_incomplete`). Under a discriminator policy each real dataset also reports both builds' discriminator
+gap and AUC and the paired gap regression CI, and a gap regression CI upper bound above
+`discriminator.max_dataset_regression` is a `real_holdout_regression` too. With every real dataset skipped the gate
+passes as `real_holdout_skipped`. A `real`-only run has no synthetic pairs, so it can measure but never accept.
+
 ```bash
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi run \
   --baseline /path/to/baseline --candidate /path/to/candidate \
-  --policy profiler-bench/policies/default.json --experiment-id demo [--datasets retail numeric] [--control]
+  --policy profiler-bench/policies/default.json --experiment-id demo [--datasets retail numeric] [--control] \
+  [--suite synthetic|real|all]
+uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi screen \
+  --baseline /path/to/baseline --candidate /path/to/candidate \
+  --policy profiler-bench/policies/default.json --experiment-id demo-screen
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi evaluate \
   profiler/rsi/experiments/demo
 ```
+
+### Screening stage
+
+Accuracy proposals can run a cheap **screen** before the official tier-`s` run: `python -m profiler_bench.rsi screen`
+(or `run --stage screen`). The policy's `screen` section (tier `r`, 3 fidelity seeds, margin 0.5, 2 smoke speed
+samples on `r`) overrides sampling for that experiment; `run.json` records `stage: screen` and the effective policy
+(including loosened accuracy and discriminator thresholds). Screening uses the synthetic catalog only and never returns `accepted`:
+verdicts are `screen_pass` (would plausibly pass under the loosened margins, including borderline / inconclusive
+cases) or `screen_fail` (a rejection, including any privacy failure). A `screen_pass` proceeds to the full official
+run (tier `s`, 5 seeds, and the real holdout suite when that suite is enabled). Old experiments still re-evaluate
+under the policy recorded in their own `run.json`.
 
 ### Data-volume objective
 

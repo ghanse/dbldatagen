@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.2.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.4.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -253,6 +253,197 @@
       "title": "ComparisonConstraint",
       "type": "object"
     },
+    "ConditionedFanOutStats": {
+      "description": "Privacy-safe fan-out moments for the parents in one conditioning cell.",
+      "properties": {
+        "mean": {
+          "minimum": 0.0,
+          "title": "Mean",
+          "type": "number"
+        },
+        "contributing_parents": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Contributing Parents"
+        },
+        "stddev": {
+          "anyOf": [
+            {
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Stddev"
+        }
+      },
+      "required": [
+        "mean"
+      ],
+      "title": "ConditionedFanOutStats",
+      "type": "object"
+    },
+    "ConditionedValue": {
+      "description": "A child categorical value with k-safe child and distinct-parent counts.",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Value"
+        },
+        "count": {
+          "minimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "parent_count": {
+          "minimum": 0,
+          "title": "Parent Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value",
+        "count",
+        "parent_count"
+      ],
+      "title": "ConditionedValue",
+      "type": "object"
+    },
+    "ConditioningBin": {
+      "description": "One already-published histogram bin used to condition a relationship.",
+      "properties": {
+        "lower": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Lower"
+        },
+        "upper": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Upper"
+        }
+      },
+      "required": [
+        "lower",
+        "upper"
+      ],
+      "title": "ConditioningBin",
+      "type": "object"
+    },
+    "ConditioningCell": {
+      "description": "Fan-out and optional child categorical distribution for one parent value or bin.",
+      "properties": {
+        "parent_value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Value"
+        },
+        "parent_bin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConditioningBin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "parent_count": {
+          "minimum": 0,
+          "title": "Parent Count",
+          "type": "integer"
+        },
+        "fan_out": {
+          "$ref": "#/$defs/ConditionedFanOutStats"
+        },
+        "child_values": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ConditionedValue"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Child Values"
+        }
+      },
+      "required": [
+        "parent_count",
+        "fan_out"
+      ],
+      "title": "ConditioningCell",
+      "type": "object"
+    },
     "DependenceMethod": {
       "description": "Measure used to quantify the dependence between two columns.",
       "enum": [
@@ -392,6 +583,27 @@
       ],
       "title": "EnumerationConstraint",
       "type": "object"
+    },
+    "EvidenceMethod": {
+      "description": "Detection method behind a semantic classification.",
+      "enum": [
+        "column_name",
+        "email",
+        "phone",
+        "luhn",
+        "iban_mod97",
+        "us_ssn",
+        "ip_address",
+        "uuid",
+        "opaque_token_entropy",
+        "plausible_age",
+        "sample_uniqueness",
+        "pii_span",
+        "policy_column",
+        "policy_column_generic"
+      ],
+      "title": "EvidenceMethod",
+      "type": "string"
     },
     "ExpressionConstraint": {
       "description": "Boolean SQL expression that rows satisfy.\n\nAttributes:\n    kind: Discriminator; always \"expression\".\n    expression: Boolean SQL expression over the table's columns.\n    dialect: SQL dialect of `expression` (default \"spark\").\n    satisfied_fraction: Fraction of rows that satisfy the constraint.",
@@ -762,7 +974,7 @@
       "type": "object"
     },
     "Pattern": {
-      "description": "Regular expression that matches part of a string column.\n\nAttributes:\n    regex: Regular expression that a matching value satisfies in full.\n    coverage: Fraction of non-null values that match the expression; must cover at least\n        `privacy.min_value_count` rows.",
+      "description": "Regular expression that matches part of a string column.\n\nAttributes:\n    regex: Regular expression that a matching value satisfies in full.\n    coverage: Fraction of non-null values that match the expression; must cover at least\n        `privacy.min_value_count` rows. Values listed in the column's `top_values` are not counted, so with\n        top values present, patterns describe only the remainder.",
       "properties": {
         "regex": {
           "title": "Regex",
@@ -966,7 +1178,7 @@
       "type": "object"
     },
     "Relationship": {
-      "description": "Foreign key from child columns to parent key columns.\n\nAttributes:\n    child_table: Table that holds the foreign key.\n    child_columns: Foreign key columns, in order.\n    parent_table: Referenced table.\n    parent_columns: Referenced key columns, matched to `child_columns` by position.\n    coverage: Fraction of non-null child keys that match a parent key.\n    confidence: Optional confidence that the relationship is a true foreign key, in [0, 1].\n    fan_out: Optional distribution of child rows per parent key.",
+      "description": "Foreign key from child columns to parent key columns.\n\nAttributes:\n    child_table: Table that holds the foreign key.\n    child_columns: Foreign key columns, in order.\n    parent_table: Referenced table.\n    parent_columns: Referenced key columns, matched to `child_columns` by position.\n    coverage: Fraction of non-null child keys that match a parent key.\n    confidence: Optional confidence that the relationship is a true foreign key, in [0, 1].\n    fan_out: Optional distribution of child rows per parent key.\n    conditioning: Optional k-safe parent-conditioned fan-out moments and child categorical counts.",
       "properties": {
         "child_table": {
           "title": "Child Table",
@@ -1022,6 +1234,17 @@
             }
           ],
           "default": null
+        },
+        "conditioning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RelationshipConditioning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -1032,6 +1255,41 @@
         "coverage"
       ],
       "title": "Relationship",
+      "type": "object"
+    },
+    "RelationshipConditioning": {
+      "description": "Parent attribute whose published cells condition FK fan-out and a child categorical.",
+      "properties": {
+        "parent_column": {
+          "title": "Parent Column",
+          "type": "string"
+        },
+        "child_column": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Child Column"
+        },
+        "cells": {
+          "items": {
+            "$ref": "#/$defs/ConditioningCell"
+          },
+          "minItems": 1,
+          "title": "Cells",
+          "type": "array"
+        }
+      },
+      "required": [
+        "parent_column",
+        "cells"
+      ],
+      "title": "RelationshipConditioning",
       "type": "object"
     },
     "SamplingInfo": {
@@ -1115,9 +1373,7 @@
       "description": "Detection method and its sampled match rate, without source values.",
       "properties": {
         "method": {
-          "minLength": 1,
-          "title": "Method",
-          "type": "string"
+          "$ref": "#/$defs/EvidenceMethod"
         },
         "match_rate": {
           "maximum": 1.0,

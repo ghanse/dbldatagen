@@ -40,6 +40,7 @@ from dbldatagen_profiler.engines.streaming.checkpoint import (
 from dbldatagen_profiler.engines.streaming.profiler import PII_WARMUP_ROWS, STATE_FILE
 from dbldatagen_profiler.engines.streaming.state import ColumnState, analyze_sample
 from dbldatagen_profiler.model import (
+    EvidenceMethod,
     PiiClass,
     PrivacyPolicy,
     Profile,
@@ -121,24 +122,61 @@ def _run(
     return profiler.profile()
 
 
-def _comparable(profile: Profile) -> dict[str, Any]:
-    """Returns the profile without fields the streaming engine does not produce (string patterns are batch-only)."""
+def _comparable(profile: Profile, key_columns: frozenset[tuple[str, str]] = frozenset()) -> dict[str, Any]:
     data = profile.model_dump(mode="json")
     data.pop("created_at")
     data.pop("engine")
-    _drop_patterns(data)
+    _drop_batch_only_string_stats(data)
+    # Batch-only fields (streaming parity is follow-up P3.1b): cross-column dependencies, discovered keys,
+    # relationships with their conditioning, and the literal suppression on key and foreign-key columns.
+    data.pop("relationships")
+    for table in data["tables"]:
+        for field in ("dependencies", "primary_key", "unique_keys"):
+            table.pop(field)
+        for column in table["columns"]:
+            if (table["name"], column["name"]) not in key_columns:
+                continue
+            for stats, fields in (
+                ("numeric", ("min", "max", "quantiles", "histogram")),
+                ("temporal", ("min", "max", "quantiles")),
+                ("string", ("top_values",)),
+            ):
+                if column.get(stats) is not None:
+                    column[stats].update(dict.fromkeys(fields))
     return data
 
 
-def _drop_patterns(data: object) -> None:
+def _drop_batch_only_string_stats(data: object) -> None:
+    """Drops string statistics that the mergeable streaming state does not retain (top values and patterns)."""
     if isinstance(data, dict):
-        if isinstance(data.get("string"), dict):
-            data["string"]["patterns"] = None
+        string = data.get("string")
+        if isinstance(string, dict):
+            string["top_values"] = None
+            string["patterns"] = None
         for value in data.values():
-            _drop_patterns(value)
+            _drop_batch_only_string_stats(value)
     elif isinstance(data, list):
         for item in data:
-            _drop_patterns(item)
+            _drop_batch_only_string_stats(item)
+
+
+def _batch_key_columns(profile: Profile) -> frozenset[tuple[str, str]]:
+    """Returns (table, column) pairs of the batch profile's discovered keys and foreign keys."""
+    found = {
+        (table.name, name)
+        for table in profile.tables
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or [])
+        for name in key.columns
+    }
+    for relationship in profile.relationships or []:
+        found.update((relationship.child_table, name) for name in relationship.child_columns)
+        found.update((relationship.parent_table, name) for name in relationship.parent_columns)
+    return frozenset(found)
+
+
+def _assert_matches_batch(batch: Profile, stream: Profile) -> None:
+    keys = _batch_key_columns(batch)
+    _assert_equivalent(_comparable(batch, keys), _comparable(stream, keys))
 
 
 def _assert_equivalent(batch: object, stream: object, path: str = "") -> None:
@@ -191,7 +229,7 @@ def test_stream_matches_batch_profile(spark: SparkSession, tmp_path: Path, max_f
     stream = _run(spark, source, tmp_path / "checkpoint", max_files=max_files)
     checkpoint = read_checkpoint(tmp_path / "checkpoint" / "t" / STATE_FILE)
     assert checkpoint.batches == ((0, math.ceil(10 / max_files) - 1),)
-    _assert_equivalent(_comparable(batch), _comparable(stream))
+    _assert_matches_batch(batch, stream)
     columns = {column.name: column for column in stream.tables[0].columns}
     assert stream.tables[0].row_count == 150
     assert columns["big"].numeric is not None and columns["dec"].numeric is not None
@@ -425,6 +463,19 @@ def test_checkpoint_json_round_trips(spark: SparkSession) -> None:
     assert data["columns"][1]["min"] == str(-(2**63)) and data["columns"][2]["max"] == str(DECIMAL38_MAX)
 
 
+def test_checkpoint_written_before_evidence_enum_decodes() -> None:
+    path = Path(__file__).parent / "fixtures" / "checkpoint_v1_pre_evidence_enum.json"
+    checkpoint = read_checkpoint(path)
+    assert checkpoint.pii is not None
+    semantics, _ = checkpoint.pii
+    assert {name: [item.method for item in semantic.evidence] for name, semantic in semantics.items()} == {
+        "email": [EvidenceMethod.COLUMN_NAME, EvidenceMethod.EMAIL],
+        "account_id": [EvidenceMethod.COLUMN_NAME, EvidenceMethod.SAMPLE_UNIQUENESS],
+        "birth_date": [EvidenceMethod.COLUMN_NAME, EvidenceMethod.PLAUSIBLE_AGE],
+    }
+    assert encode_checkpoint(checkpoint)["pii"] == json.loads(path.read_text(encoding="utf-8"))["pii"]
+
+
 @pytest.mark.parametrize(
     ("content", "message"),
     [
@@ -478,9 +529,9 @@ def test_empty_batches_and_all_null_columns_match_batch(spark: SparkSession, tmp
     states = [state_for_dataframe(df.where("id < 0")), state_for_dataframe(df), state_for_dataframe(df.where("id < 0"))]
     merged = merge_states(merge_states(states[0], states[1]), states[2])
     stream = profile_states({"t": merged}, pii={"t": analyze_sample(merged)})
-    _assert_equivalent(_comparable(profile_dataframe("t", df)), _comparable(stream))
+    _assert_matches_batch(profile_dataframe("t", df), stream)
     empty = profile_states({"t": states[0]}, pii={"t": analyze_sample(states[0])})
-    _assert_equivalent(_comparable(profile_dataframe("t", df.where("id < 0"))), _comparable(empty))
+    _assert_matches_batch(profile_dataframe("t", df.where("id < 0")), empty)
     source = tmp_path / "source"
     _write_splits(df, source, 1)
     profiler = StreamingProfiler(
@@ -503,7 +554,7 @@ def test_stream_matches_batch_in_non_utc_session(spark: SparkSession, tmp_path: 
         assert spark.conf.get("spark.sql.session.timeZone") == "America/Los_Angeles"
     finally:
         spark.conf.set("spark.sql.session.timeZone", previous or "UTC")
-    _assert_equivalent(_comparable(batch), _comparable(stream))
+    _assert_matches_batch(batch, stream)
     ts = next(column for column in stream.tables[0].columns if column.name == "ts")
     assert ts.temporal is not None and ts.temporal.min == "2021-01-01T00:00:00Z"
 

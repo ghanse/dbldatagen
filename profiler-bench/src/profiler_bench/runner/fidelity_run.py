@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,12 +46,19 @@ def run_fidelity_samples(
     cell_timeout_s: float = DEFAULT_FIDELITY_CELL_TIMEOUT_S,
     worker_prefix: Sequence[str] | None = None,
     kill_grace_s: float = DEFAULT_WORKER_KILL_GRACE_S,
+    parallelism: int = 1,
+    cached_baseline: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+    real_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Scores one representative profile per build/dataset in an isolated worker.
 
-    Each (role, dataset) cell runs in a fresh subprocess with its own SparkSession.
-    All K paired seeds for that cell share the process. A crash in one cell cannot
-    affect any other cell.
+    Each (role, dataset) cell runs in a fresh subprocess with one SparkSession reused
+    across all K paired seeds for that cell (full runtime conf restored between seeds).
+    Cross-cell isolation, timeouts, and per-seed failure records are unchanged. A crash
+    in one cell cannot affect any other cell. Up to `parallelism` cells run at once; each
+    cell writes only its own sample files and records keep the serial order, so output
+    does not depend on `parallelism`. Datasets in `cached_baseline` reuse those baseline
+    records. Real datasets read their exports from the catalog cache `real_root`.
     """
     tier = str(policy.get("fidelity_tier", "s"))
     k = int(policy.get("fidelity_seeds", 5))
@@ -59,46 +67,60 @@ def run_fidelity_samples(
     spark_config = fidelity_spark or fidelity_spark_config(driver_memory=DEFAULT_FIDELITY_DRIVER_MEMORY)
     profiles = _representative_profiles(speed_records, datasets, tier)
     scorers = {"baseline": scorer_baseline, "candidate": scorer_candidate}
-    records: list[dict[str, Any]] = []
+    cached = cached_baseline or {}
     exe = python_exe or sys.executable
-    for case_index, dataset in enumerate(datasets):
-        order = rotate_order(0, case_index)
-        if dataset not in profiles.get("baseline", {}) or dataset not in profiles.get("candidate", {}):
-            for role in order:
-                for seed in seeds:
-                    records.append(
-                        _failed_seed(
-                            role,
-                            dataset,
-                            tier,
-                            seed,
-                            "MissingProfileError",
-                            "missing speed profile for fidelity scoring",
-                            samples_dir,
-                        )
+    plan: list[Future[list[dict[str, Any]]] | list[dict[str, Any]]] = []
+    with ThreadPoolExecutor(max_workers=max(1, int(parallelism))) as pool:
+        for case_index, dataset in enumerate(datasets):
+            order = rotate_order(0, case_index)
+            needs_profile = [role for role in order if not (role == "baseline" and dataset in cached)]
+            if any(dataset not in profiles.get(role, {}) for role in needs_profile):
+                for role in order:
+                    plan.append(
+                        [
+                            _failed_seed(
+                                role,
+                                dataset,
+                                tier,
+                                seed,
+                                "MissingProfileError",
+                                "missing speed profile for fidelity scoring",
+                                samples_dir,
+                            )
+                            for seed in seeds
+                        ]
                     )
-            continue
-        for role in order:
-            cell_records = _run_cell(
-                role=role,
-                dataset=dataset,
-                tier=tier,
-                seeds=seeds,
-                profile=profiles[role][dataset],
-                scorer=scorers[role],
-                samples_dir=samples_dir,
-                dataset_seed=dataset_seed,
-                fidelity_spark=spark_config,
-                cache_dir=cache_dir,
-                harness_hash=harness_hash,
-                metrics_config_hash=metrics_config_hash,
-                python_exe=exe,
-                cell_timeout_s=cell_timeout_s,
-                worker_prefix=worker_prefix,
-                kill_grace_s=kill_grace_s,
-            )
-            records.extend(cell_records)
-    return records
+                continue
+            for role in order:
+                if role not in needs_profile:
+                    reused = [dict(record) for record in cached[dataset]]
+                    for record in reused:
+                        _write_sample(samples_dir, record)
+                    plan.append(reused)
+                    continue
+                plan.append(
+                    pool.submit(
+                        _run_cell,
+                        role=role,
+                        dataset=dataset,
+                        tier=tier,
+                        seeds=seeds,
+                        profile=profiles[role][dataset],
+                        scorer=scorers[role],
+                        samples_dir=samples_dir,
+                        dataset_seed=dataset_seed,
+                        fidelity_spark=spark_config,
+                        cache_dir=cache_dir,
+                        harness_hash=harness_hash,
+                        metrics_config_hash=metrics_config_hash,
+                        real_root=real_root,
+                        python_exe=exe,
+                        cell_timeout_s=cell_timeout_s,
+                        worker_prefix=worker_prefix,
+                        kill_grace_s=kill_grace_s,
+                    )
+                )
+        return [record for item in plan for record in (item.result() if isinstance(item, Future) else item)]
 
 
 def score_one_seed(
@@ -123,6 +145,9 @@ def score_one_seed(
         )
         if scores.ceiling is None or scores.relative_reconstruction is None:
             raise RuntimeError("scorer did not produce ceiling-relative reconstruction")
+        applicability = {} if scores.structure is not None else {"structure_status": "not_applicable"}
+        if scores.privacy_status is not None:
+            applicability["privacy_status"] = scores.privacy_status
         return {
             "kind": "fidelity",
             "role": role,
@@ -132,10 +157,15 @@ def score_one_seed(
             "ok": True,
             "reconstruction": scores.reconstruction,
             "structure": scores.structure,
+            **applicability,
             "privacy_passed": scores.privacy_passed,
             "privacy_unmeasured": scores.privacy_unmeasured,
             "ceiling": scores.ceiling,
             "relative_reconstruction": scores.relative_reconstruction,
+            "discriminator_gap": scores.discriminator_gap,
+            "discriminator_auc": scores.discriminator_auc,
+            "discriminator_log_loss": scores.discriminator_log_loss,
+            "reconstruction_groups": scores.reconstruction_groups,
             "detail": scores.detail,
             "metrics_config_hash": scores.metrics_config_hash,
         }
@@ -192,6 +222,7 @@ def _run_cell(
     cache_dir: Path | None,
     harness_hash: str,
     metrics_config_hash: str,
+    real_root: Path | None,
     python_exe: str,
     cell_timeout_s: float,
     worker_prefix: Sequence[str] | None,
@@ -206,7 +237,9 @@ def _run_cell(
         seeds_path = tmp_path / "seeds.json"
         out_path = tmp_path / "cell.json"
         profile_path.write_text(json.dumps(profile, sort_keys=True, default=str))
-        scorer_path.write_text(json.dumps(_scorer_spec(scorer, cache_dir, harness_hash, metrics_config_hash)))
+        scorer_path.write_text(
+            json.dumps(_scorer_spec(scorer, cache_dir, harness_hash, metrics_config_hash, real_root))
+        )
         spark_path.write_text(json.dumps(fidelity_spark, sort_keys=True))
         seeds_path.write_text(json.dumps(list(seeds)))
         prefix = (
@@ -343,6 +376,7 @@ def _scorer_spec(
     cache_dir: Path | None,
     harness_hash: str,
     metrics_config_hash: str,
+    real_root: Path | None = None,
 ) -> dict[str, Any]:
     if isinstance(scorer, FakeScorer):
         return scorer.to_spec()
@@ -352,6 +386,7 @@ def _scorer_spec(
         cache_dir=cache_dir,
         harness_hash=harness_hash,
         metrics_config_hash=metrics_config_hash,
+        real_root=real_root,
     )
 
 

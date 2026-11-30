@@ -115,7 +115,7 @@ Status: `todo` · `in-progress` · `review` · `ready` (PR passed review, awaiti
 | P2.3 | Configurable PII handling policy: QIs substituted by default; per sensitivity / pii_class / column actions (substitute, generalize, suppress, drop, keep) (human decision 2026-11-18; contract `.polly/contracts/p2-3-pii-policy.md`) | P2.1 | merged (PR #21) |
 
 | P2.3a | PII policy follow-ups part 1: FK full-drop with undetected side, DOB shift on original entity keys, NaN/Inf error, small-space capacity pre-check, docs | P2.3 | merged (PR #23) |
-| P2.4 | Opt-in `perturb` PII action (noise / affine) to keep Pearson correlations on sensitive numeric and temporal columns (human decision 2026-11-21) | P2.3 | in-progress (cursor) |
+| P2.4 | Opt-in `perturb` PII action (noise / affine) to keep Pearson correlations on sensitive numeric and temporal columns (human decision 2026-11-21) | P2.3 | merged (PR #34) |
 | P2.5 | PII policy preset `keys_map_rest_perturb`: substitute (mapping) on PK/FK/unique keys, perturb on non-key numeric/temporal columns (sensitive/QI by default; `perturb_scope: all_numeric` optional) | P2.4 | queued (after PR #34) |
 | P2.3b | PII follow-ups: hidden entity-key column names must be checked case-insensitively (substitute.py ~L376-379; silent user-column loss); replace the _protect_column argument shim by updating the streaming call site | P2.3a, P3.1 | merged (PR #24) |
 
@@ -129,6 +129,10 @@ Status: `todo` · `in-progress` · `review` · `ready` (PR passed review, awaiti
 | P3.3 | Calibrate data-volume targets T_d from the frozen baseline and run the first data-volume baseline | P1.8, P3.2 | todo |
 | P1.5b | Benchmark change: fix project-then-sample bias in fidelity verifiers (metrics 1.9.0) | P1.5 | merged (PR #30) |
 | P1.8e | Refresh BASELINE.md under the fixed harness (metrics 1.9.0); serial run on a quiet machine | P1.5b | todo |
+| P1.6e | Discriminator-first accuracy gate: log-loss gap vs real-vs-real, key/ID feature exclusion (retail ceiling AUC 0.71), cross-table discriminator, policy 3.0.0 (contract `.polly/contracts/p1-6e-discriminator-first.md`) | P1.6d, P3.4a | queued (retail ceiling investigation running) |
+| P1.6g | Raise local fidelity parallelism (3 -> ~6, measured on a quiet machine); remote Databricks fidelity deferred | P1.6e | deferred |
+| P1.6h | Composite secondary path: once a dataset's discriminator AUC <= ~0.75, allow composite gains (>= 0.01, CI > 0) that don't worsen the discriminator gap beyond noise; thresholds calibrated from the policy-3 baseline | P1.6e, rsi-0009 | deferred (trigger: AUC leaves saturation) |
+| P3.1b | Long-term: streaming parity for batch-only fields (Pearson, histograms, Cramer's V, patterns; then quantile and frequent-item sketches) and a streaming-vs-batch check in the benchmark | P3.1 | deferred (long-term) |
 | P3.4a | Benchmark change (logged as benchmark_change, never mixed with a profiler proposal): wire real datasets into fidelity/evaluate as a separate HOLDOUT suite: skip structure scoring for ground_truth none; split each export into disjoint PK-hash halves for profiled sample vs privacy holdout, and use them for the real-vs-real ceiling | P3.4 | todo |
 | P3.4 | Real public datasets, exported via the Statement Execution API (chunked ARROW_STREAM) into the gitignored cache, never committed. Measured shortlist: samples.tpcds_sf1 (~180 MB: relational, real fan-out skew, decimals, QIs), samples.wanderbricks (~20 MB: map/struct/array, emails/phones, skewed hosts->properties), Marketplace Simulated Retail (CC BY 4.0, nested + CDC; needs install), samples.nyctaxi.trips (heavy tails, dirty values), TPC-H generated locally. Skip bakehouse. Export after the P1.8 baseline finishes | P1.3 | merged (PR #27) |
 

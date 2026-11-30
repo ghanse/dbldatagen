@@ -82,19 +82,27 @@ def string_paths(schema: T.StructType) -> list[tuple[tuple[str, ...], Column]]:
     return found
 
 
-def collect_shapes(df: DataFrame, exprs: Sequence[Column], k: int) -> dict[int, list[Shape]]:
+def collect_shapes(
+    df: DataFrame, exprs: Sequence[Column], k: int, excluded: Sequence[Sequence[str]] | None = None
+) -> dict[int, list[Shape]]:
     """Counts the shapes of every expression in one Spark job; returns them by expression index.
 
-    Rows longer than `MAX_VALUE_LENGTH`, with more than `MAX_RUNS` runs, or whose own shape has fewer than
+    Values listed in `excluded` for an expression (its emitted top values) are not counted. Rows longer than `MAX_VALUE_LENGTH`, with more than `MAX_RUNS` runs, or whose own shape has fewer than
     `MIN_LANGUAGE` strings are not counted. Only shapes with at least `k` rows are returned, at most
     `4 * MAX_PATTERNS` per expression and level.
     """
     if not exprs:
         return {}
+    skipped = excluded or [()] * len(exprs)
     values = (
         df.select(
             F.explode(
-                F.array(*[F.struct(F.lit(i).alias("c"), e.cast("string").alias("v")) for i, e in enumerate(exprs)])
+                F.array(
+                    *[
+                        F.struct(F.lit(i).alias("c"), _without(e.cast("string"), skip).alias("v"))
+                        for i, (e, skip) in enumerate(zip(exprs, skipped, strict=True))
+                    ]
+                )
             ).alias("s")
         )
         .select("s.c", "s.v")
@@ -149,6 +157,17 @@ def collect_shapes(df: DataFrame, exprs: Sequence[Column], k: int) -> dict[int, 
             )
         )
     return result
+
+
+def top_value_literals(column: ColumnProfile) -> list[str]:
+    """Returns the values of a column's `string.top_values`, or an empty list."""
+    stats = column.string
+    return [item.value for item in stats.top_values] if stats is not None and stats.top_values else []
+
+
+def _without(value: Column, skip: Sequence[str]) -> Column:
+    """Returns `value`, or null when it is one of `skip`."""
+    return F.when(~value.isin(*skip), value) if skip else value
 
 
 def _size_log(run: Column) -> Column:

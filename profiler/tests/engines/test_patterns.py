@@ -200,3 +200,19 @@ def test_dotted_field_names_are_not_read_as_nested_fields(spark: SparkSession) -
     assert [p.regex for p in nested_b.string.patterns or []] == [r"\d{4}-\d{3}"]
     assert [p.regex for p in outer_xy.string.patterns or []] == [r"[a-z]{4}[^\w\s]\d{4}"]
     assert dotted.name == "a.b" and outer_xy.name == "x.y"
+
+
+@pytest.mark.spark
+def test_patterns_describe_only_values_outside_top_values(spark: SparkSession) -> None:
+    top = ["ABC-123456", "DEF-654321", "GHI-111111"]
+    values = [v for v in top for _ in range(100)] + [f"{i:08d}" for i in range(20)]
+    df = spark.createDataFrame([(v,) for v in values], "ref string")
+
+    profile = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+    (column,) = profile.tables[0].columns
+
+    assert column.string is not None
+    assert [v.value for v in column.string.top_values or []] == top
+    (pattern,) = column.string.patterns or []
+    assert pattern.regex == r"\d{8}"
+    assert pattern.coverage == pytest.approx(20 / 320)
