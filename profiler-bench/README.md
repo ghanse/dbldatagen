@@ -306,7 +306,7 @@ not sensitive (no privacy class, in no quasi-identifier set, no profile semantic
 `privacy.min_value_count` of its real rows, e.g. a last name equal to a published day name. The value then gives
 nothing away beyond a k-safe category. Such hits are counted under `excused_cross_column_collisions` in the detail of
 both profile checks and do not fail them; the same value in a pattern, in the sensitive column's own top values, inside
-a longer string, or as a literal held by fewer than k rows of its column still fails.
+a longer string, across adjacent profile strings, or as a literal held by fewer than k rows of its column still fails.
 
 **Real datasets** (`--suite real`) adjust the data checks:
 - The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).

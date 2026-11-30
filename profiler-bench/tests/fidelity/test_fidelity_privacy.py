@@ -920,3 +920,27 @@ def test_substring_of_a_k_safe_literal_fails(spark: SparkSession, real: dict[str
     leaks = _profile_check(spark, frames, data)["profile.sensitive_value_leaks"]
     assert not leaks.passed
     assert any(k.startswith("sensitive_value_in_profile:customers.email:") and "top_values" in k for k in leaks.detail)
+
+
+def test_collision_spanning_adjacent_profile_strings_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    frames, data, status = _collision(real, profile)
+    products = next(t for t in data["tables"] if t["name"] == "products")
+    sku = next(c for c in products["columns"] if c["name"] == "sku")
+    halves = [status[:3], status[3:]]
+    sku["string"] = {**(sku.get("string") or {}), "top_values": [{"value": h, "frequency": 0.1} for h in halves]}
+    leaks = _profile_check(spark, frames, data)["profile.sensitive_value_leaks"]
+    assert not leaks.passed
+    assert leaks.detail["sensitive_value_in_profile:customers.email:$"] == 1.0
+    assert leaks.detail[privacy.EXCUSED] >= 1.0
+
+
+def test_in_profile_text_ignores_only_whole_safe_literals() -> None:
+    safe = {"$.a": "monday"}
+    alone = {"a": "Monday", "b": "x"}
+    assert not privacy._in_profile_text("monday", privacy._profile_text(alone), safe)
+    assert privacy._in_profile_text("monday", privacy._profile_text(alone), {})
+    assert privacy._in_profile_text("monday", privacy._profile_text({**alone, "c": "Mon", "d": "day"}), safe)
+    assert privacy._in_profile_text("monday", privacy._profile_text({**alone, "c": "Mondays"}), safe)
+    assert privacy._in_profile_text("monday", privacy._profile_text({**alone, "c": "Monday"}), safe)
