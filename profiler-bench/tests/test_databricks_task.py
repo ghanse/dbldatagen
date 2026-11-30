@@ -145,7 +145,7 @@ def test_speed_isolation_rejects_interactive_spark_job(monkeypatch: pytest.Monke
 def test_current_run_id_uses_dbutils_java_value(monkeypatch: pytest.MonkeyPatch) -> None:
     class JavaLong:
         def __str__(self) -> str:
-            return "42"
+            return "RunId(42)"
 
     current_run = SimpleNamespace(isDefined=lambda: True, get=lambda: JavaLong())
     context = SimpleNamespace(currentRunId=lambda: current_run)

@@ -12,6 +12,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -185,7 +186,11 @@ def _current_run_id(spark: Any) -> tuple[int, str]:
         run_id = context.currentRunId()
         if not run_id.isDefined():
             raise RuntimeError("Databricks task context has no current run id") from None
-        return int(str(run_id.get())), "dbutils.currentRunId"
+        text = str(run_id.get())
+        match = re.fullmatch(r"(?:RunId\()?([0-9]+)\)?", text)
+        if match is None:
+            raise RuntimeError(f"unrecognized Databricks current run id: {text!r}") from None
+        return int(match.group(1)), "dbutils.currentRunId"
 
 
 def _cluster_spec(spark: Any) -> dict[str, Any]:
