@@ -7,6 +7,7 @@ from decimal import Decimal
 import jsonschema
 import pytest
 from pyspark.sql import Column, DataFrame, Row, SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
@@ -123,6 +124,119 @@ def test_default_chunks_produce_byte_identical_profiles_across_runs(spark: Spark
     ]
 
     assert normalized[0].model_dump_json() == normalized[1].model_dump_json()
+
+
+def test_repartitioned_input_produces_byte_identical_profiles_across_runs(spark: SparkSession) -> None:
+    frame = (
+        spark.range(60_000)
+        .selectExpr(
+            "(4611686018427387904 + (id * 2654435761) % 1000000007 * 1000)::BIGINT AS amount",
+            "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+            "SIN(id) * 1e9 AS score",
+            "TIMESTAMP_MICROS(946684800000000 + (id * 7919) % 100000 * 1000001) AS seen_at",
+            "REPEAT('x', CAST(id % 9 AS INT)) AS label",
+            "id % 3 = 0 AS flagged",
+            "SEQUENCE(0, CAST(id % 5 AS INT)) AS items",
+        )
+        .repartition(8)
+    )
+
+    profiles = [
+        profile_dataframe("repartitioned", frame, detect_pii=False).model_copy(
+            update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}
+        )
+        for _ in range(2)
+    ]
+
+    assert profiles[0].tables[0].columns[0].numeric is not None
+    assert profiles[0].tables[0].columns[0].numeric.quantiles is not None
+    assert profiles[0].model_dump_json() == profiles[1].model_dump_json()
+
+
+def _row_orders(frame: DataFrame, column: str) -> list[DataFrame]:
+    return [
+        frame,
+        frame.repartition(16),
+        frame.orderBy(F.desc(column)).coalesce(3),
+        frame.repartition(5).orderBy(column),
+    ]
+
+
+def test_profiles_do_not_depend_on_input_row_order(spark: SparkSession) -> None:
+    frame = spark.range(20_000).selectExpr(
+        "SIN(id) * 1e9 AS score",
+        "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+        "REPEAT('x', CAST(id % 9 AS INT)) AS label",
+        "id % 3 = 0 AS flagged",
+        "TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> COS(id + x) * 1e6) AS readings",
+        "MAP('a', SIN(id) * 1e3) AS tags",
+        "NAMED_STRUCT('weight', TAN(id) * 1e3) AS detail",
+    )
+
+    profiles = [
+        profile_dataframe("ordered", variant, detect_pii=False)
+        .model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)})
+        .model_dump_json()
+        for variant in _row_orders(frame, "score")
+    ]
+
+    assert all(profile == profiles[0] for profile in profiles)
+
+
+def test_nested_moments_do_not_depend_on_exploded_row_order(spark: SparkSession) -> None:
+    exploded = (
+        spark.range(20_000)
+        .selectExpr("TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> SIN(id * 7 + x) * 1e6) AS readings")
+        .select(F.explode("readings").alias(spark_engine._VALUE))
+    )
+    field = T.StructField("element", T.DoubleType(), False)
+
+    profiles = [
+        spark_engine._profile_nested_fields(variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy())
+        for variant in _row_orders(exploded, spark_engine._VALUE)
+    ]
+
+    assert profiles[0][0].numeric is not None
+    assert profiles[0][0].numeric.stddev is not None
+    assert all(profile == profiles[0] for profile in profiles)
+
+
+def test_order_sensitive_aggregates_coalesce_to_one_partition_up_to_the_value_threshold(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = spark.range(100).selectExpr("id AS dense", "IF(id < 40, id, NULL) AS sparse").repartition(4)
+
+    def groups(dense: int, sparse: int) -> list[tuple[int, list[Column], list[Column]]]:
+        return [
+            (support, *spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
+            for index, (name, support) in enumerate((("dense", dense), ("sparse", sparse)))
+        ]
+
+    calls: list[tuple[bool, list[str]]] = []
+    collect = spark_engine._collect_aggregate
+
+    def recording_collect(df: DataFrame, expressions: list[Column]) -> dict[str, object]:
+        result = collect(df, expressions)
+        calls.append((df is not frame, sorted(result)))
+        return result
+
+    monkeypatch.setattr(spark_engine, "_collect_aggregate", recording_collect)
+
+    split = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40), max_deterministic_values=40)
+    single = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40))
+    spark_engine._collect_order_sensitive_aggregates(frame, groups(1_000_001, 1_000_000))
+
+    assert spark_engine._DETERMINISTIC_MAX_VALUES == 1_000_000
+    assert calls == [
+        (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
+        (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
+        (True, ["c0_mean", "c0_quantiles", "c0_stddev", "c1_mean", "c1_quantiles", "c1_stddev"]),
+        (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
+        (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
+    ]
+    assert split.keys() == single.keys()
+    for key, value in split.items():
+        assert value == (single[key] if key.endswith("_quantiles") else pytest.approx(single[key], rel=1e-12))
 
 
 def test_chunked_aggregate_merge_order_follows_schema(spark: SparkSession) -> None:
@@ -326,8 +440,7 @@ def test_pearson_dependencies_use_a_separate_aggregate(spark: SparkSession, monk
 
     assert len(calls) == 2
     assert all("p0_" not in expression for expression in calls[0])
-    assert len(calls[1]) == 2
-    assert all("p0_" in expression for expression in calls[1])
+    assert sum("p0_" in expression for expression in calls[1]) == 2
 
 
 def test_pearson_dependencies_skip_near_deterministic_and_key_like_pairs(spark: SparkSession) -> None:
