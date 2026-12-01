@@ -94,7 +94,11 @@ def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
     pairs = stream.getvalue()
     completed = subprocess.run(
         [CLI, "bundle", "run", "-t", TARGET, "--profile", PROFILE, job, "--no-wait", "--params", pairs],
-        cwd=bundle_root, env=_environment(), check=True, capture_output=True, text=True,
+        cwd=bundle_root,
+        env=_environment(),
+        check=True,
+        capture_output=True,
+        text=True,
     )
     output = completed.stdout + completed.stderr
     url_match = re.search(r"Run URL:\s*(https?://\S+)", output)
@@ -123,7 +127,9 @@ def poll(run_id: int, timeout_s: float) -> dict[str, Any]:
             time.sleep(15)
             continue
         state = payload.get("state") or {}
-        print(f"run_id={run_id} lifecycle={state.get('life_cycle_state')} result={state.get('result_state')}", flush=True)
+        print(
+            f"run_id={run_id} lifecycle={state.get('life_cycle_state')} result={state.get('result_state')}", flush=True
+        )
         if state.get("life_cycle_state") in TERMINAL:
             if state.get("result_state") != "SUCCESS":
                 raise RuntimeError(f"Databricks run {run_id} failed: {state}")
@@ -135,7 +141,19 @@ def poll(run_id: int, timeout_s: float) -> dict[str, Any]:
 
 def download(experiment_id: str, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
-    _run([CLI, "fs", "cp", f"dbfs:{VOLUME_ROOT}/runs/{experiment_id}", str(destination), "--recursive", "--overwrite", "--profile", PROFILE])
+    _run(
+        [
+            CLI,
+            "fs",
+            "cp",
+            f"dbfs:{VOLUME_ROOT}/runs/{experiment_id}",
+            str(destination),
+            "--recursive",
+            "--overwrite",
+            "--profile",
+            PROFILE,
+        ]
+    )
 
 
 def _arguments() -> argparse.Namespace:

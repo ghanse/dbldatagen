@@ -279,9 +279,9 @@ standard errors. Reports carry counts and rates, never values.
 | Check | Passes when |
 |---|---|
 | `<table>.synth_table_present`, `<table>.synth_columns_present`, `<table>.synth_rows_present` | the synth has the table, every real column with the same type, and rows when the real table has rows; a check that cannot be measured because its table or columns are missing is reported as failed, so an empty sampler fails |
-| `<table>.copy_rate_excess` | share of synth rows identical to a real row exceeds the holdout's by at most 0.01 |
-| `<table>.partial_copy_rate_excess` | for up to 20 seeded column pairs, excluding primary and foreign key columns (their values follow from the key structure), the share of synth rows whose pair of values is unique in the real table exceeds the holdout's by at most 0.01; this catches row-aligned copying of a subset of columns |
-| `<table>.dcr_ratio` | median distance to closest real record, synth over holdout, is at least 0.5 (independent samples measured 0.68–1.27; a copy scores 0) |
+| `<table>.copy_rate_excess` | share of synth rows identical to a real row exceeds the holdout's by at most 0.01; skipped when the table's manifest sets `privacy_role: calendar` |
+| `<table>.partial_copy_rate_excess` | for up to 20 seeded column pairs, excluding primary and foreign key columns (their values follow from the key structure), the share of synth rows whose pair of values is unique in the real table exceeds the holdout's by at most 0.01; this catches row-aligned copying of a subset of columns; skipped for `privacy_role: calendar` tables |
+| `<table>.dcr_ratio` | median distance to closest real record, synth over holdout, is at least 0.5 (independent samples measured 0.68–1.27; a copy scores 0); skipped for `privacy_role: calendar` tables |
 | `<table>.<column>.value_leak_rate_excess` | share of distinct sensitive real values found in the synth exceeds the holdout's by at most 0.001 |
 | `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.01 |
 | `profile.sensitive_value_leaks` | no sensitive real value equals a string of the profile JSON or appears in a scanned profile-text blob; every sensitive value (all rows) is checked against a bounded profile candidate set (decoded strings, concat, required literals, and fully enumerated small branch languages) and fails with `sensitive_value_in_profile` on a hit; every profile string is closed (below); every profile regex is in the allowlisted dialect; sensitive-column patterns pass the structural rule below; and no sensitive value in a seeded sample of 2,000 per column is fully matched by a small-language alternation branch of any other profile regex or contains a rare required literal of one |
@@ -301,12 +301,14 @@ for each profile string that holds it. The concatenation of all strings counts o
 holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
 `<reason>:<path>` detail keys that locate them.
 
-One collision is excused: a sensitive value that equals a `top_values` literal of another column, when that column is
-not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs in at least
-`privacy.min_value_count` of its real rows, e.g. a last name equal to a published day name. The value then gives
-nothing away beyond a k-safe category. Such hits are counted under `excused_cross_column_collisions` in the detail of
-both profile checks and do not fail them; the same value in a pattern, in the sensitive column's own top values, inside
-a longer string, across adjacent profile strings, or as a literal held by fewer than k rows of its column still fails.
+One collision is excused: a sensitive value that lies wholly inside `top_values` literals of other columns, when each
+such column is not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs
+in at least `privacy.min_value_count` of its real rows, e.g. a last name equal to or inside a published category label.
+Every character of each match must lie inside one such k-safe literal, or inside a run of adjacent ones in the
+concatenation. The value then gives nothing away beyond k-safe categories. Such hits are counted under
+`excused_cross_column_collisions` in the detail of both profile checks and do not fail them; the same value in a
+pattern, in the sensitive column's own top values, inside any other string, across a k-safe literal and any other
+profile string, or inside a literal held by fewer than k rows of its column still fails.
 
 **Real datasets** (`--suite real`) adjust the data checks:
 - The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).
@@ -330,6 +332,13 @@ a longer string, across adjacent profile strings, or as a literal held by fewer 
 - Each record's `holdout_overlap` gives, per table, the holdout rows and the share also in `profiled`. The
   `real_holdout` gate lists each dataset's privacy status and its unmeasured, underpowered, and shuffled-control
   checks.
+
+**Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;
+`time_dim` when present) skip row-level copy, partial-copy, and DCR checks. Those tables are finite enumerated
+calendars: matching unique column pairs or near-zero DCR is expected of any faithful sampler and is not evidence of
+row copying. The role is set on the manifest only — never inferred from the candidate profile. Value-leak and
+quasi-identifier checks, and the profile-level `sensitive_value_leaks` / `k_threshold` scans, still run. Skipped
+tables are listed on the privacy score as `skipped_calendar_tables`.
 
 Known gap: on a key-only table, a 5% copy can stay below the shuffled chance level when the rest of the synth matches
 real key pairs less often than the shuffle does (Wanderbricks `property_amenities`). The power check then reports

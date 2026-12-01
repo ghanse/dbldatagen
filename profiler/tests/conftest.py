@@ -1,6 +1,7 @@
 import json
 import shutil
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,7 @@ EXAMPLES = sorted((SPEC_DIR / "examples").glob("*.json"))
 
 
 @pytest.fixture
-def local_tmp_path() -> Path:
+def local_tmp_path() -> Iterator[Path]:
     """Returns a driver-local path for tests that require POSIX permissions."""
     local_disk = Path("/local_disk0")
     path = Path(tempfile.mkdtemp(prefix="profiler-test-", dir=local_disk if local_disk.is_dir() else None))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import sys
 from pathlib import Path
@@ -48,7 +49,7 @@ def test_speed_order_is_stable_and_can_reverse() -> None:
 def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
     experiment_id = "experiment-a"
     position = speed_order(experiment_id).index("candidate")
-    args = SimpleNamespace(
+    args = argparse.Namespace(
         command="run-speed-position",
         experiment_id=experiment_id,
         position=str(position),
@@ -68,7 +69,7 @@ def test_installed_profiler_identity_rejects_wrong_speed_position_role(monkeypat
     experiment_id = "experiment-a"
     expected_role = speed_order(experiment_id)[0]
     installed_role = "candidate" if expected_role == "baseline" else "baseline"
-    args = SimpleNamespace(command="run-speed-position", experiment_id=experiment_id, position="0")
+    args = argparse.Namespace(command="run-speed-position", experiment_id=experiment_id, position="0")
     monkeypatch.setenv(task.INSTALLED_ROLE_ENV, installed_role)
     monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
 
@@ -77,7 +78,7 @@ def test_installed_profiler_identity_rejects_wrong_speed_position_role(monkeypat
 
 
 def test_bundle_speed_handoff_preserves_full_fidelity_sample_count() -> None:
-    args = SimpleNamespace(seeds="", fidelity_seeds="0,1,2,3,4")
+    args = argparse.Namespace(seeds="", fidelity_seeds="0,1,2,3,4")
     fidelity_seed_count = task._fidelity_seed_count(args)
     run = {
         "datasets": ["edge"],
@@ -117,9 +118,7 @@ def _spark(*, active_jobs: list[int] | None = None) -> SimpleNamespace:
                 "spark.databricks.job.runId": "42",
             }
         ),
-        sparkContext=SimpleNamespace(
-            statusTracker=lambda: SimpleNamespace(getActiveJobsIds=lambda: active_jobs or [])
-        ),
+        sparkContext=SimpleNamespace(statusTracker=lambda: SimpleNamespace(getActiveJobsIds=lambda: active_jobs or [])),
     )
 
 

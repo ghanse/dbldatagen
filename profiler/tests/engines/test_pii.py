@@ -1355,9 +1355,7 @@ def test_non_pii_profile_stats_are_identical_after_substitution(spark: SparkSess
     assert before.numeric.stddev == pytest.approx(after.numeric.stddev)
 
 
-def test_cli_detect_and_substitute_end_to_end(
-    spark: SparkSession, tmp_path: Path, local_tmp_path: Path
-) -> None:
+def test_cli_detect_and_substitute_end_to_end(spark: SparkSession, tmp_path: Path, local_tmp_path: Path) -> None:
     source = tmp_path / "source"
     semantic_path = tmp_path / "semantic.json"
     profile_path = tmp_path / "profile.json"

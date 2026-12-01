@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from functools import reduce
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
@@ -118,6 +118,7 @@ class RealTable:
         primary_key: Primary key columns, when the documented key holds in the data.
         unique_keys: Other unique column sets.
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
+        privacy_role: Privacy-guard role passed through to the manifest table (see `manifest.Table`).
         description: What the table holds.
     """
 
@@ -128,6 +129,7 @@ class RealTable:
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
     privacy: Mapping[str, Privacy] = field(default_factory=dict)
+    privacy_role: Literal["calendar"] | None = None
     description: str = ""
 
     @property
@@ -187,6 +189,7 @@ class RealDataset:
                     primary_key=spec.primary_key,
                     unique_keys=spec.unique_keys,
                     columns=spec.manifest_columns(),
+                    privacy_role=spec.privacy_role,
                     files=max(1, min(files, rows)),
                 )
             )
@@ -370,9 +373,7 @@ def load_part(
     """Returns the tables of one benchmark part as Spark DataFrames, materializing it first if needed."""
     instance = materialize_part(dataset, tier, part, root, check_hash)
     return {
-        t.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
-            spark_fs_path(instance.table_path(t.name))
-        )
+        t.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(spark_fs_path(instance.table_path(t.name)))
         for t in instance.manifest.tables
     }
 
@@ -494,9 +495,7 @@ def subset(dataset: RealDataset, tables: Mapping[str, pa.Table], cap: int) -> di
             columns = specs[name].primary_key or [f.name for f in table.schema if not pa.types.is_nested(f.type)]
             table = table.filter(_hash_below(table, columns, name, cap / table.num_rows))
         references = [
-            _references(table, fk, kept[fk.parent_table])
-            for fk in dataset.foreign_keys
-            if fk.child_table == name
+            _references(table, fk, kept[fk.parent_table]) for fk in dataset.foreign_keys if fk.child_table == name
         ]
         if references:
             table = table.filter(reduce(pc.and_, references))
