@@ -198,6 +198,16 @@ def _cluster_spec(spark: Any) -> dict[str, Any]:
     }
 
 
+def _lane_identity(spark: Any) -> dict[str, Any]:
+    tags = "spark.databricks.clusterUsageTags."
+    cluster_id = str(spark.conf.get(f"{tags}clusterId"))
+    cluster_name = str(spark.conf.get(f"{tags}clusterName"))
+    match = re.search(r"profiler-bench-lane-([1-3])", cluster_name)
+    if match is None:
+        raise RuntimeError(f"benchmark task is not running on a lane cluster: {cluster_name}")
+    return {"lane": int(match.group(1)), "cluster_id": cluster_id}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -539,6 +549,7 @@ def _run_build(args: argparse.Namespace) -> int:
                 "harness": role_meta["harness"],
                 "not_measured": policy.get("not_measured", []),
                 "cluster_spec": _cluster_spec(spark),
+                **_lane_identity(spark),
             },
         )
     else:
