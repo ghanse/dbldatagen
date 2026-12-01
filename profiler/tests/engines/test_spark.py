@@ -1,6 +1,7 @@
 """Tests for the baseline PySpark profiling engine."""
 
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from itertools import pairwise
@@ -8,6 +9,7 @@ from itertools import pairwise
 import jsonschema
 import pytest
 from pyspark.sql import Column, DataFrame, Row, SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
@@ -16,12 +18,15 @@ from dbldatagen_profiler.engines.spark.engine import _histogram, _logical_type, 
 from dbldatagen_profiler.model import (
     LogicalType,
     PrivacyPolicy,
+    Profile,
+    Sensitivity,
     TableProfile,
     ValueTreatment,
     dump_profile,
     load_profile,
     profile_json_schema,
 )
+from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
@@ -49,7 +54,9 @@ def _wide_varied_frame(spark: SparkSession) -> DataFrame:
                 f"IF({null}, NULL, CAST((id + {index}) % 4 AS INT)) AS category{index}_id",
             ]
         )
-    return spark.range(100).selectExpr(*expressions)
+    # Pin the test topology so floating aggregate merge order is comparable
+    # across local Spark and large multi-node Databricks clusters.
+    return spark.range(100, numPartitions=2).selectExpr(*expressions)
 
 
 def _exact_aggregate_statistics(table: TableProfile) -> dict[str, object]:
@@ -130,6 +137,119 @@ def test_default_chunks_produce_byte_identical_profiles_across_runs(spark: Spark
     ]
 
     assert normalized[0].model_dump_json() == normalized[1].model_dump_json()
+
+
+def test_repartitioned_input_produces_byte_identical_profiles_across_runs(spark: SparkSession) -> None:
+    frame = (
+        spark.range(60_000)
+        .selectExpr(
+            "(4611686018427387904 + (id * 2654435761) % 1000000007 * 1000)::BIGINT AS amount",
+            "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+            "SIN(id) * 1e9 AS score",
+            "TIMESTAMP_MICROS(946684800000000 + (id * 7919) % 100000 * 1000001) AS seen_at",
+            "REPEAT('x', CAST(id % 9 AS INT)) AS label",
+            "id % 3 = 0 AS flagged",
+            "SEQUENCE(0, CAST(id % 5 AS INT)) AS items",
+        )
+        .repartition(8)
+    )
+
+    profiles = [
+        profile_dataframe("repartitioned", frame, detect_pii=False).model_copy(
+            update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}
+        )
+        for _ in range(2)
+    ]
+
+    assert profiles[0].tables[0].columns[0].numeric is not None
+    assert profiles[0].tables[0].columns[0].numeric.quantiles is not None
+    assert profiles[0].model_dump_json() == profiles[1].model_dump_json()
+
+
+def _row_orders(frame: DataFrame, column: str) -> list[DataFrame]:
+    return [
+        frame,
+        frame.repartition(16),
+        frame.orderBy(F.desc(column)).coalesce(3),
+        frame.repartition(5).orderBy(column),
+    ]
+
+
+def test_profiles_do_not_depend_on_input_row_order(spark: SparkSession) -> None:
+    frame = spark.range(20_000).selectExpr(
+        "SIN(id) * 1e9 AS score",
+        "((id * 40503) % 1000003 / 7.0)::DECIMAL(18,4) AS price",
+        "REPEAT('x', CAST(id % 9 AS INT)) AS label",
+        "id % 3 = 0 AS flagged",
+        "TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> COS(id + x) * 1e6) AS readings",
+        "MAP('a', SIN(id) * 1e3) AS tags",
+        "NAMED_STRUCT('weight', TAN(id) * 1e3) AS detail",
+    )
+
+    profiles = [
+        profile_dataframe("ordered", variant, detect_pii=False)
+        .model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)})
+        .model_dump_json()
+        for variant in _row_orders(frame, "score")
+    ]
+
+    assert all(profile == profiles[0] for profile in profiles)
+
+
+def test_nested_moments_do_not_depend_on_exploded_row_order(spark: SparkSession) -> None:
+    exploded = (
+        spark.range(20_000)
+        .selectExpr("TRANSFORM(SEQUENCE(0, CAST(id % 5 AS INT)), x -> SIN(id * 7 + x) * 1e6) AS readings")
+        .select(F.explode("readings").alias(spark_engine._VALUE))
+    )
+    field = T.StructField("element", T.DoubleType(), False)
+
+    profiles = [
+        spark_engine._profile_nested_fields(variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy(), True)
+        for variant in _row_orders(exploded, spark_engine._VALUE)
+    ]
+
+    assert profiles[0][0].numeric is not None
+    assert profiles[0][0].numeric.stddev is not None
+    assert all(profile == profiles[0] for profile in profiles)
+
+
+def test_order_sensitive_aggregates_coalesce_to_one_partition_up_to_the_value_threshold(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = spark.range(100).selectExpr("id AS dense", "IF(id < 40, id, NULL) AS sparse").repartition(4)
+
+    def groups(dense: int, sparse: int) -> list[tuple[int, list[Column], list[Column]]]:
+        return [
+            (support, *spark_engine._order_sensitive_expressions(frame[name], T.LongType(), index))
+            for index, (name, support) in enumerate((("dense", dense), ("sparse", sparse)))
+        ]
+
+    calls: list[tuple[bool, list[str]]] = []
+    collect = spark_engine._collect_aggregate
+
+    def recording_collect(df: DataFrame, expressions: list[Column]) -> dict[str, object]:
+        result = collect(df, expressions)
+        calls.append((df is not frame, sorted(result)))
+        return result
+
+    monkeypatch.setattr(spark_engine, "_collect_aggregate", recording_collect)
+
+    split = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40), max_deterministic_values=40)
+    single = spark_engine._collect_order_sensitive_aggregates(frame, groups(100, 40))
+    spark_engine._collect_order_sensitive_aggregates(frame, groups(1_000_001, 1_000_000))
+
+    assert spark_engine._DETERMINISTIC_MAX_VALUES == 1_000_000
+    assert calls == [
+        (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
+        (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
+        (True, ["c0_mean", "c0_quantiles", "c0_stddev", "c1_mean", "c1_quantiles", "c1_stddev"]),
+        (True, ["c1_mean", "c1_quantiles", "c1_stddev"]),
+        (False, ["c0_mean", "c0_quantiles", "c0_stddev"]),
+    ]
+    assert split.keys() == single.keys()
+    for key, value in split.items():
+        assert value == (single[key] if key.endswith("_quantiles") else pytest.approx(single[key], rel=1e-12))
 
 
 def test_chunked_aggregate_merge_order_follows_schema(spark: SparkSession) -> None:
@@ -333,8 +453,7 @@ def test_pearson_dependencies_use_a_separate_aggregate(spark: SparkSession, monk
 
     assert len(calls) == 2
     assert all("p0_" not in expression for expression in calls[0])
-    assert len(calls[1]) == 2
-    assert all("p0_" in expression for expression in calls[1])
+    assert sum("p0_" in expression for expression in calls[1]) == 2
 
 
 def test_pearson_dependencies_skip_near_deterministic_and_key_like_pairs(spark: SparkSession) -> None:
@@ -369,6 +488,219 @@ def test_profiles_empty_table(spark: SparkSession) -> None:
     assert table.columns[0].null_fraction == 0.0
     assert table.columns[0].distinct_count is not None
     assert table.columns[0].distinct_count.value == 0
+
+
+def test_string_top_values_are_exact_k_safe_and_deterministic(spark: SparkSession) -> None:
+    values = ["blue"] * 20 + ["red"] * 20 + ["rare"] + [None]
+    frame = spark.createDataFrame([(value,) for value in values], "category string").repartition(3)
+
+    first = profile_dataframe("t", frame)
+    second = profile_dataframe("t", frame)
+    stats = first.tables[0].columns[0].string
+
+    assert stats is not None and stats.top_values is not None
+    assert [item.value for item in stats.top_values] == ["blue", "red"]
+    assert [item.frequency for item in stats.top_values] == pytest.approx([20 / 41, 20 / 41])
+    assert first.tables[0].columns[0].semantic is None
+    assert first.tables[0].columns[0].model_dump() == second.tables[0].columns[0].model_dump()
+
+
+def test_string_top_values_honor_custom_k_cap_and_tie_order(spark: SparkSession) -> None:
+    values = [f"value-{index:02d}" for index in range(32) for _ in range(3)]
+    frame = spark.createDataFrame([(value,) for value in values], "category string")
+
+    stats = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=3)).tables[0].columns[0].string
+
+    assert stats is not None and stats.top_values is not None
+    assert [item.value for item in stats.top_values] == [f"value-{index:02d}" for index in range(32)]
+    assert all(item.frequency == pytest.approx(3 / 96) for item in stats.top_values)
+
+
+def _normalized_profile_json(profile: Profile) -> str:
+    return profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}).model_dump_json()
+
+
+def _spark_job_count(spark: SparkSession, run: Callable[[], object]) -> int:
+    group = f"profiler-string-jobs-{time.time_ns()}"
+    spark.sparkContext.setJobGroup(group, group)
+    run()
+    return len(spark.sparkContext.statusTracker().getJobIdsForGroup(group))
+
+
+def _patch_value_count_fold(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
+    spark_engine._FOLD_VALUE_COUNTS_CACHE.clear()
+    monkeypatch.setattr(spark_engine, "_fold_value_counts", lambda _session, fold=fold: fold)
+
+
+def test_older_spark_session_keeps_value_count_fallback(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    spark_engine._FOLD_VALUE_COUNTS_CACHE.clear()
+    monkeypatch.setattr(spark_engine, "_session_version_tuple", lambda _session: (3, 5, 0))
+
+    assert spark_engine._fold_value_counts(spark) is False
+
+
+def test_folded_string_top_values_match_groupby_output(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = spark.createDataFrame(
+        [(("gold", ["vip", "vip"]),)] * 90 + [(("silver", ["new", "new"]),)] * 10,
+        "payload struct<tier:string,tags:array<string>>",
+    ).cache()
+    frame.count()
+
+    _patch_value_count_fold(monkeypatch, False)
+    groupby_profile = profile_dataframe("categorical", frame)
+    _patch_value_count_fold(monkeypatch, True)
+    folded_profile = profile_dataframe("categorical", frame)
+
+    assert _normalized_profile_json(folded_profile) == _normalized_profile_json(groupby_profile)
+    frame.unpersist()
+
+
+def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = [
+        spark.createDataFrame([("consumer", "US", "AMER")] * 100, "segment string, country string, region string"),
+        spark.createDataFrame([("books", "media")] * 100, "category string, department string"),
+        spark.createDataFrame([("delivered",)] * 100, "status string"),
+    ]
+    for frame in frames:
+        frame.cache().count()
+
+    def count_jobs(*, fold: bool) -> int:
+        _patch_value_count_fold(monkeypatch, fold)
+        return _spark_job_count(
+            spark,
+            lambda: [profile_dataframe(f"retail_{index}", frame) for index, frame in enumerate(frames)],
+        )
+
+    with_groupby = count_jobs(fold=False)
+    folded = count_jobs(fold=True)
+
+    # Each of the three grouped fallback actions resolves to three Spark jobs
+    # with local[2]/two shuffle partitions; folded counts add no jobs.
+    assert (with_groupby, folded) == (24, 15)
+    for frame in frames:
+        frame.unpersist()
+
+
+def test_qualifying_quasi_identifier_emits_top_values(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Boston",)] * 10 + [("New York",)] * 10, "city string")
+
+    column = profile_dataframe("t", frame).tables[0].columns[0]
+
+    assert column.semantic is not None and column.semantic.sensitivity == Sensitivity.QUASI_IDENTIFIER
+    assert column.string is not None and [item.value for item in column.string.top_values or []] == [
+        "Boston",
+        "New York",
+    ]
+
+
+def test_high_distinct_long_tail_does_not_emit_top_values(spark: SparkSession) -> None:
+    values = ["common"] * 100 + [f"rare-{index}" for index in range(65)]
+    frame = spark.createDataFrame([(value,) for value in values], "unknown string")
+
+    column = profile_dataframe("t", frame).tables[0].columns[0]
+
+    assert column.string is not None and column.string.top_values is None
+
+
+@pytest.mark.parametrize(("common", "emitted"), [(90, True), (89, False)], ids=["at-90-percent", "below-boundary"])
+def test_top_values_require_90_percent_coverage(spark: SparkSession, common: int, emitted: bool) -> None:
+    values = ["common"] * common + [f"rare-{index}" for index in range(100 - common)]
+    frame = spark.createDataFrame([(value,) for value in values], "unknown string")
+
+    top_values = profile_dataframe("t", frame).tables[0].columns[0].string
+
+    assert top_values is not None
+    assert (top_values.top_values is not None) is emitted
+
+
+def test_high_dimensional_string_literals_are_suppressed_as_a_linkage_set(spark: SparkSession) -> None:
+    schema = ", ".join(f"c{index} string" for index in range(17))
+    frame = spark.createDataFrame([tuple(f"value-{index}" for index in range(17))] * 10, schema)
+
+    columns = profile_dataframe("t", frame).tables[0].columns
+
+    assert all(column.string is not None and column.string.top_values is None for column in columns)
+
+
+@pytest.mark.parametrize(
+    ("detect_pii", "privacy", "policy"),
+    [
+        (False, None, None),
+        (True, PrivacyPolicy(enumerations=ValueTreatment.SUPPRESSED), None),
+        (True, None, PiiPolicy(columns={"t.category": PiiRule(action=PiiAction.KEEP)})),
+    ],
+    ids=["pii-detection-off", "enumerations-suppressed", "pii-policy-rule"],
+)
+def test_string_top_values_are_suppressed_by_privacy_controls(
+    spark: SparkSession, detect_pii: bool, privacy: PrivacyPolicy | None, policy: PiiPolicy | None
+) -> None:
+    frame = spark.createDataFrame([("public",)] * 20, "category string")
+
+    column = (
+        profile_dataframe("t", frame, detect_pii=detect_pii, privacy=privacy, pii_policy=policy).tables[0].columns[0]
+    )
+
+    assert column.string is not None and column.string.top_values is None
+
+
+def test_sensitivity_policy_rule_suppresses_top_values(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Boston",)] * 10 + [("New York",)] * 10, "city string")
+    defaults = PiiPolicy().sensitivity
+    policy = PiiPolicy(sensitivity={**defaults, Sensitivity.QUASI_IDENTIFIER: PiiRule(action=PiiAction.SUPPRESS)})
+
+    column = profile_dataframe("t", frame, pii_policy=policy).tables[0].columns[0]
+
+    assert column.semantic is not None and column.semantic.sensitivity == Sensitivity.QUASI_IDENTIFIER
+    assert column.string is not None and column.string.top_values is None
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("email", "alice@example.com"),
+        ("secret_token", "yZ2mQ8vL5pR9tW3nK7xC"),
+        ("notes", "contact alice@example.com today"),
+    ],
+    ids=["direct-identifier", "secret", "free-text"],
+)
+def test_sensitive_strings_never_emit_top_values(spark: SparkSession, name: str, value: str) -> None:
+    frame = spark.createDataFrame([(value,)] * 20, f"{name} string")
+
+    column = profile_dataframe("t", frame).tables[0].columns[0]
+
+    assert column.semantic is not None
+    assert column.string is not None and column.string.top_values is None
+
+
+def test_nested_string_top_values_use_nested_population_and_k(spark: SparkSession) -> None:
+    values = [(["common", "common"],)] * 9 + [(["rare-0", "rare-1"],)]
+    frame = spark.createDataFrame(values, "tags array<string>")
+
+    tags = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10)).tables[0].columns[0]
+    (element,) = tags.children or []
+
+    assert element.value_count == 20
+    assert element.string is not None and element.string.top_values is not None
+    assert [item.value for item in element.string.top_values] == ["common"]
+    assert [item.frequency for item in element.string.top_values] == pytest.approx([18 / 20])
+
+
+def test_pii_detection_off_skips_nested_string_value_counts(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    include_strings: list[bool] = []
+    original = spark_engine._with_value_counts
+
+    def recording_counts(*args: object, **kwargs: object) -> dict[str, object]:
+        include_strings.append(bool(kwargs["include_strings"]))
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(spark_engine, "_with_value_counts", recording_counts)
+    frame = spark.createDataFrame([(["common"],)] * 10, "tags array<string>")
+
+    profile_dataframe("t", frame, detect_pii=False)
+
+    assert include_strings and not any(include_strings)
 
 
 CORE_GRID = [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
@@ -769,3 +1101,67 @@ def test_profiles_multiple_tables(spark: SparkSession) -> None:
         {"first": spark.createDataFrame([(1,)], "id int"), "second": spark.createDataFrame([(2,)], "id int")}
     )
     assert [table.name for table in profile.tables] == ["first", "second"]
+
+
+def test_discovers_only_exact_keys_and_relationships_without_key_literals(spark: SparkSession) -> None:
+    profile = profile_tables(
+        {
+            "customers": spark.createDataFrame([(1,), (2,), (3,), (4,), (5,)], "customer_id long"),
+            "orders": spark.createDataFrame(
+                [(10, 1), (11, 1), (12, 2), (13, 3), (14, 5)], "order_id long, customer_id long"
+            ),
+            "order_items": spark.createDataFrame(
+                [(10, 1), (10, 2), (11, 1), (12, 1), (14, 1)], "order_id long, line_no int"
+            ),
+            "documented_false": spark.createDataFrame([(1,), (1,), (2,)], "view_id long"),
+            "wrong_type": spark.createDataFrame([("1",), ("2",)], "customer_id string"),
+        },
+        privacy=PrivacyPolicy(min_value_count=5),
+        detect_pii=False,
+    )
+    tables = {table.name: table for table in profile.tables}
+
+    assert tables["customers"].primary_key is not None
+    assert tables["customers"].primary_key.columns == ["customer_id"]
+    assert tables["orders"].primary_key is not None
+    assert tables["orders"].primary_key.columns == ["order_id"]
+    assert tables["order_items"].primary_key is not None
+    assert tables["order_items"].primary_key.columns == ["order_id", "line_no"]
+    assert tables["documented_false"].primary_key is None
+    assert tables["wrong_type"].primary_key is not None
+    assert tables["wrong_type"].primary_key.columns == ["customer_id"]
+
+    relationships = {
+        (relationship.child_table, tuple(relationship.child_columns), relationship.parent_table)
+        for relationship in profile.relationships or []
+    }
+    assert relationships == {
+        ("order_items", ("order_id",), "orders"),
+        ("orders", ("customer_id",), "customers"),
+    }
+    assert all(relationship.coverage == 1.0 for relationship in profile.relationships or [])
+    assert all(relationship.fan_out is not None for relationship in profile.relationships or [])
+
+    for table_name, column_name in (("customers", "customer_id"), ("orders", "order_id")):
+        column = next(column for column in tables[table_name].columns if column.name == column_name)
+        assert column.numeric is not None
+        assert column.numeric.min is None
+        assert column.numeric.max is None
+        assert column.numeric.quantiles is None
+        assert column.numeric.histogram is None
+
+
+def test_discovers_named_unique_keys_deterministically(spark: SparkSession) -> None:
+    frame = spark.createDataFrame(
+        [(1, "u1", "s1"), (2, "u2", "s2"), (3, "u3", "s3")], "id long, uuid string, session_token string"
+    )
+
+    profiles = [profile_dataframe("contacts", frame, detect_pii=False) for _ in range(2)]
+
+    assert profiles[0].tables[0].primary_key is not None
+    assert profiles[0].tables[0].primary_key.columns == ["id"]
+    assert [key.columns for key in profiles[0].tables[0].unique_keys or []] == [["session_token"], ["uuid"]]
+    normalized = [
+        profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}) for profile in profiles
+    ]
+    assert normalized[0].model_dump_json() == normalized[1].model_dump_json()

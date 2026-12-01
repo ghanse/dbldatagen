@@ -106,6 +106,7 @@ def test_synthetic_verdict_has_no_holdout_gate() -> None:
         "reconstruction_groups",
         "accuracy_per_dataset",
         "structure",
+        "accuracy_speed_guard",
     ]
 
 
@@ -118,6 +119,16 @@ def test_holdout_passes_and_stays_out_of_the_accuracy_gates() -> None:
     assert {"baseline_relative_reconstruction", "candidate_relative_reconstruction", "regression"} <= set(detail)
     assert detail["candidate_privacy_passed"] is True
     assert set(_gate(verdict, "accuracy_mean")["detail"]["per_dataset_mean_improvement"]) == {"numeric"}
+
+
+def test_structure_gate_ignores_not_applicable_real_records() -> None:
+    speed, fidelity = _records()
+    run = _run()
+    run["datasets"] = [*SYNTHETIC, *REAL]
+    verdict = evaluate_gates(
+        speed_records=speed, fidelity_records=fidelity, policy=_policy(), proposal={"type": "accuracy"}, run=run
+    )
+    assert set(_gate(verdict, "structure")["detail"]["datasets"]) == {"numeric"}
     assert set(_gate(verdict, "structure")["detail"]["datasets"]) == {"numeric"}
 
 

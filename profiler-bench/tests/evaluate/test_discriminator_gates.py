@@ -113,7 +113,7 @@ def _gate(verdict: dict[str, Any], name: str) -> dict[str, Any]:
 
 def test_policy_is_discriminator_first() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert policy["version"] == "3.0.0"
+    assert policy["version"] == "3.1.0"
     assert policy["accuracy_metric"] == "discriminator"
     assert policy["discriminator"]["min_mean_improvement"] == 0.01
     assert policy["discriminator"]["min_target_improvement"] == 0.02

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -18,31 +17,23 @@ from profiler_bench.evaluate.gates import evaluate_gates, expected_sample_keys
 from profiler_bench.rsi import __main__ as rsi_cli
 from profiler_bench.runner import baseline_cache, experiment, fidelity_run, measure
 from profiler_bench.runner.experiment import ExperimentConfig, run_experiment
-from profiler_bench.runner.fidelity_run import run_fidelity_samples
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
 from profiler_bench.runner.scorer import FakeScorer
-from profiler_bench.runner.spark_conf import fidelity_spark_config
 
 
 DATASETS = ["numeric", "retail"]
 
 
-def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> None:
+def test_default_policy_is_3_1_0_with_discriminator_and_screen_defaults() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert policy["version"] == "3.0.0"
+    assert policy["version"] == "3.1.0"
     assert policy["accuracy_metric"] == "discriminator"
     assert policy["discriminator"]["min_target_improvement"] == 0.02
-    assert policy["spark"]["master"] == "local[8]"
-    assert policy["spark"]["configs"] == {
-        "spark.sql.shuffle.partitions": "2",
-        "spark.sql.session.timeZone": "UTC",
-        "spark.ui.enabled": "false",
-        "spark.driver.memory": "8g",
-    }
+    assert "spark" not in policy
     assert policy["speed_samples"] == {"xs": 2, "r": 2, "s": 15, "m": 15}
-    assert policy["speed_samples_accuracy"] == {"xs": 2, "r": 2, "s": 2, "m": 0}
-    assert policy["fidelity_parallelism"] == 3
+    assert policy["speed_samples_accuracy"] == {"xs": 1, "r": 1, "s": 1, "m": 0}
+    assert policy["speed"]["accuracy_max_wall_regression"] == 0.25
     assert policy["screen"]["tier"] == "r"
     assert policy["screen"]["fidelity_seeds"] == 3
     assert policy["screen"]["margin"] == 0.5
@@ -50,11 +41,20 @@ def test_default_policy_is_3_0_0_with_discriminator_and_screen_defaults() -> Non
 
 def test_effective_speed_samples_by_proposal_type() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert effective_speed_samples(policy, "accuracy") == {"xs": 2, "r": 2, "s": 2, "m": 0}
+    assert effective_speed_samples(policy, "accuracy") == {"xs": 1, "r": 1, "s": 1, "m": 0}
     assert effective_speed_samples(policy, "speed") == {"xs": 2, "r": 2, "s": 15, "m": 15}
     assert effective_speed_samples(policy, "data_volume") == {"xs": 2, "r": 2, "s": 15, "m": 15}
     del policy["speed_samples_accuracy"]
     assert effective_speed_samples(policy, "accuracy") == {"xs": 2, "r": 2, "s": 15, "m": 15}
+
+
+def test_recorded_command_sanitizes_absolute_option_values(tmp_path: Path) -> None:
+    command = ["task.py", f"--repo-root={tmp_path / 'repo'}", str(tmp_path / "policy.json")]
+    assert experiment._recorded_command(command, tmp_path) == [
+        "task.py",
+        "--repo-root=<repo>/repo",
+        "<repo>/policy.json",
+    ]
 
 
 def _speed(role: str, dataset: str, tier: str, index: int) -> dict[str, Any]:
@@ -119,8 +119,36 @@ def _run_json(policy: dict[str, Any], proposal_type: str | None) -> dict[str, An
 
 def test_accuracy_completeness_passes_with_smoke_speed_n() -> None:
     run = _run_json(load_policy(DEFAULT_POLICY), "accuracy")
-    assert run["speed_samples_effective"]["s"] == 2
-    assert _completeness(run, "accuracy", 2)["status"] == "pass"
+    assert run["speed_samples_effective"]["s"] == 1
+    assert _completeness(run, "accuracy", 1)["status"] == "pass"
+
+
+def test_accuracy_speed_guard_uses_simple_large_regression_threshold() -> None:
+    policy = load_policy(DEFAULT_POLICY)
+    run = _run_json(policy, "accuracy")
+    speed, fidelity = _matrix(1, int(run["policy"]["fidelity_seeds"]))
+    next(record for record in speed if record["role"] == "candidate")["wall_s"] = 1.24
+    passed = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=run["policy"],
+        proposal={"type": "accuracy"},
+        run=run,
+    )
+    pass_gate = next(gate for gate in passed["gates"] if gate["name"] == "accuracy_speed_guard")
+    assert pass_gate["status"] == "pass"
+
+    next(record for record in speed if record["role"] == "candidate")["wall_s"] = 1.26
+    failed = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=run["policy"],
+        proposal={"type": "accuracy"},
+        run=run,
+    )
+    fail_gate = next(gate for gate in failed["gates"] if gate["name"] == "accuracy_speed_guard")
+    assert fail_gate["status"] == "fail"
+    assert fail_gate["reason"] == "large_wall_regression"
 
 
 def test_speed_proposal_still_needs_full_n() -> None:
@@ -345,17 +373,17 @@ def speed_log(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 @pytest.fixture
 def fidelity_log(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     log: list[dict[str, Any]] = []
-    real = fidelity_run._run_worker_command
+    real = fidelity_run.score_one_seed
 
-    def timed(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:  # noqa: ANN401
+    def timed(**kwargs: Any) -> dict[str, Any]:  # noqa: ANN401
         start = time.monotonic()
-        result = real(command, **kwargs)
-        role = command[command.index("--role") + 1]
-        dataset = command[command.index("--dataset") + 1]
+        result = real(**kwargs)
+        role = kwargs["role"]
+        dataset = kwargs["dataset"]
         log.append({"role": role, "dataset": dataset, "start": start, "end": time.monotonic()})
         return result
 
-    monkeypatch.setattr(fidelity_run, "_run_worker_command", timed)
+    monkeypatch.setattr(fidelity_run, "score_one_seed", timed)
     return log
 
 
@@ -407,12 +435,11 @@ def test_accuracy_run_records_effective_n_and_passes_completeness(
     setup: dict[str, Path], speed_log: list[dict[str, Any]], fidelity_log: list[dict[str, Any]]
 ) -> None:
     run = _run(setup, "acc")
-    assert run["speed_samples_effective"] == {"xs": 2}
-    assert run["fidelity_parallelism"] == 3
-    assert run["fidelity_spark"]["master"] == "local[4]"
-    assert run["fidelity_spark"]["configs"]["spark.driver.memory"] == "8g"
+    assert run["speed_samples_effective"] == {"xs": 1}
+    assert "fidelity_parallelism" not in run
+    assert "fidelity_spark" not in run
     assert run["baseline_cached"] is False
-    assert len(speed_log) == 2 * 2 * len(DATASETS)
+    assert len(speed_log) == 2 * len(DATASETS)
     verdict = json.loads((setup["repo"] / "profiler/rsi/experiments/acc/verdict.json").read_text())
     gate = next(gate for gate in verdict["gates"] if gate["name"] == "sample_completeness")
     assert gate["status"] == "pass"
@@ -422,7 +449,7 @@ def test_speed_never_overlaps_fidelity(
     setup: dict[str, Path], speed_log: list[dict[str, Any]], fidelity_log: list[dict[str, Any]]
 ) -> None:
     _run(setup, "overlap")
-    assert len(fidelity_log) == 2 * len(DATASETS)
+    assert len(fidelity_log) == 2 * 2 * len(DATASETS)
     assert max(entry["end"] for entry in speed_log) <= min(entry["start"] for entry in fidelity_log)
     ordered = sorted(speed_log, key=lambda entry: entry["start"])
     assert all(a["end"] <= b["start"] for a, b in itertools.pairwise(ordered))
@@ -528,7 +555,7 @@ def test_policy_change_misses_cache(
 ) -> None:
     _run(setup, "first")
     policy = json.loads(setup["policy"].read_text())
-    policy["spark"]["configs"]["spark.driver.memory"] = "4g"
+    policy["dataset_seed"] += 1
     changed = tmp_path / "changed-policy.json"
     changed.write_text(json.dumps(policy))
     assert _run(setup, "changed", policy_path=changed)["baseline_cached"] is False
@@ -582,7 +609,7 @@ def test_control_never_reuses_cache_for_candidate(
     assert run["baseline_cached"] is True
     assert _roles(speed_log) == ["candidate"]
     assert _roles(fidelity_log) == ["candidate"]
-    assert len(speed_log) == 2 * len(DATASETS)
+    assert len(speed_log) == len(DATASETS)
 
 
 def test_corrupt_cache_entry_is_recomputed(
@@ -613,46 +640,3 @@ def test_cli_no_baseline_cache_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     rsi_cli.main(base)
     rsi_cli.main([*base, "--no-baseline-cache"])
     assert [config.baseline_cache for config in seen] == [True, False]
-
-
-# Parallel fidelity cells.
-
-
-def _profiles(datasets: list[str]) -> list[dict[str, Any]]:
-    return [
-        {"kind": "speed", "role": role, "dataset": dataset, "tier": "xs", "ok": True, "profile": {"d": dataset}}
-        for dataset in datasets
-        for role in ("baseline", "candidate")
-    ]
-
-
-def _fidelity_run(samples_dir: Path, parallelism: int, scorer: FakeScorer) -> list[dict[str, Any]]:
-    datasets = ["numeric", "retail", "strings"]
-    return run_fidelity_samples(
-        speed_records=_profiles(datasets),
-        scorer_baseline=scorer.with_role("baseline"),
-        scorer_candidate=scorer.with_role("candidate"),
-        datasets=datasets,
-        policy={"fidelity_tier": "xs", "fidelity_seeds": 2},
-        samples_dir=samples_dir,
-        fidelity_spark=fidelity_spark_config(),
-        parallelism=parallelism,
-    )
-
-
-def test_parallel_fidelity_equals_serial(tmp_path: Path) -> None:
-    scorer = FakeScorer(by_role_seed={("candidate", 1): {"reconstruction": 0.85}})
-    serial = _fidelity_run(tmp_path / "serial", 1, scorer)
-    parallel = _fidelity_run(tmp_path / "parallel", 3, scorer)
-    assert parallel == serial
-    serial_files = {path.name: path.read_bytes() for path in (tmp_path / "serial").iterdir()}
-    parallel_files = {path.name: path.read_bytes() for path in (tmp_path / "parallel").iterdir()}
-    assert len(serial_files) == 12
-    assert parallel_files == serial_files
-
-
-def test_parallel_crashed_cell_leaves_others_ok(tmp_path: Path) -> None:
-    records = _fidelity_run(tmp_path / "samples", 3, FakeScorer(crash_exit_code=7, fail_datasets=("retail",)))
-    assert len(records) == 12
-    assert all(record["error_class"] == "WorkerCrashed" for record in records if record["dataset"] == "retail")
-    assert all(record["ok"] for record in records if record["dataset"] != "retail")
