@@ -52,6 +52,8 @@ The input format may be `parquet`, `csv`, or `delta`. PySpark is an optional ext
 The batch engine emits up to 64 `string.top_values`, ordered by frequency and then value, only when the full column
 has at most 64 distinct non-null values and the emitted k-safe values cover at least 90% of its non-null population.
 Each value is counted exactly, occurs at least `privacy.min_value_count` times, and its frequency uses that population.
+On Spark 4.1+, exact counts are folded into the existing chunked aggregate with `approx_top_k(..., 65, 65)`; older
+sessions use the grouped fallback. The extra slot accounts for null, so all 64 non-null values remain tracked.
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. Levels with at most 16 eligible sibling string columns emit every qualifying column. Wider
@@ -94,7 +96,11 @@ With an interval trigger the command runs until interrupted and rewrites `profil
 The streaming engine requires pyspark 3.5 or later (for Spark's `hll_sketch_agg`); `StreamingProfiler` and
 `dbldatagen-profile stream` fail with a clear error on older versions. The batch engine still supports pyspark 3.4.1.
 Quantiles, string `top_values`, and cross-column dependencies are batch-only because streaming checkpoints do not
-retain mergeable percentile sketches, exact value counts, or cross-column moments.
+retain mergeable percentile sketches, exact value counts, or cross-column moments. Discovered primary and unique
+keys, relationships (with fan-out and
+`conditioning`), and the literal suppression on key and foreign-key columns are also batch-only: the streaming engine
+does no key or foreign-key discovery, so its key columns keep min/max literals. Streaming parity for these fields is
+follow-up P3.1b.
 
 A snapshot equals the batch profile of the same rows on these statistics: row count, null fraction, nested
 `value_count`, numeric and temporal min/max (lossless for decimal and int64), string and collection length
@@ -155,6 +161,26 @@ A profile contains:
 - `relationships`: foreign keys from child columns to parent columns, with coverage, confidence, and fan-out. Fan-out
   counts child rows for every parent key, including keys with none; child keys that match no parent are left out and
   show up in `coverage` instead.
+- The batch Spark engine verifies a bounded, name-led set of primary and unique-key candidates using exact non-null
+  uniqueness. It then verifies type-compatible, name-matched inclusion dependencies across tables. Only complete
+  inclusion dependencies are emitted; fan-out is omitted unless at least `privacy.min_value_count` parent keys support
+  it. Exact numeric, temporal, and string literals are suppressed on discovered key and foreign-key columns. Names
+  must tie the child column to the parent key or table (`customer_id` for `customers`, a shared `_sk` stem); bare
+  `id`/`key` columns never match across tables. At most 16 key candidates are checked per table. Spark work: single-column
+  keys come from the profile's exact distinct counts (no job); composite candidates take one aggregate per table, and
+  only when no single-column key holds; all name-matched child candidates of one parent key are verified (inclusion,
+  coverage, fan-out) in one Spark action.
+- `relationships[].conditioning`: for each discovered foreign key, the Spark engine scores up to 8 parent columns whose
+  values the parent already publishes (string `top_values` or integer histogram bins) and up to 8 published child
+  categoricals, in one grouped Spark action per parent key, shared by every relationship that references it. It keeps the parent column with the largest effect
+  that passes a test at the 0.001 level: one-way ANOVA (exact F test) of `log1p(fan-out)` across cells, or chi-square of the child
+  categorical's distinct-parent counts across cells. The log scale and parent counts keep a few heavy parents from
+  passing as an attribute effect. Each cell covers at least `privacy.min_value_count` parents and carries the mean
+  fan-out. A cell is dropped, and its parents fall back to the global fan-out, when fewer than `min_value_count` of
+  its parents have children or one parent holds more than half of its children. `contributing_parents` and `stddev`
+  are added only when at least `2 * min_value_count` parents in the cell have children. Child values need
+  `min_value_count` child rows and distinct parents, must be published child `top_values`, and are kept for a cell
+  only when they cover at least 90% of its non-null children.
 - `dependencies`: the Spark engine computes Pearson correlation for at most 64 top-level numeric/temporal pairs in a
   separate aggregate: one additional Spark job per table when candidate pairs exist, with at most 128 expressions.
   Keeping those expressions out of the marginal aggregate prevents wide tables from exhausting the driver. Pairs are
@@ -200,8 +226,21 @@ The Spark profiler emits numeric and temporal quantiles on the fixed grid
 Quantiles require at least six times `privacy.min_value_count` (k) non-null values, one k-sized support interval per
 core grid step. A tail point `q` also needs k rows beyond it (`non_null * min(q, 1 - q) >= k`); otherwise it is dropped.
 
-Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles, from one extra grouped Spark
-job per table (or nested level: all sibling fields of a struct/map share that job). Each bin starts as one value and
+Spark merges executor partial results in task-completion order. For floating-point sums and `percentile_approx` sketches
+the order changes the result, so distributed moments and quantiles can differ between runs. To keep profiles repeatable,
+every column with at most 1,000,000 non-null values (`_DETERMINISTIC_MAX_VALUES`) gets its mean, standard deviation,
+quantiles, length mean and standard deviation, and boolean true fraction from one extra aggregate per table (or nested
+level). That aggregate runs in one task: the input (after any explode) is coalesced to a single partition and sorted by
+the aggregated values, because row order inside a partition read from a shuffle is not stable between runs. Pearson
+pairs whose columns are both under the threshold share that aggregate. The same rows give byte-identical profiles
+however they are partitioned or ordered; the cost is a single-task sort of up to 1,000,000 rows per table and nested
+level, a cap chosen to bound that sort's time and memory on wide tables. Columns and pairs above the threshold share one
+distributed aggregate; their moments and quantiles may vary slightly from run to run. Counts, distinct counts, min, max,
+and histograms are exact and stay in the distributed aggregates.
+
+Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles. Spark 4.1+ folds their
+counts into the same chunked aggregate as string counts; older sessions use one grouped fallback job per table or
+nested level. Each bin starts as one value and
 merges with its upper neighbour until it holds at least k rows. When `privacy.extremes` is `suppressed`, the outer
 edges are widened to the nearest multiples, strictly outside the data, of a power of ten one digit shorter than the
 value range, and `generalized_outer_edges` is true; the histogram is omitted if the widened edges fall outside the

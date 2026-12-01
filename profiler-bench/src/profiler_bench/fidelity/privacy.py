@@ -19,6 +19,11 @@ The check is rerun on the expected rates of that mix, which recomputes the poole
 under the alternative; when it would still pass, a pass could not rule out such a copy and the check is reported
 unmeasured with `underpowered` in its detail, never as a pass. Failed checks stay failed.
 
+Tables whose manifest sets `privacy_role: calendar` (date/time dimensions declared in the catalog, never inferred
+from the profile) skip row-level copy, partial-copy, and DCR checks; their names appear in
+`PrivacyScore.skipped_calendar_tables`. Profile-level checks and per-column value-leak / quasi-identifier checks
+still run on those tables.
+
 The profile scans skip only canonical structural strings verified against the real schema and the model (see
 `_structural_paths`); a sensitive value found in the profile counts once per profile string that holds it.
 """
@@ -51,6 +56,10 @@ from dbldatagen_profiler.model import (
     Cardinality,
     ColumnProfile,
     ComparisonConstraint,
+    ConditionedFanOutStats,
+    ConditionedValue,
+    ConditioningBin,
+    ConditioningCell,
     DependenceMethod,
     Dependency,
     DistinctCount,
@@ -70,6 +79,7 @@ from dbldatagen_profiler.model import (
     Quantile,
     RangeConstraint,
     Relationship,
+    RelationshipConditioning,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
@@ -143,6 +153,9 @@ def score_privacy(
         )
     limits = config.privacy
     checks: list[GuardCheck] = []
+    skipped_calendar_tables = [
+        table.name for table in manifest.tables if table.privacy_role == "calendar" and table.name in real
+    ]
     for table in manifest.tables:
         if table.name not in real:
             continue
@@ -162,6 +175,7 @@ def score_privacy(
             config,
             chance=None if chance is None else chance[table.name],
             min_rows=min_independent_rows,
+            skip_row_copy=table.privacy_role == "calendar",
         )
     sensitive = {
         (table.name, path)
@@ -170,17 +184,21 @@ def score_privacy(
         if category in VALUE_LEAK_CATEGORIES
     }
     risks = _pattern_risks(profile, config, sensitive)
-    leaks = _profile_leaks(profile, manifest, real, risks, seed, config)
+    safe = _k_safe_top_values(profile, manifest, real)
+    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
     violations = _k_violations(profile, real, risks, seed, config, sensitive)
     structural = _structural_paths(profile.model_dump(mode="json"), real)
-    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural)
-    text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found)
+    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural, safe)
+    excused = leaks.get(EXCUSED, 0.0) + profile_hits.get(EXCUSED, 0.0)
+    text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found, safe)
     if text_hits:
         leaks = {**leaks, "sensitive_value_in_profile_text": text_hits}
         violations = {**violations, "sensitive_value_in_profile_text": text_hits}
     if profile_hits:
         leaks = {**leaks, **profile_hits}
         violations = {**violations, **profile_hits}
+    if excused:
+        leaks = {**leaks, EXCUSED: excused}
     unexpected = _unexpected_profile_strings(profile, real)
     if unexpected:
         leaks = {**leaks, **unexpected}
@@ -204,10 +222,12 @@ def score_privacy(
         checks=checks,
         passed=status == "pass",
         status=status,
+        skipped_calendar_tables=skipped_calendar_tables,
     )
 
 
 COPY_CHECKS = ("copy_rate_excess", "partial_copy_rate_excess", "dcr_ratio")
+EXCUSED = "excused_cross_column_collisions"
 
 
 def _status(checks: Sequence[GuardCheck], *, real_dataset: bool) -> Literal["pass", "fail", "unmeasured"]:
@@ -220,8 +240,11 @@ def _status(checks: Sequence[GuardCheck], *, real_dataset: bool) -> Literal["pas
 
 
 def _hits(detail: Mapping[str, float]) -> float:
-    """Returns the number of hits: counters only, since `<reason>:<path>` keys locate hits a counter already holds."""
-    return float(sum(value for key, value in detail.items() if ":" not in key))
+    """Returns the number of hits: counters only, since `<reason>:<path>` keys locate hits a counter already holds.
+
+    `EXCUSED` counts collisions that are not hits.
+    """
+    return float(sum(value for key, value in detail.items() if ":" not in key and key != EXCUSED))
 
 
 def shuffled_columns(frame: DataFrame, seed: int, salt: str = "") -> DataFrame:
@@ -285,6 +308,7 @@ def _table_checks(
     *,
     chance: DataFrame | None = None,
     min_rows: int | None = None,
+    skip_row_copy: bool = False,
 ) -> list[GuardCheck]:
     limits = config.privacy
     holdout_short = _short(holdout, min_rows)
@@ -298,19 +322,20 @@ def _table_checks(
         GuardCheck(name=f"{truth.name}.synth_columns_present", value=coverage, threshold=1.0, passed=coverage >= 1.0),
         GuardCheck(name=f"{truth.name}.synth_rows_present", value=present, threshold=1.0, passed=present >= 1.0),
     ]
-    if not shared:
-        names = ("copy_rate_excess", "dcr_ratio", "partial_copy_rate_excess")
-        thresholds = (limits.max_copy_rate_excess, limits.min_dcr_ratio, limits.max_copy_rate_excess)
-        checks += [_unmeasured(f"{truth.name}.{n}", t) for n, t in zip(names, thresholds, strict=True)]
-    else:
-        values = [c for c in shared if c not in keys]
-        checks += _row_copy_checks(truth.name, real, synth, holdout, chance, shared, values, seed, config, min_rows)
-        # Sample full synth rows inside `_dcr` (not a projection of `shared`) so low-cardinality shared
-        # columns do not collapse the bounded sample to distinct value tuples.
-        if holdout_short is not None:
-            checks.append(_too_few_rows(f"{truth.name}.dcr_ratio", limits.min_dcr_ratio, holdout_short))
+    if not skip_row_copy:
+        if not shared:
+            names = ("copy_rate_excess", "dcr_ratio", "partial_copy_rate_excess")
+            thresholds = (limits.max_copy_rate_excess, limits.min_dcr_ratio, limits.max_copy_rate_excess)
+            checks += [_unmeasured(f"{truth.name}.{n}", t) for n, t in zip(names, thresholds, strict=True)]
         else:
-            checks.append(_dcr(truth, real, synth, holdout, seed, config, shared=shared))
+            values = [c for c in shared if c not in keys]
+            checks += _row_copy_checks(truth.name, real, synth, holdout, chance, shared, values, seed, config, min_rows)
+            # Sample full synth rows inside `_dcr` (not a projection of `shared`) so low-cardinality shared
+            # columns do not collapse the bounded sample to distinct value tuples.
+            if holdout_short is not None:
+                checks.append(_too_few_rows(f"{truth.name}.dcr_ratio", limits.min_dcr_ratio, holdout_short))
+            else:
+                checks.append(_dcr(truth, real, synth, holdout, seed, config, shared=shared))
     for path, category in sensitive_columns(truth).items():
         if category not in VALUE_LEAK_CATEGORIES:
             continue
@@ -663,26 +688,73 @@ def _closest(encoder: stats.Encoder, reference: pd.DataFrame, rows: pd.DataFrame
     return closest
 
 
-def _profile_strings(profile: Profile) -> set[str]:
+def _profile_strings(profile: Profile, skip: frozenset[str] = frozenset()) -> set[str]:
+    """Returns every string and key of the profile JSON and every regex literal, leaving out strings at `skip` paths."""
     found: set[str] = set()
 
-    def walk(node: object) -> None:
+    def walk(node: object, path: str) -> None:
         if isinstance(node, str):
-            found.add(node)
+            if path not in skip:
+                found.add(node)
         elif isinstance(node, dict):
             for key, value in node.items():
                 found.add(str(key))
-                walk(value)
+                walk(value, f"{path}.{key}")
         elif isinstance(node, list):
-            for value in node:
-                walk(value)
+            for index, value in enumerate(node):
+                walk(value, f"{path}[{index}]")
 
-    walk(profile.model_dump(mode="json"))
+    walk(profile.model_dump(mode="json"), "$")
     for table in profile.tables:
         for column in _profile_columns(table.columns):
             for pattern in (column.string.patterns or []) if column.string else []:
                 found.update(regex.literals(pattern.regex))
     return found
+
+
+def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, DataFrame]) -> dict[str, str]:
+    """Returns the lowercased `top_values` literals that a sensitive value may equal or lie inside, by JSON path.
+
+    A literal qualifies when its column is not sensitive (no manifest privacy class, in no quasi-identifier set, and
+    no profile semantic) and it occurs in at least `privacy.min_value_count` real rows of that column. Such a literal
+    is a published categorical value of another column, so a sensitive value inside it gives nothing away.
+    """
+    k = profile.privacy.min_value_count
+    tables = {t.name: t for t in manifest.tables}
+    safe: dict[str, str] = {}
+    for table_index, table in enumerate(profile.tables):
+        if table.name not in real:
+            continue
+        truth = tables.get(table.name)
+        covered = (
+            set(sensitive_columns(truth)) | {c for qi in quasi_identifier_sets(truth) for c in qi} if truth else set()
+        )
+        prefixes = {
+            id(column): prefix for prefix, column in _indexed_columns(table.columns, f"$.tables[{table_index}].columns")
+        }
+        for path, values, column in _literal_columns(real[table.name], table.columns):
+            if not (column.string and column.string.top_values) or path in covered or column.semantic is not None:
+                continue
+            literals = [v.value for v in column.string.top_values]
+            counts = {
+                r["v"]: r["count"]
+                for r in values.selectExpr("CAST(v AS STRING) AS v")
+                .where(F.col("v").isin(literals))
+                .groupBy("v")
+                .count()
+                .collect()
+            }
+            for index, literal in enumerate(literals):
+                if counts.get(literal, 0) >= k:
+                    safe[f"{prefixes[id(column)]}.string.top_values[{index}].value"] = literal.lower()
+    return safe
+
+
+def _indexed_columns(columns: Sequence[ColumnProfile], prefix: str) -> Iterator[tuple[str, ColumnProfile]]:
+    for index, column in enumerate(columns):
+        path = f"{prefix}[{index}]"
+        yield path, column
+        yield from _indexed_columns(column.children or [], f"{path}.children")
 
 
 def _profile_columns(columns: Sequence[ColumnProfile]) -> Iterator[ColumnProfile]:
@@ -741,6 +813,11 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "Dependency": frozenset(Dependency.model_fields),
     "Relationship": frozenset(Relationship.model_fields),
     "FanOutStats": frozenset(FanOutStats.model_fields),
+    "RelationshipConditioning": frozenset(RelationshipConditioning.model_fields),
+    "ConditioningCell": frozenset(ConditioningCell.model_fields),
+    "ConditionedFanOutStats": frozenset(ConditionedFanOutStats.model_fields),
+    "ConditionedValue": frozenset(ConditionedValue.model_fields),
+    "ConditioningBin": frozenset(ConditioningBin.model_fields),
     "Semantic": frozenset(Semantic.model_fields),
     "SemanticEvidence": frozenset(SemanticEvidence.model_fields),
 }
@@ -795,10 +872,13 @@ def _is_iso8601(value: str) -> bool:
 
 
 def _is_literal_audit_path(path: str) -> bool:
-    """Returns whether `path` is a top_values or enumeration literal (governed by the k-threshold audit)."""
+    """Returns whether `path` is a top_values, enumeration, or conditioning literal (k-threshold audit)."""
     return bool(
         re.search(r"\.top_values\[\d+\]\.value$", path)
         or re.search(r"\.check_constraints\[\d+\]\.values\[\d+\]$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.parent_value$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.parent_bin\.(lower|upper)$", path)
+        or re.search(r"\.conditioning\.cells\[\d+\]\.child_values\[\d+\]\.value$", path)
     )
 
 
@@ -852,15 +932,72 @@ def _profile_string_list(data: object) -> list[str]:
     return found
 
 
-def _scan_blobs(data: object, skip: frozenset[str] = frozenset()) -> list[str]:
-    """Returns the text blobs searched for sensitive values: each string, each decoded string, and concatenations.
+@dataclass(frozen=True)
+class _ProfileText:
+    """Non-structural profile strings in document order, case-folded with backslashes stripped.
 
-    Strings at the JSON paths in `skip` (structural text, see `_structural_paths`) are left out.
+    Each form pairs the strings with their concatenation: `raw` as written, `decoded` after percent-decoding and
+    unicode-unescaping (the concatenation is decoded whole).
     """
-    strings = [raw for path, raw in _string_entries(data) if path not in skip]
-    decoded = [_decode_profile_text(s) for s in strings]
-    blobs = [*strings, *decoded, "".join(strings), "".join(decoded)]
-    return [blob.casefold().replace("\\", "") for blob in blobs]
+
+    paths: tuple[str, ...]
+    forms: tuple[tuple[tuple[str, ...], str], ...]
+
+
+def _fold(text: str) -> str:
+    return text.casefold().replace("\\", "")
+
+
+def _profile_text(data: object, skip: frozenset[str] = frozenset()) -> _ProfileText:
+    """Returns the profile text searched for sensitive values, leaving out strings at `skip` paths (structural text,
+    see `_structural_paths`)."""
+    entries = [(path, raw) for path, raw in _string_entries(data) if path not in skip]
+    strings = [raw for _, raw in entries]
+    raw = tuple(_fold(s) for s in strings)
+    decoded = tuple(_fold(_decode_profile_text(s)) for s in strings)
+    return _ProfileText(
+        paths=tuple(path for path, _ in entries),
+        forms=((raw, "".join(raw)), (decoded, _fold(_decode_profile_text("".join(strings))))),
+    )
+
+
+def _in_profile_text(value: str, text: _ProfileText, safe: Mapping[str, str]) -> bool:
+    """Returns whether `value` occurs in the profile text other than wholly inside k-safe literals at `safe` paths.
+
+    An occurrence is excused when every character of it lies inside one k-safe literal or inside a run of adjacent
+    k-safe literals of the concatenation. Any occurrence that touches another string counts. A form whose
+    concatenation differs from its strings joined (an escape decoded across a string boundary) has no reliable
+    positions, so any occurrence in it counts. Without `safe` paths this is plain containment in any string or
+    concatenation.
+    """
+    if not value:
+        return False
+    flags = [path in safe for path in text.paths]
+    for strings, joined in text.forms:
+        if any(value in string for string, ok in zip(strings, flags, strict=True) if not ok):
+            return True
+        if value not in joined:
+            continue
+        if "".join(strings) != joined:
+            return True
+        runs = _safe_ranges(strings, flags)
+        for match in re.finditer(f"(?={re.escape(value)})", joined):
+            start, end = match.start(), match.start() + len(value)
+            if not any(low <= start and end <= high for low, high in runs):
+                return True
+    return False
+
+
+def _safe_ranges(strings: Sequence[str], flags: Sequence[bool]) -> list[tuple[int, int]]:
+    """Returns the `[start, end)` offsets of each run of adjacent flagged strings in their concatenation."""
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for ok, run in itertools.groupby(zip(strings, flags, strict=True), key=lambda e: e[1]):
+        size = sum(len(string) for string, _ in run)
+        if ok:
+            ranges.append((offset, offset + size))
+        offset += size
+    return ranges
 
 
 _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
@@ -875,6 +1012,8 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".relationships": _OBJECT_FIELDS["Relationship"],
     ".unique_keys": _OBJECT_FIELDS["KeyCandidate"],
     ".evidence": _OBJECT_FIELDS["SemanticEvidence"],
+    ".cells": _OBJECT_FIELDS["ConditioningCell"],
+    ".child_values": _OBJECT_FIELDS["ConditionedValue"],
 }
 _NESTED_OBJECT_FIELDS = {
     "engine": _OBJECT_FIELDS["EngineInfo"],
@@ -891,8 +1030,19 @@ _NESTED_OBJECT_FIELDS = {
     "histogram": _OBJECT_FIELDS["Histogram"],
     "primary_key": _OBJECT_FIELDS["KeyCandidate"],
     "fan_out": _OBJECT_FIELDS["FanOutStats"],
+    "conditioning": _OBJECT_FIELDS["RelationshipConditioning"],
+    "parent_bin": _OBJECT_FIELDS["ConditioningBin"],
     "semantic": _OBJECT_FIELDS["Semantic"],
 }
+
+
+def _child_object_fields(key: str, parent_fields: frozenset[str] | None) -> frozenset[str] | None:
+    """Returns the model fields for a nested object, resolving Relationship vs conditioning `fan_out`."""
+    if key == "fan_out" and parent_fields == _OBJECT_FIELDS["ConditioningCell"]:
+        return _OBJECT_FIELDS["ConditionedFanOutStats"]
+    return _NESTED_OBJECT_FIELDS.get(key, parent_fields)
+
+
 _CONSTRAINT_FIELDS = {
     "range": _OBJECT_FIELDS["RangeConstraint"],
     "enumeration": _OBJECT_FIELDS["EnumerationConstraint"],
@@ -905,10 +1055,12 @@ _MODEL_CLASSES = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
     NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
     KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, Semantic, SemanticEvidence,
+    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
+    ConditioningBin, Semantic, SemanticEvidence,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
-    r"\.(columns|column|child_columns|parent_columns|child_table|parent_table|left|right)(\[\d+\])?$"
+    r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
+    r"(\[\d+\])?$"
 )
 
 
@@ -984,7 +1136,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
             if fields == _OBJECT_FIELDS["ColumnProfile"] and isinstance(node.get("name"), str):
                 column = node["name"] if depth <= 1 else f"{column}.{node['name']}"
             for key, value in node.items():
-                walk(value, f"{path}.{key}", _NESTED_OBJECT_FIELDS.get(key, fields), table, column, depth)
+                walk(value, f"{path}.{key}", _child_object_fields(key, fields), table, column, depth)
 
     walk(dump, "$", _OBJECT_FIELDS["Profile"], None, None, 0)
     return frozenset(found)
@@ -1092,7 +1244,7 @@ def _walk_closed_strings(
         _walk_closed_strings(
             value,
             child_path,
-            _NESTED_OBJECT_FIELDS.get(key, allowed_keys),
+            _child_object_fields(key, allowed_keys),
             current_table,
             current_column,
             column_depth,
@@ -1283,16 +1435,19 @@ def _sensitive_values_in_profile_text(
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
     found: frozenset[str] = frozenset(),
+    safe: Mapping[str, str] | None = None,
 ) -> float:
     """Returns how many sampled sensitive values appear in the profile's string blobs.
 
     Searches each non-structural string alone and the concatenation of those strings in document order, after
     case-folding and backslash stripping, and again after percent-decoding and unicode-unescaping. Values shorter than
-    `privacy.min_literal_len` are ignored, and so are values in `found`, which the full scan already counted.
+    `privacy.min_literal_len` are ignored, and so are values in `found`, which the full scan already counted. A value
+    found only inside k-safe literals at their `safe` paths is not counted (see `_in_profile_text`).
     """
     if not real:
         return 0.0
-    blobs = _scan_blobs(profile.model_dump(mode="json"), structural)
+    text = _profile_text(profile.model_dump(mode="json"), structural)
+    safe = safe or {}
     min_len = config.privacy.min_literal_len
     cap = config.sampling.privacy_rows
     hits = 0
@@ -1312,7 +1467,7 @@ def _sensitive_values_in_profile_text(
                 if key in seen or value.lower() in found:
                     continue
                 seen.add(key)
-                if any(key in blob for blob in blobs):
+                if _in_profile_text(key, text, safe):
                     hits += 1
     return float(hits)
 
@@ -1509,6 +1664,7 @@ def _sensitive_values_in_profile(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
+    safe: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], frozenset[str]]:
     """Checks every sensitive value (all rows) against the profile candidate set and small-language branches.
 
@@ -1519,9 +1675,16 @@ def _sensitive_values_in_profile(
     smaller than max(k, `privacy.min_regex_language`), fail with `sensitive_value_in_profile` naming the sensitive
     column, JSON path, and (for language hits) branch index — never the value. Language counts are computed once per
     distinct `(branch, length)` under the shared regex work budget; exhaustion fails conservatively.
+
+    A value whose every occurrence lies inside k-safe literals at `safe` paths (one literal, or adjacent ones in the
+    concatenation) is a cross-column collision with published categorical values: those hits are counted under
+    `EXCUSED` instead (see `_k_safe_top_values`), and the value is left out of the returned set so no other scan skips
+    it. Such a value still fails at `$` when an occurrence also touches other profile text (see `_in_profile_text`).
     """
     if not real:
         return {}, frozenset()
+    safe = safe or {}
+    text = _profile_text(profile.model_dump(mode="json"), structural)
     candidates = _build_candidate_set(profile, risks, config, structural)
     found: set[str] = set()
     detail: dict[str, float] = {}
@@ -1554,9 +1717,15 @@ def _sensitive_values_in_profile(
                 )
             )
             hits = _candidate_substring_hits(values, session, exacts, texts, factors, min_len)
-            found.update(hits)
-            for json_path in sorted(set().union(*hits.values())):
+            collided = {v for v, paths in hits.items() if all(p in safe or p == "$" for p in paths)}
+            leaked = (set(hits) - collided) | {v for v in collided if _in_profile_text(v, text, safe)}
+            found.update(leaked)
+            flagged = {p for v in leaked for p in hits[v] if p not in safe} | ({"$"} if leaked & collided else set())
+            for json_path in sorted(flagged):
                 _record_profile_hit(detail, f"sensitive_value_in_profile:{column}:{json_path}")
+            excused = set().union(*hits.values()) - flagged
+            if excused:
+                detail[EXCUSED] = detail.get(EXCUSED, 0.0) + len(excused)
             pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
             _language_size_hits(
                 pairs,
@@ -1632,18 +1801,21 @@ def _profile_leaks(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     seed: int,
     config: MetricsConfig,
+    safe: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     """Counts sensitive real values the profile gives away, per column.
 
     A value leaks when it equals a string of the profile JSON, when any alternation branch of a non-structural profile
     regex fully matches it and that branch has fewer than max(k, `privacy.min_regex_language`) strings of length at
     most min(len(value), `privacy.max_regex_length`), or when it contains a rare required literal of such a branch.
+    A value equal only to strings at `safe` paths (see `_k_safe_top_values`) is counted under `EXCUSED` instead.
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
     limit = max(float(k), limits.min_regex_language)
     cap = config.sampling.privacy_rows
     strings = sorted(_profile_strings(profile))
+    outside = _profile_strings(profile, frozenset(safe or {}))
     if not real:
         return {}
     session = next(iter(real.values())).sparkSession
@@ -1653,6 +1825,7 @@ def _profile_leaks(
     cache: dict[tuple[str, int], int | regex._BudgetExceeded] = {}
     budget_hits = 0
     leaks: dict[str, float] = {}
+    excused = 0
     for table in manifest.tables:
         if table.name not in real:
             continue
@@ -1663,6 +1836,8 @@ def _profile_leaks(
             rows = real[table.name].selectExpr(f"CAST({expr} AS STRING) AS v").dropna()
             values = rows.distinct()
             exact = {r["v"] for r in values.join(candidates, F.col("c") == F.col("v"), "left_semi").collect()}
+            excused += len(exact - outside)
+            exact &= outside
             sample = _sample_values(values, cap, seed)
             matched: set[str] = set()
             for value in sample:
@@ -1688,7 +1863,7 @@ def _profile_leaks(
             leaks[f"{table.name}.{path}"] = float(len(exact | matched | contained))
     if budget_hits:
         leaks["regex_budget_exceeded"] = float(budget_hits)
-    return leaks
+    return {**leaks, **({EXCUSED: float(excused)} if excused else {})}
 
 
 def _k_violations(
@@ -1701,8 +1876,10 @@ def _k_violations(
 ) -> dict[str, float]:
     """Counts literal values of the profile held by fewer than `privacy.min_value_count` real rows, per source.
 
-    Sources are `top_values`, enumeration constraints, and — on non-sensitive columns — per-branch small-language
-    matches and required literals (see `_PatternRisk`). Sensitive-column patterns are gated by the structural rule.
+    Sources are `top_values`, enumeration constraints, relationship conditioning cell supports (parent cell size,
+    contributing parents, child value rows and distinct parents), and — on non-sensitive columns — per-branch
+    small-language matches and required literals (see `_PatternRisk`). Sensitive-column patterns are gated by the
+    structural rule.
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
@@ -1756,11 +1933,178 @@ def _k_violations(
                 .count()
                 .collect()
             }
-            rare = sum(1 for literal in set(literals) if counts.get(literal, 0) < k)
+            rare = float(sum(1 for literal in set(literals) if counts.get(literal, 0) < k))
             if rare:
                 violations[f"{table.name}.{label}"] = float(rare)
+    for key, rare in _conditioning_k_violations(profile, real, k).items():
+        violations[key] = rare
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
+    return violations
+
+
+def _parents_in_conditioning_cell(
+    parent: DataFrame,
+    column: str,
+    cell: ConditioningCell,
+    *,
+    first_edge: object | None,
+    last_edge: object | None,
+    generalized_outer_edges: bool,
+) -> DataFrame:
+    """Returns parent rows that fall in `cell` (exact value, or histogram bin).
+
+    Last bins are upper-inclusive. When `generalized_outer_edges` is true, the published first/last edges lie
+    outside the data, so the first bin is unbounded below and the last bin unbounded above — otherwise a safe
+    outer-bin cell can under-count and fail the k audit.
+    """
+    col = F.col(identifier(column))
+    if cell.parent_value is not None:
+        return parent.where(col == F.lit(cell.parent_value))
+    assert cell.parent_bin is not None
+    lower, upper = cell.parent_bin.lower, cell.parent_bin.upper
+    if generalized_outer_edges and first_edge is not None and lower == first_edge:
+        in_bin = col < F.lit(upper)
+    elif generalized_outer_edges and last_edge is not None and upper == last_edge:
+        in_bin = col >= F.lit(lower)
+    else:
+        in_bin = (col >= F.lit(lower)) & (col < F.lit(upper))
+        if last_edge is not None and upper == last_edge:
+            in_bin = in_bin | (col == F.lit(upper))
+    return parent.where(in_bin)
+
+
+def _conditioning_label(relationship: Relationship, index: int | None = None) -> str:
+    base = f"{relationship.child_table}{list(relationship.child_columns)}->{relationship.parent_table}.conditioning"
+    return base if index is None else f"{base}[{index}]"
+
+
+def _conditioning_frames(
+    relationship: Relationship, real: Mapping[str, DataFrame]
+) -> tuple[DataFrame, DataFrame | None] | None:
+    """Returns `(parent, child)` frames for a conditioned relationship, or None when a required table/column is missing."""
+    conditioning = relationship.conditioning
+    assert conditioning is not None
+    parent_keys = list(relationship.parent_columns)
+    child_keys = list(relationship.child_columns)
+    needs_child = (
+        any(cell.fan_out.contributing_parents is not None or cell.child_values for cell in conditioning.cells)
+        or conditioning.child_column is not None
+    )
+    parent = real.get(relationship.parent_table)
+    if parent is None or conditioning.parent_column not in parent.columns:
+        return None
+    if any(name not in parent.columns for name in parent_keys):
+        return None
+    if not needs_child:
+        return parent, None
+    child = real.get(relationship.child_table)
+    needs_child_column = conditioning.child_column is not None and any(cell.child_values for cell in conditioning.cells)
+    if child is None or any(name not in child.columns for name in child_keys):
+        return None
+    if needs_child_column and conditioning.child_column not in child.columns:
+        return None
+    return parent, child
+
+
+def _conditioning_cell_rare(
+    cell: ConditioningCell,
+    *,
+    parent: DataFrame,
+    child: DataFrame | None,
+    parent_column: str,
+    child_column: str | None,
+    parent_keys: Sequence[str],
+    child_keys: Sequence[str],
+    first_edge: object | None,
+    last_edge: object | None,
+    generalized_outer_edges: bool,
+    k: int,
+) -> int:
+    """Returns how many k-supports fail for one conditioning cell against the real tables."""
+    rare = 0
+    parents_in_cell = _parents_in_conditioning_cell(
+        parent,
+        parent_column,
+        cell,
+        first_edge=first_edge,
+        last_edge=last_edge,
+        generalized_outer_edges=generalized_outer_edges,
+    )
+    if parents_in_cell.count() < k:
+        rare += 1
+    key_aliases = [f"__p{i}" for i in range(len(parent_keys))]
+    parents_keyed = parents_in_cell.select(
+        *(F.col(identifier(name)).alias(alias) for name, alias in zip(parent_keys, key_aliases, strict=True))
+    )
+    if cell.fan_out.contributing_parents is not None:
+        assert child is not None
+        child_keyed = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True))
+        ).dropna()
+        contributing = parents_keyed.join(child_keyed, key_aliases, "inner").select(*key_aliases).distinct()
+        if contributing.count() < k:
+            rare += 1
+    if cell.child_values:
+        assert child is not None and child_column is not None
+        child_frame = child.select(
+            *(F.col(identifier(name)).alias(alias) for name, alias in zip(child_keys, key_aliases, strict=True)),
+            F.col(identifier(child_column)).alias("__cv"),
+        )
+        joined = parents_keyed.join(child_frame, key_aliases, "inner")
+        for item in cell.child_values:
+            matched = joined.where(F.col("__cv") == F.lit(item.value))
+            if matched.count() < k:
+                rare += 1
+            if matched.select(*key_aliases).distinct().count() < k:
+                rare += 1
+    return rare
+
+
+def _conditioning_k_violations(profile: Profile, real: Mapping[str, DataFrame], k: int) -> dict[str, float]:
+    """Counts conditioning cells whose real parent/child supports fall below `k`, per the model rules.
+
+    Audits `parent_count`, optional `contributing_parents`, and each child value's row and distinct-parent counts
+    against the real tables. Missing parent/child tables or columns fail closed. Declared sub-k cells are already
+    rejected by profile validation.
+    """
+    tables = {table.name: table for table in profile.tables}
+    violations: dict[str, float] = {}
+    for relationship in profile.relationships or []:
+        conditioning = relationship.conditioning
+        if conditioning is None:
+            continue
+        frames = _conditioning_frames(relationship, real)
+        if frames is None:
+            violations[_conditioning_label(relationship)] = 1.0
+            continue
+        parent, child = frames
+        parent_profile = tables.get(relationship.parent_table)
+        column_profile = (
+            next((c for c in parent_profile.columns if c.name == conditioning.parent_column), None)
+            if parent_profile
+            else None
+        )
+        histogram = column_profile.numeric.histogram if column_profile and column_profile.numeric else None
+        first_edge = histogram.edges[0] if histogram and histogram.edges else None
+        last_edge = histogram.edges[-1] if histogram and histogram.edges else None
+        generalized = bool(histogram.generalized_outer_edges) if histogram else False
+        for index, cell in enumerate(conditioning.cells):
+            rare = _conditioning_cell_rare(
+                cell,
+                parent=parent,
+                child=child,
+                parent_column=conditioning.parent_column,
+                child_column=conditioning.child_column,
+                parent_keys=list(relationship.parent_columns),
+                child_keys=list(relationship.child_columns),
+                first_edge=first_edge,
+                last_edge=last_edge,
+                generalized_outer_edges=generalized,
+                k=k,
+            )
+            if rare:
+                violations[_conditioning_label(relationship, index)] = float(rare)
     return violations
 
 

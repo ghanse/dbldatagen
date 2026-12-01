@@ -89,7 +89,8 @@ def _write_files(frames: list[DataFrame], path: Path) -> None:
         frame.coalesce(1).write.mode("append").parquet(str(path))
         moment = 1_700_000_000 + offset + index
         for file in set(path.glob("*.parquet")) - before:
-            os.utime(file, (moment, moment))
+            ordered = file.rename(path / f"b{offset + index:06d}.parquet")
+            os.utime(ordered, (moment, moment))
 
 
 def _write_splits(df: DataFrame, path: Path, splits: int) -> None:
@@ -122,15 +123,27 @@ def _run(
     return profiler.profile()
 
 
-def _comparable(profile: Profile) -> dict[str, Any]:
+def _comparable(profile: Profile, key_columns: frozenset[tuple[str, str]] = frozenset()) -> dict[str, Any]:
     data = profile.model_dump(mode="json")
     data.pop("created_at")
     data.pop("engine")
     _drop_batch_only_string_stats(data)
-    # The streaming state does not retain cross-column moments, so dependencies
-    # are intentionally outside the documented batch/stream equivalence set.
+    # Batch-only fields (streaming parity is follow-up P3.1b): cross-column dependencies, discovered keys,
+    # relationships with their conditioning, and the literal suppression on key and foreign-key columns.
+    data.pop("relationships")
     for table in data["tables"]:
-        table.pop("dependencies")
+        for field in ("dependencies", "primary_key", "unique_keys"):
+            table.pop(field)
+        for column in table["columns"]:
+            if (table["name"], column["name"]) not in key_columns:
+                continue
+            for stats, fields in (
+                ("numeric", ("min", "max", "quantiles", "histogram")),
+                ("temporal", ("min", "max", "quantiles")),
+                ("string", ("top_values",)),
+            ):
+                if column.get(stats) is not None:
+                    column[stats].update(dict.fromkeys(fields))
     return data
 
 
@@ -145,6 +158,25 @@ def _drop_batch_only_string_stats(data: object) -> None:
     elif isinstance(data, list):
         for item in data:
             _drop_batch_only_string_stats(item)
+
+
+def _batch_key_columns(profile: Profile) -> frozenset[tuple[str, str]]:
+    """Returns (table, column) pairs of the batch profile's discovered keys and foreign keys."""
+    found = {
+        (table.name, name)
+        for table in profile.tables
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or [])
+        for name in key.columns
+    }
+    for relationship in profile.relationships or []:
+        found.update((relationship.child_table, name) for name in relationship.child_columns)
+        found.update((relationship.parent_table, name) for name in relationship.parent_columns)
+    return frozenset(found)
+
+
+def _assert_matches_batch(batch: Profile, stream: Profile) -> None:
+    keys = _batch_key_columns(batch)
+    _assert_equivalent(_comparable(batch, keys), _comparable(stream, keys))
 
 
 def _assert_equivalent(batch: object, stream: object, path: str = "") -> None:
@@ -162,11 +194,17 @@ def _assert_equivalent(batch: object, stream: object, path: str = "") -> None:
                 expected, actual = batch[key]["value"], stream[key]["value"]
                 assert stream[key]["exact"] is False
                 assert abs(actual - expected) <= max(1.0, 3 * DISTINCT_RELATIVE_ERROR * expected), path
-            elif path.endswith("numeric") and key in {"mean", "stddev"} and batch[key] is not None:
+            elif (
+                path.endswith(("numeric", "string.length", "collection_length"))
+                and key
+                in {
+                    "mean",
+                    "stddev",
+                }
+                and batch[key] is not None
+            ):
                 scale = max(1.0, abs(batch["mean"]), batch["stddev"] or 0.0)
                 assert math.isclose(batch[key], stream[key], rel_tol=1e-9, abs_tol=1e-9 * scale), f"{path}.{key}"
-            elif path.endswith("collection_length") and key == "stddev" and batch[key] is not None:
-                assert math.isclose(batch[key], stream[key], rel_tol=1e-9), f"{path}.{key}"
             else:
                 _assert_equivalent(batch[key], stream[key], f"{path}.{key}")
     elif isinstance(batch, list):
@@ -197,7 +235,7 @@ def test_stream_matches_batch_profile(spark: SparkSession, tmp_path: Path, max_f
     stream = _run(spark, source, tmp_path / "checkpoint", max_files=max_files)
     checkpoint = read_checkpoint(tmp_path / "checkpoint" / "t" / STATE_FILE)
     assert checkpoint.batches == ((0, math.ceil(10 / max_files) - 1),)
-    _assert_equivalent(_comparable(batch), _comparable(stream))
+    _assert_matches_batch(batch, stream)
     columns = {column.name: column for column in stream.tables[0].columns}
     assert stream.tables[0].row_count == 150
     assert columns["big"].numeric is not None and columns["dec"].numeric is not None
@@ -247,6 +285,10 @@ def test_distinct_estimates_are_within_the_sketch_bound(spark: SparkSession, see
 
 
 @pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.skipif(
+    bool(os.environ.get("DATABRICKS_RUNTIME_VERSION")),
+    reason="Databricks fails the task when a test intentionally terminates a stream",
+)
 def test_restart_after_crash_gives_same_profile(
     spark: SparkSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persisted: bool
 ) -> None:
@@ -497,9 +539,9 @@ def test_empty_batches_and_all_null_columns_match_batch(spark: SparkSession, tmp
     states = [state_for_dataframe(df.where("id < 0")), state_for_dataframe(df), state_for_dataframe(df.where("id < 0"))]
     merged = merge_states(merge_states(states[0], states[1]), states[2])
     stream = profile_states({"t": merged}, pii={"t": analyze_sample(merged)})
-    _assert_equivalent(_comparable(profile_dataframe("t", df)), _comparable(stream))
+    _assert_matches_batch(profile_dataframe("t", df), stream)
     empty = profile_states({"t": states[0]}, pii={"t": analyze_sample(states[0])})
-    _assert_equivalent(_comparable(profile_dataframe("t", df.where("id < 0"))), _comparable(empty))
+    _assert_matches_batch(profile_dataframe("t", df.where("id < 0")), empty)
     source = tmp_path / "source"
     _write_splits(df, source, 1)
     profiler = StreamingProfiler(
@@ -522,7 +564,7 @@ def test_stream_matches_batch_in_non_utc_session(spark: SparkSession, tmp_path: 
         assert spark.conf.get("spark.sql.session.timeZone") == "America/Los_Angeles"
     finally:
         spark.conf.set("spark.sql.session.timeZone", previous or "UTC")
-    _assert_equivalent(_comparable(batch), _comparable(stream))
+    _assert_matches_batch(batch, stream)
     ts = next(column for column in stream.tables[0].columns if column.name == "ts")
     assert ts.temporal is not None and ts.temporal.min == "2021-01-01T00:00:00Z"
 

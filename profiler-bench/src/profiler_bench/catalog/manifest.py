@@ -475,6 +475,10 @@ class Table(_Model):
         functional_dependencies: Functional dependencies between columns.
         dependencies: Pairwise dependencies with their strength.
         quasi_identifiers: Planted quasi-identifier combinations.
+        privacy_role: Privacy-guard role. `calendar` marks a date/time dimension whose finite
+            enumerated domain makes row-level copy, partial-copy, and DCR checks uninformative; the
+            guard skips those checks when this is set (never inferred from a profile). Profile-level
+            and value-leak checks still apply.
         row_order: `generated` when rows are stored in generation order, or `shuffled` when they were
             permuted at random before writing. Storage order, which claims such as `monotonic` refer
             to, is the part files in path order and the rows in file order; Spark does not read
@@ -492,6 +496,7 @@ class Table(_Model):
     functional_dependencies: tuple[FunctionalDependency, ...] = ()
     dependencies: tuple[Dependency, ...] = ()
     quasi_identifiers: tuple[QuasiIdentifierSet, ...] = ()
+    privacy_role: Literal["calendar"] | None = None
     row_order: Literal["generated", "shuffled"] = "generated"
     files: int = Field(default=1, ge=1)
 

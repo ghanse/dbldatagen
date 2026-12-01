@@ -62,6 +62,14 @@ def cache_dir() -> Path:
     return Path(os.environ.get(CACHE_ENV, DEFAULT_CACHE))
 
 
+def spark_fs_path(path: Path | str) -> str:
+    """Returns a local-file URI so Databricks Spark does not resolve the path in DBFS."""
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to("/Volumes"):
+        return str(resolved)
+    return resolved.as_uri()
+
+
 def get(name: str) -> Dataset:
     """Returns the catalog entry called `name`.
 
@@ -152,7 +160,13 @@ def write_instance(
         directory.mkdir()
         bounds = np.linspace(0, table.num_rows, spec.files + 1).astype(int)
         for part, (start, stop) in enumerate(pairwise(bounds)):
-            pq.write_table(table.slice(start, stop - start), directory / f"part-{part:05d}.parquet", compression="zstd")
+            pq.write_table(
+                table.slice(start, stop - start),
+                directory / f"part-{part:05d}.parquet",
+                compression="zstd",
+                coerce_timestamps="us",
+                allow_truncated_timestamps=False,
+            )
     (path / MANIFEST_FILE).write_text(truth.model_dump_json(indent=2) + "\n", encoding="utf-8")
     hashes = {name: table_hash(tables[name]) for name in sorted(tables)}
     seeds = {"structure_seed": truth.structure_seed, "sample_seed": sample_seed}
@@ -212,4 +226,9 @@ def load(
     if session is None:
         raise RuntimeError("load needs a SparkSession")
     instance = materialize(name, tier, seed, check_hash=check_hash, sample_seed=sample_seed)
-    return {t.name: session.read.parquet(str(instance.table_path(t.name))) for t in instance.manifest.tables}
+    return {
+        t.name: session.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(t.name))
+        )
+        for t in instance.manifest.tables
+    }
