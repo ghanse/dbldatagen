@@ -1,7 +1,7 @@
 resources:
   clusters:
-    profiler_cluster:
-      cluster_name: dbldatagen-profiler-${bundle.target}
+    profiler_lane_1: &profiler_lane
+      cluster_name: profiler-bench-lane-1-${bundle.target}
       spark_version: 18.x-scala2.13
       node_type_id: Standard_E16ds_v5
       driver_node_type_id: ${var.driver_node_type}
@@ -17,12 +17,18 @@ resources:
         availability: SPOT_WITH_FALLBACK_AZURE
         first_on_demand: 1
         spot_bid_max_price: -1
+    profiler_lane_2:
+      <<: *profiler_lane
+      cluster_name: profiler-bench-lane-2-${bundle.target}
+    profiler_lane_3:
+      <<: *profiler_lane
+      cluster_name: profiler-bench-lane-3-${bundle.target}
   jobs:
-    benchmark:
-      name: dbldatagen-profiler-benchmark-${bundle.target}
+    benchmark_lane_1: &benchmark_lane
+      name: dbldatagen-profiler-benchmark-lane-1-${bundle.target}
       timeout_seconds: 10800
       max_concurrent_runs: 1
-      parameters:
+      parameters: &benchmark_parameters
         - {name: experiment_id, default: ""}
         - {name: baseline_profiler_wheel, default: ""}
         - {name: baseline_profiler_wheel_sha256, default: ""}
@@ -36,8 +42,9 @@ resources:
         - {name: tier, default: xs}
         - {name: seeds, default: "0"}
       tasks:
-        - task_key: initialize
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+        - &benchmark_initialize
+          task_key: initialize
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/bundle_entry.py
@@ -48,9 +55,10 @@ resources:
               - --profiler-wheel-sha256={{job.parameters.baseline_profiler_wheel_sha256}}
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
-        - task_key: fidelity
+        - &benchmark_fidelity
+          task_key: fidelity
           depends_on: [{task_key: initialize}]
-          for_each_task:
+          for_each_task: &benchmark_fidelity_for_each
             inputs: >-
               ["baseline|edge|0","baseline|edge|1","baseline|edge|2","baseline|edge|3","baseline|edge|4","candidate|edge|0","candidate|edge|1","candidate|edge|2","candidate|edge|3","candidate|edge|4",
               "baseline|nested|0","baseline|nested|1","baseline|nested|2","baseline|nested|3","baseline|nested|4","candidate|nested|0","candidate|nested|1","candidate|nested|2","candidate|nested|3","candidate|nested|4",
@@ -63,9 +71,9 @@ resources:
               "baseline|tpcds_sf1|0","baseline|tpcds_sf1|1","baseline|tpcds_sf1|2","baseline|tpcds_sf1|3","baseline|tpcds_sf1|4","candidate|tpcds_sf1|0","candidate|tpcds_sf1|1","candidate|tpcds_sf1|2","candidate|tpcds_sf1|3","candidate|tpcds_sf1|4",
               "baseline|wanderbricks|0","baseline|wanderbricks|1","baseline|wanderbricks|2","baseline|wanderbricks|3","baseline|wanderbricks|4","candidate|wanderbricks|0","candidate|wanderbricks|1","candidate|wanderbricks|2","candidate|wanderbricks|3","candidate|wanderbricks|4"]
             concurrency: 32
-            task:
+            task: &benchmark_fidelity_cell
               task_key: fidelity_cell
-              existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+              existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
               timeout_seconds: 3600
               spark_python_task:
                 python_file: ../src/profiler_bench/databricks/bundle_entry.py
@@ -83,9 +91,10 @@ resources:
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
                   - --selected-seeds={{job.parameters.seeds}}
-        - task_key: speed_first
+        - &benchmark_speed_first
+          task_key: speed_first
           depends_on: [{task_key: fidelity}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 7200
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/bundle_entry.py
@@ -105,9 +114,10 @@ resources:
               - --tier={{job.parameters.tier}}
               - --seeds=
               - --fidelity-seeds={{job.parameters.seeds}}
-        - task_key: speed_second
+        - &benchmark_speed_second
+          task_key: speed_second
           depends_on: [{task_key: speed_first}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 7200
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/bundle_entry.py
@@ -127,9 +137,10 @@ resources:
               - --tier={{job.parameters.tier}}
               - --seeds=
               - --fidelity-seeds={{job.parameters.seeds}}
-        - task_key: evaluate
+        - &benchmark_evaluate
+          task_key: evaluate
           depends_on: [{task_key: speed_second}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/bundle_entry.py
@@ -141,11 +152,11 @@ resources:
               - --harness-wheel={{job.parameters.harness_wheel}}
               - --harness-wheel-sha256={{job.parameters.harness_wheel_sha256}}
 
-    tests:
-      name: dbldatagen-profiler-tests-${bundle.target}
+    tests_lane_1: &tests_lane
+      name: dbldatagen-profiler-tests-lane-1-${bundle.target}
       timeout_seconds: 7200
       max_concurrent_runs: 1
-      parameters:
+      parameters: &tests_parameters
         - {name: profiler_wheel, default: ""}
         - {name: profiler_wheel_sha256, default: ""}
         - {name: harness_wheel, default: ""}
@@ -155,8 +166,9 @@ resources:
         - {name: bench_runner_targets, default: tests/runner}
         - {name: bench_sampler_targets, default: "tests/sampler|tests/test_cli.py|tests/test_determinism.py|tests/test_manifest.py|tests/test_public.py|tests/test_real.py|tests/test_real_export.py|tests/test_real_split.py|tests/test_realized.py|tests/test_stats.py|tests/test_tiers.py|tests/test_truth.py"}
       tasks:
-        - task_key: pytest_profiler
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+        - &tests_pytest_profiler
+          task_key: pytest_profiler
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -168,8 +180,9 @@ resources:
               - --repo-root={{job.parameters.profiler_repo_root}}
               - --package=profiler
               - --pytest-targets={{job.parameters.profiler_pytest_targets}}
-        - task_key: pytest_bench
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+        - &tests_pytest_bench
+          task_key: pytest_bench
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -181,9 +194,10 @@ resources:
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets=tests/evaluate|tests/fidelity
-        - task_key: pytest_bench_runner_fast_unit
+        - &tests_fast_unit
+          task_key: pytest_bench_runner_fast_unit
           depends_on: [{task_key: pytest_bench}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -196,9 +210,10 @@ resources:
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
               - --pytest-filter=not (accuracy_run or speed_never or accuracy_cache_hit or non_accuracy_runs or environment_change or catalog_content_change or baseline_change or policy_change or gate_threshold_change or sample_count_change or no_baseline_cache or control_never or corrupt_cache or cli_no or parallel_)
-        - task_key: pytest_bench_runner_fast_experiment_a
+        - &tests_fast_a
+          task_key: pytest_bench_runner_fast_experiment_a
           depends_on: [{task_key: pytest_bench_runner_fast_unit}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -211,9 +226,10 @@ resources:
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
               - --pytest-filter=accuracy_run or speed_never or accuracy_cache_hit or non_accuracy_runs or environment_change or catalog_content_change or baseline_change or policy_change
-        - task_key: pytest_bench_runner_fast_experiment_b
+        - &tests_fast_b
+          task_key: pytest_bench_runner_fast_experiment_b
           depends_on: [{task_key: pytest_bench_runner_fast_experiment_a}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -226,9 +242,10 @@ resources:
               - --package=profiler-bench
               - --pytest-targets=tests/runner/test_fast_bench.py
               - --pytest-filter=gate_threshold_change or sample_count_change or no_baseline_cache or control_never or corrupt_cache or cli_no or parallel_
-        - task_key: pytest_bench_runner_rest
+        - &tests_runner_rest
+          task_key: pytest_bench_runner_rest
           depends_on: [{task_key: pytest_bench_runner_fast_experiment_b}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -241,9 +258,10 @@ resources:
               - --package=profiler-bench
               - --pytest-targets={{job.parameters.bench_runner_targets}}
               - --pytest-ignore=tests/runner/test_fast_bench.py
-        - task_key: pytest_bench_sampler_catalog
+        - &tests_sampler_catalog
+          task_key: pytest_bench_sampler_catalog
           depends_on: [{task_key: pytest_bench_runner_rest}]
-          existing_cluster_id: ${resources.clusters.profiler_cluster.id}
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../src/profiler_bench/databricks/test_task.py
@@ -255,4 +273,124 @@ resources:
               - --repo-root=${workspace.file_path}
               - --package=profiler-bench
               - --pytest-targets={{job.parameters.bench_sampler_targets}}
+
+    benchmark_lane_2:
+      <<: *benchmark_lane
+      name: dbldatagen-profiler-benchmark-lane-2-${bundle.target}
+      parameters: *benchmark_parameters
+      tasks:
+        - <<: *benchmark_initialize
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *benchmark_fidelity
+          for_each_task:
+            <<: *benchmark_fidelity_for_each
+            task:
+              <<: *benchmark_fidelity_cell
+              existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *benchmark_speed_first
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *benchmark_speed_second
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *benchmark_evaluate
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+
+    benchmark_lane_3:
+      <<: *benchmark_lane
+      name: dbldatagen-profiler-benchmark-lane-3-${bundle.target}
+      parameters: *benchmark_parameters
+      tasks:
+        - <<: *benchmark_initialize
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *benchmark_fidelity
+          for_each_task:
+            <<: *benchmark_fidelity_for_each
+            task:
+              <<: *benchmark_fidelity_cell
+              existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *benchmark_speed_first
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *benchmark_speed_second
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *benchmark_evaluate
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+
+    tests_lane_2:
+      <<: *tests_lane
+      name: dbldatagen-profiler-tests-lane-2-${bundle.target}
+      parameters: *tests_parameters
+      tasks:
+        - <<: *tests_pytest_profiler
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_pytest_bench
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_fast_unit
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_fast_a
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_fast_b
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_runner_rest
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_sampler_catalog
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+
+    tests_lane_3:
+      <<: *tests_lane
+      name: dbldatagen-profiler-tests-lane-3-${bundle.target}
+      parameters: *tests_parameters
+      tasks:
+        - <<: *tests_pytest_profiler
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_pytest_bench
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_fast_unit
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_fast_a
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_fast_b
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_runner_rest
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_sampler_catalog
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+
+    tests_fast_lane_1: &tests_fast_lane
+      name: dbldatagen-profiler-tests-fast-lane-1-${bundle.target}
+      timeout_seconds: 7200
+      max_concurrent_runs: 1
+      parameters: *tests_parameters
+      tasks:
+        - <<: *tests_fast_unit
+          depends_on: []
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
+        - <<: *tests_fast_a
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
+        - <<: *tests_fast_b
+          existing_cluster_id: ${resources.clusters.profiler_lane_1.id}
+
+    tests_fast_lane_2:
+      <<: *tests_fast_lane
+      name: dbldatagen-profiler-tests-fast-lane-2-${bundle.target}
+      parameters: *tests_parameters
+      tasks:
+        - <<: *tests_fast_unit
+          depends_on: []
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_fast_a
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+        - <<: *tests_fast_b
+          existing_cluster_id: ${resources.clusters.profiler_lane_2.id}
+
+    tests_fast_lane_3:
+      <<: *tests_fast_lane
+      name: dbldatagen-profiler-tests-fast-lane-3-${bundle.target}
+      parameters: *tests_parameters
+      tasks:
+        - <<: *tests_fast_unit
+          depends_on: []
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_fast_a
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
+        - <<: *tests_fast_b
+          existing_cluster_id: ${resources.clusters.profiler_lane_3.id}
 
