@@ -40,4 +40,3 @@ def fingerprint(spark: Any) -> dict[str, Any]:
         "session_conf": configure_session(spark),
         **packages,
     }
-

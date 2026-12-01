@@ -43,9 +43,7 @@ def _profiler_wheel(argv: list[str]) -> tuple[str, str, str]:
     if command == "run-fidelity-cell":
         role = _argument(argv, "--cell").split("|", 1)[0]
         prefix = "baseline" if role == "baseline" else "candidate"
-        return role, _argument(argv, f"--{prefix}-profiler-wheel"), _argument(
-            argv, f"--{prefix}-profiler-wheel-sha256"
-        )
+        return role, _argument(argv, f"--{prefix}-profiler-wheel"), _argument(argv, f"--{prefix}-profiler-wheel-sha256")
     if command == "run-speed-position":
         experiment_id = _argument(argv, "--experiment-id")
         position = int(_argument(argv, "--position"))
@@ -55,9 +53,7 @@ def _profiler_wheel(argv: list[str]) -> tuple[str, str, str]:
             else ("candidate", "baseline")
         )
         role = order[position]
-        return role, _argument(argv, f"--{role}-profiler-wheel"), _argument(
-            argv, f"--{role}-profiler-wheel-sha256"
-        )
+        return role, _argument(argv, f"--{role}-profiler-wheel"), _argument(argv, f"--{role}-profiler-wheel-sha256")
     return "profiler", _argument(argv, "--profiler-wheel"), _argument(argv, "--profiler-wheel-sha256")
 
 

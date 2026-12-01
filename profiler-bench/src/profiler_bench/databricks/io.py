@@ -27,4 +27,3 @@ def atomic_json(path: Path, payload: Any) -> None:
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     temporary.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n")
     os.replace(temporary, path)
-

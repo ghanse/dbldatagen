@@ -48,9 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     task_environment = _activate_task_environment(args.profiler_wheel, args.harness_wheel)
     from profiler_bench.databricks.task import _verify_task_wheels, _verify_wheel_hashes  # noqa: PLC0415
 
-    _verify_wheel_hashes(
-        args.profiler_wheel, args.profiler_wheel_sha256, args.harness_wheel, args.harness_wheel_sha256
-    )
+    _verify_wheel_hashes(args.profiler_wheel, args.profiler_wheel_sha256, args.harness_wheel, args.harness_wheel_sha256)
     _verify_task_wheels(args.profiler_wheel, args.harness_wheel)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     sys.dont_write_bytecode = True

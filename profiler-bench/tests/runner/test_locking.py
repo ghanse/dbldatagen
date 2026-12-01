@@ -81,7 +81,8 @@ def test_directory_lock_propagates_heartbeat_failure(monkeypatch: pytest.MonkeyP
         original(path, owner)
 
     monkeypatch.setattr(locking, "_heartbeat", fail_after_acquire)
-    with pytest.raises(RuntimeError, match="lease heartbeat failed"), directory_lock(
-        tmp_path / "failed.lock", heartbeat_s=0.01
+    with (
+        pytest.raises(RuntimeError, match="lease heartbeat failed"),
+        directory_lock(tmp_path / "failed.lock", heartbeat_s=0.01),
     ):
         time.sleep(0.04)

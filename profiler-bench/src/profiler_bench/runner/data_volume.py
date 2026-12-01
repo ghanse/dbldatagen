@@ -253,8 +253,13 @@ def _profile_subset(
     subset = subset_tables(tables, manifest, fraction=fraction, subset_seed=subset_seed)
     started = __import__("time").perf_counter()
     profile = profile_tables(subset.tables).model_dump(mode="json")
-    return {"ok": True, "profile": profile, "subset": subset.to_meta(),
-            "wall_s": __import__("time").perf_counter() - started, "role": role}
+    return {
+        "ok": True,
+        "profile": profile,
+        "subset": subset.to_meta(),
+        "wall_s": __import__("time").perf_counter() - started,
+        "role": role,
+    }
 
 
 def _score_subset_profile(
@@ -311,7 +316,8 @@ def _score_subset_profile(
         relative = scores.relative_reconstruction
         if relative is None:
             raise RuntimeError("fake scorer missing relative reconstruction")
-        for key, value in scorer.relative_by_fraction.items():
+        # FakeScorer-only override map; Protocol scorers leave relative unchanged.
+        for key, value in cast(FakeScorer, scorer).relative_by_fraction.items():
             if abs(float(key) - fraction) <= 1e-12:
                 relative = float(value)
                 break

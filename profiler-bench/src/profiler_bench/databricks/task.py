@@ -72,23 +72,19 @@ def _verify_task_wheels(profiler_wheel: str, harness_wheel: str) -> None:
             raise RuntimeError(f"{distribution_name} has no module file")
         module_path = Path(module_file).resolve()
         if not module_path.is_relative_to(environment):
-            raise RuntimeError(
-                f"{distribution_name} escaped task environment {environment}: module={module_path}"
-            )
+            raise RuntimeError(f"{distribution_name} escaped task environment {environment}: module={module_path}")
         distribution = importlib.metadata.distribution(distribution_name)
         distribution_path = Path(distribution.locate_file("")).resolve()
         direct = json.loads(distribution.read_text("direct_url.json") or "{}")
         installed_from = Path(unquote(urlparse(str(direct.get("url", ""))).path)).name
         if not distribution_path.is_relative_to(environment):
             raise RuntimeError(
-                f"{distribution_name} escaped task environment {environment}: "
-                f"distribution={distribution_path}"
+                f"{distribution_name} escaped task environment {environment}: " f"distribution={distribution_path}"
             )
         if installed_from != Path(wheel).name:
             raise RuntimeError(f"{distribution_name} came from {installed_from!r}, expected {Path(wheel).name!r}")
         print(
-            f"phase=wheel-verified package={distribution_name} module={module_path} "
-            f"wheel_sha256={_sha256(wheel)}",
+            f"phase=wheel-verified package={distribution_name} module={module_path} " f"wheel_sha256={_sha256(wheel)}",
             flush=True,
         )
 
@@ -125,9 +121,7 @@ def _installed_profiler_identity(args: argparse.Namespace) -> tuple[str, str, st
     if installed_role != expected_role:
         raise RuntimeError(f"installed profiler role mismatch: expected={expected_role} actual={installed_role}")
     profiler_wheel = (
-        args.profiler_wheel
-        if expected_role == "profiler"
-        else getattr(args, f"{expected_role}_profiler_wheel")
+        args.profiler_wheel if expected_role == "profiler" else getattr(args, f"{expected_role}_profiler_wheel")
     )
     expected_sha = (
         args.profiler_wheel_sha256
