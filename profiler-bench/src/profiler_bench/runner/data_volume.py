@@ -316,7 +316,6 @@ def _score_subset_profile(
         relative = scores.relative_reconstruction
         if relative is None:
             raise RuntimeError("fake scorer missing relative reconstruction")
-        # FakeScorer-only override map; Protocol scorers leave relative unchanged.
         for key, value in cast(FakeScorer, scorer).relative_by_fraction.items():
             if abs(float(key) - fraction) <= 1e-12:
                 relative = float(value)
