@@ -279,9 +279,9 @@ standard errors. Reports carry counts and rates, never values.
 | Check | Passes when |
 |---|---|
 | `<table>.synth_table_present`, `<table>.synth_columns_present`, `<table>.synth_rows_present` | the synth has the table, every real column with the same type, and rows when the real table has rows; a check that cannot be measured because its table or columns are missing is reported as failed, so an empty sampler fails |
-| `<table>.copy_rate_excess` | share of synth rows identical to a real row exceeds the holdout's by at most 0.01 |
-| `<table>.partial_copy_rate_excess` | for up to 20 seeded column pairs, excluding primary and foreign key columns (their values follow from the key structure), the share of synth rows whose pair of values is unique in the real table exceeds the holdout's by at most 0.01; this catches row-aligned copying of a subset of columns |
-| `<table>.dcr_ratio` | median distance to closest real record, synth over holdout, is at least 0.5 (independent samples measured 0.68–1.27; a copy scores 0) |
+| `<table>.copy_rate_excess` | share of synth rows identical to a real row exceeds the holdout's by at most 0.01; skipped when the table's manifest sets `privacy_role: calendar` |
+| `<table>.partial_copy_rate_excess` | for up to 20 seeded column pairs, excluding primary and foreign key columns (their values follow from the key structure), the share of synth rows whose pair of values is unique in the real table exceeds the holdout's by at most 0.01; this catches row-aligned copying of a subset of columns; skipped for `privacy_role: calendar` tables |
+| `<table>.dcr_ratio` | median distance to closest real record, synth over holdout, is at least 0.5 (independent samples measured 0.68–1.27; a copy scores 0); skipped for `privacy_role: calendar` tables |
 | `<table>.<column>.value_leak_rate_excess` | share of distinct sensitive real values found in the synth exceeds the holdout's by at most 0.001 |
 | `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.01 |
 | `profile.sensitive_value_leaks` | no sensitive real value equals a string of the profile JSON or appears in a scanned profile-text blob; every sensitive value (all rows) is checked against a bounded profile candidate set (decoded strings, concat, required literals, and fully enumerated small branch languages) and fails with `sensitive_value_in_profile` on a hit; every profile string is closed (below); every profile regex is in the allowlisted dialect; sensitive-column patterns pass the structural rule below; and no sensitive value in a seeded sample of 2,000 per column is fully matched by a small-language alternation branch of any other profile regex or contains a rare required literal of one |
@@ -301,12 +301,14 @@ for each profile string that holds it. The concatenation of all strings counts o
 holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
 `<reason>:<path>` detail keys that locate them.
 
-One collision is excused: a sensitive value that equals a `top_values` literal of another column, when that column is
-not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs in at least
-`privacy.min_value_count` of its real rows, e.g. a last name equal to a published day name. The value then gives
-nothing away beyond a k-safe category. Such hits are counted under `excused_cross_column_collisions` in the detail of
-both profile checks and do not fail them; the same value in a pattern, in the sensitive column's own top values, inside
-a longer string, across adjacent profile strings, or as a literal held by fewer than k rows of its column still fails.
+One collision is excused: a sensitive value that lies wholly inside `top_values` literals of other columns, when each
+such column is not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs
+in at least `privacy.min_value_count` of its real rows, e.g. a last name equal to or inside a published category label.
+Every character of each match must lie inside one such k-safe literal, or inside a run of adjacent ones in the
+concatenation. The value then gives nothing away beyond k-safe categories. Such hits are counted under
+`excused_cross_column_collisions` in the detail of both profile checks and do not fail them; the same value in a
+pattern, in the sensitive column's own top values, inside any other string, across a k-safe literal and any other
+profile string, or inside a literal held by fewer than k rows of its column still fails.
 
 **Real datasets** (`--suite real`) adjust the data checks:
 - The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).
@@ -330,6 +332,13 @@ a longer string, across adjacent profile strings, or as a literal held by fewer 
 - Each record's `holdout_overlap` gives, per table, the holdout rows and the share also in `profiled`. The
   `real_holdout` gate lists each dataset's privacy status and its unmeasured, underpowered, and shuffled-control
   checks.
+
+**Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;
+`time_dim` when present) skip row-level copy, partial-copy, and DCR checks. Those tables are finite enumerated
+calendars: matching unique column pairs or near-zero DCR is expected of any faithful sampler and is not evidence of
+row copying. The role is set on the manifest only — never inferred from the candidate profile. Value-leak and
+quasi-identifier checks, and the profile-level `sensitive_value_leaks` / `k_threshold` scans, still run. Skipped
+tables are listed on the privacy score as `skipped_calendar_tables`.
 
 Known gap: on a key-only table, a 5% copy can stay below the shuffled chance level when the rest of the synth matches
 real key pairs less often than the shuffle does (Wanderbricks `property_amenities`). The power check then reports
@@ -432,39 +441,57 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 ## RSI runner and evaluator
 
 `profiler_bench.runner` compares a frozen **baseline** profiler build with a **candidate** build under a frozen
-harness. Each build is a git worktree plus commit; the **speed** worker imports that worktree's `profiler/src` via
-`PYTHONPATH` in a **fresh subprocess**. Speed samples time `profile_tables` (driver wall, process CPU, peak RSS)
-after an untimed warmup, rotate baseline/candidate order across cases, and record profile hashes under the policy's
-timed Spark config (unchanged by fidelity settings). The default policy (version 3.0.0) times speed on `local[8]` with
-an 8 GiB driver (other confs unchanged; 1.x used `local[2]` and 2 GiB). Speed results under 1.x are not comparable
-with 2.0.0; old experiments re-evaluate against the policy recorded in their own `run.json`. The speed baselines in
-`profiler/rsi/BASELINE.md` were measured under 1.x and must be re-measured (P1.8e). The nested tier-m OOM at 2 GiB is
-no longer the binding limit, so rsi-0007 targets wall time rather than completion. Speed and data-volume proposals take
-N=15 speed samples per build and case for tiers `s` and `m`. Accuracy proposals, whose speed gates are off, take only
-a smoke check from `speed_samples_accuracy` (2 per build and case at tier `s`, none at `m`). `run.json` records the
-count actually used as `speed_samples_effective`, and the evaluator's expected matrix uses it (runs recorded before
-this field use the policy's `speed_samples`). Fidelity samples take one
-profile per build/dataset at the fidelity tier and score it with the reference sampler and fidelity metrics for K
-**paired** sampler seeds. Each
-`(build, dataset)` cell runs in its own fidelity worker subprocess with one SparkSession reused across all K seeds
-(profile in via file, score JSON out via file; cross-cell isolation and per-seed failure records unchanged; default
-per-cell timeout 45 minutes via `ExperimentConfig.fidelity_cell_timeout_s`, recorded as `fidelity_cell_timeout_s`).
-Results are byte-identical to creating a fresh session per seed; set `PROFILER_BENCH_FIDELITY_SESSION=fresh` only for
-equivalence or timing measurements. Speed samples keep one fresh process per sample so timing does not change. On
-timeout the parent SIGTERMs then SIGKILLs the worker process group so orphan JVMs cannot survive. Builds rotate per dataset the same way speed
-samples do. Up to `fidelity_parallelism` cells (policy default 3) run at once, each on `local[4]` with an 8 GiB
-driver; each cell writes only its own sample files and records keep the serial order, so results are byte-identical
-to serial execution. Fidelity always starts after every speed sample has finished, and speed samples run one at a
-time, so timing never shares the machine with other benchmark work. A crash, timeout, or invalid worker payload in one cell cannot affect any other cell; that cell's seed
-records are `ok=false` with `error_class` (`WorkerTimeout`, `WorkerCrashed`, `WorkerOutputInvalid`,
-`WorkerOutputMismatch`, or `MissingProfileError`). Fidelity workers use a fixed Spark config recorded in `run.json`
-as `fidelity_spark` (default `spark.driver.memory=8g`, override with `ExperimentConfig.fidelity_driver_memory`;
-shuffle partitions sized for `local[N]`). Fidelity workers deliberately parse profiles with the **frozen harness**
-`dbldatagen_profiler.model` (`run.json` records `fidelity_model_source: harness`): the harness, sampler, and scorer
-are frozen per experiment, and a candidate's profile JSON is the only candidate input. Speed workers keep importing
-the candidate profiler from its worktree. Each result includes the full reconstruction, structure, privacy, and
-real-vs-real ceiling detail. Ceilings are cached by dataset, tier, and harness hash in the experiment cache under an
-fcntl lock with atomic writes. Baseline-build samples are also cached across experiments in
+harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs share one bundle-managed
+all-purpose cluster running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Power User Compute policy,
+spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
+and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
+`Standard_E32ds_v5`.
+
+The `benchmark` job permits only one concurrent run. Accuracy fidelity fans out with at most 32
+`(build, dataset, seed)` cells active on the shared cluster; baseline and candidate cells may overlap. After fidelity finishes,
+baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
+Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
+cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
+task boundaries, then scores one fidelity seed on the cluster's active Spark session.
+Session timezone, ANSI mode, and Arrow are
+set explicitly and recorded in `run.json`. Progress is logged for every dataset, sample, and seed. Results are
+written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experiment_id>/`. The `tests` job installs
+the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` independently on the same cluster,
+so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
+skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
+continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout and each job
+has a hard cap.
+
+Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
+profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
+ceiling computation/cache access, and result writes. Generation, profiling, table statistics, constraints, keys,
+and foreign-key checks issue Spark jobs. Numpy sampling, marginal/dependence scoring, sklearn discriminators, and
+parts of the privacy audit are driver-side Python; bounded collection, cross-table discriminators, and privacy are
+mixed Spark/driver phases. The gap between wall and driver CPU around a Spark phase is reported as Spark-wait wall
+time, not as executor CPU, which the task process cannot attribute directly.
+
+The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds). Iterations for the same
+build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
+dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
+Real datasets are read directly from their workspace tables through the active Spark session. The first seed
+validates the canonical hashes and creates one Volume-backed split shared by both builds and later runs; waiting
+seeds reuse it. Tier `s` caps every real table at 50,000 rows before foreign-key closure. The cache key covers the
+pinned table hashes, fidelity tier, subset cap/method, and split policy.
+Ceilings use the same pattern through the existing locked, atomic ceiling cache. Cache hits and lock-wait time are
+recorded in each sample, so concurrency does not silently duplicate shared work.
+
+The local launcher only builds and uploads wheels, deploys the bundle, starts a bundle run, prints its Jobs URL,
+polls it (including transient authorization failures), and downloads benchmark results:
+
+```bash
+profiler-bench-databricks tests --candidate-worktree .. --timeout 7200
+profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --timeout 10800
+```
+
+Speed samples retain the warmup, counts, and recorded A/B rotation. All measurements on this cluster shape form a
+new baseline and are not comparable with the former local-Spark baseline. Each result includes the full
+reconstruction, structure, privacy, and real-vs-real ceiling detail. Ceilings are cached by dataset, tier, and
+harness hash in the experiment cache under an fcntl lock with atomic writes. Baseline-build samples are also cached across experiments in
 `profiler/rsi/experiments/.cache/baseline/` (git-ignored). Fidelity entries (the baseline profile and its K per-seed
 scores) are reused for any proposal type. Speed entries (all N baseline samples of one dataset and tier) are reused
 only for accuracy proposals; speed and data-volume proposals always time both builds fresh in the same run, with

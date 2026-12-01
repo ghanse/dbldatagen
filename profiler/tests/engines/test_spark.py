@@ -1,6 +1,7 @@
 """Tests for the baseline PySpark profiling engine."""
 
 import time
+from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -16,6 +17,7 @@ from dbldatagen_profiler.engines.spark.engine import _histogram, _logical_type, 
 from dbldatagen_profiler.model import (
     LogicalType,
     PrivacyPolicy,
+    Profile,
     Sensitivity,
     TableProfile,
     ValueTreatment,
@@ -49,7 +51,9 @@ def _wide_varied_frame(spark: SparkSession) -> DataFrame:
                 f"IF({null}, NULL, CAST((id + {index}) % 4 AS INT)) AS category{index}_id",
             ]
         )
-    return spark.range(100).selectExpr(*expressions)
+    # Pin the test topology so floating aggregate merge order is comparable
+    # across local Spark and large multi-node Databricks clusters.
+    return spark.range(100, numPartitions=2).selectExpr(*expressions)
 
 
 def _exact_aggregate_statistics(table: TableProfile) -> dict[str, object]:
@@ -198,9 +202,7 @@ def test_nested_moments_do_not_depend_on_exploded_row_order(spark: SparkSession)
     field = T.StructField("element", T.DoubleType(), False)
 
     profiles = [
-        spark_engine._profile_nested_fields(
-            variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy(), emit_string_values=True
-        )
+        spark_engine._profile_nested_fields(variant, [(field, variant[spark_engine._VALUE])], PrivacyPolicy(), True)
         for variant in _row_orders(exploded, spark_engine._VALUE)
     ]
 
@@ -509,6 +511,71 @@ def test_string_top_values_honor_custom_k_cap_and_tie_order(spark: SparkSession)
     assert stats is not None and stats.top_values is not None
     assert [item.value for item in stats.top_values] == [f"value-{index:02d}" for index in range(32)]
     assert all(item.frequency == pytest.approx(3 / 96) for item in stats.top_values)
+
+
+def _normalized_profile_json(profile: Profile) -> str:
+    return profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}).model_dump_json()
+
+
+def _spark_job_count(spark: SparkSession, run: Callable[[], object]) -> int:
+    group = f"profiler-string-jobs-{time.time_ns()}"
+    spark.sparkContext.setJobGroup(group, group)
+    run()
+    return len(spark.sparkContext.statusTracker().getJobIdsForGroup(group))
+
+
+def _patch_value_count_fold(monkeypatch: pytest.MonkeyPatch, fold: bool) -> None:
+    spark_engine._FOLD_VALUE_COUNTS_CACHE.clear()
+    monkeypatch.setattr(spark_engine, "_fold_value_counts", lambda _session, fold=fold: fold)
+
+
+def test_older_spark_session_keeps_value_count_fallback(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    spark_engine._FOLD_VALUE_COUNTS_CACHE.clear()
+    monkeypatch.setattr(spark_engine, "_session_version_tuple", lambda _session: (3, 5, 0))
+
+    assert spark_engine._fold_value_counts(spark) is False
+
+
+def test_folded_string_top_values_match_groupby_output(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = spark.createDataFrame(
+        [(("gold", ["vip", "vip"]),)] * 90 + [(("silver", ["new", "new"]),)] * 10,
+        "payload struct<tier:string,tags:array<string>>",
+    ).cache()
+    frame.count()
+
+    _patch_value_count_fold(monkeypatch, False)
+    groupby_profile = profile_dataframe("categorical", frame)
+    _patch_value_count_fold(monkeypatch, True)
+    folded_profile = profile_dataframe("categorical", frame)
+
+    assert _normalized_profile_json(folded_profile) == _normalized_profile_json(groupby_profile)
+    frame.unpersist()
+
+
+def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = [
+        spark.createDataFrame([("consumer", "US", "AMER")] * 100, "segment string, country string, region string"),
+        spark.createDataFrame([("books", "media")] * 100, "category string, department string"),
+        spark.createDataFrame([("delivered",)] * 100, "status string"),
+    ]
+    for frame in frames:
+        frame.cache().count()
+
+    def count_jobs(*, fold: bool) -> int:
+        _patch_value_count_fold(monkeypatch, fold)
+        return _spark_job_count(
+            spark,
+            lambda: [profile_dataframe(f"retail_{index}", frame) for index, frame in enumerate(frames)],
+        )
+
+    with_groupby = count_jobs(fold=False)
+    folded = count_jobs(fold=True)
+
+    # Each of the three grouped fallback actions resolves to three Spark jobs
+    # with local[2]/two shuffle partitions; folded counts add no jobs.
+    assert (with_groupby, folded) == (24, 15)
+    for frame in frames:
+        frame.unpersist()
 
 
 def test_qualifying_quasi_identifier_emits_top_values(spark: SparkSession) -> None:

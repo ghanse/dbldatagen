@@ -81,8 +81,10 @@ def test_real_manifests_validate() -> None:
         assert dataset.license and dataset.terms
         for spec, table in zip(dataset.tables, truth.tables, strict=True):
             assert table.row_count == spec.rows
+            assert table.privacy_role == spec.privacy_role
             assert spec.sql.startswith(f"SELECT * FROM {spec.source} ORDER BY ")
             assert all(c.distribution is None and not c.formats for c in table.columns)
+    assert REAL_DATASETS["tpcds_sf1"].manifest().table("date_dim").privacy_role == "calendar"
 
 
 def test_privacy_paths_must_name_columns() -> None:
@@ -127,8 +129,8 @@ def test_subset_is_deterministic_capped_and_closed() -> None:
     first = subset(FIXTURE, _tables(), 200)
     assert all(_rows(first[n]) == _rows(t) for n, t in subset(FIXTURE, _tables(order_seed=3), 200).items())
     assert {n: t.num_rows for n, t in first.items()} != {n: t.num_rows for n, t in _tables().items()}
-    # Only root entity tables are hash-capped; descendants follow via foreign-key closure.
-    assert first["parent"].num_rows <= 200
+    # Every table is hash-capped before descendants are restricted by foreign-key closure.
+    assert all(table.num_rows <= 200 for table in first.values())
     assert first["parent"].num_rows < _tables()["parent"].num_rows
     parents = set(first["parent"].column("id").to_pylist())
     pids = first["child"].column("pid").to_pylist()
