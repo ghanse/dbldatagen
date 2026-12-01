@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from profiler_bench.catalog import registry
 from profiler_bench.databricks import bundle_entry, task
 from profiler_bench.databricks.task import _shared_profile_root, _verify_wheel_hashes, speed_order
 from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys
@@ -115,6 +116,7 @@ def _spark(*, active_jobs: list[int] | None = None) -> SimpleNamespace:
         conf=_Conf(
             {
                 "spark.databricks.clusterUsageTags.clusterId": "cluster-1",
+                "spark.databricks.clusterUsageTags.clusterName": "profiler-bench-lane-2-gh-workspace-001",
                 "spark.databricks.job.runId": "42",
             }
         ),
@@ -139,6 +141,17 @@ def test_speed_isolation_ignores_current_run(monkeypatch: pytest.MonkeyPatch) ->
     task._assert_speed_isolated(_spark())
 
 
+def test_lane_identity_records_actual_cluster() -> None:
+    assert task._lane_identity(_spark()) == {"lane": 2, "cluster_id": "cluster-1"}
+
+
+def test_catalog_version_uses_builtin_pyspark_without_distribution_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registry, "version", lambda _package: (_ for _ in ()).throw(registry.PackageNotFoundError()))
+    monkeypatch.setattr(registry.importlib, "import_module", lambda _package: SimpleNamespace(__version__="4.1.0"))
+
+    assert registry._package_version("pyspark") == "4.1.0"
+
+
 def test_speed_isolation_rejects_other_run(monkeypatch: pytest.MonkeyPatch) -> None:
     other = SimpleNamespace(
         run_id=11,
@@ -148,6 +161,16 @@ def test_speed_isolation_rejects_other_run(monkeypatch: pytest.MonkeyPatch) -> N
 
     with pytest.raises(RuntimeError, match="conflicting runs"):
         task._assert_speed_isolated(_spark())
+
+
+def test_speed_isolation_ignores_active_run_on_other_lane(monkeypatch: pytest.MonkeyPatch) -> None:
+    other_lane = SimpleNamespace(
+        run_id=11,
+        tasks=[SimpleNamespace(run_id=43, cluster_instance=SimpleNamespace(cluster_id="cluster-2"))],
+    )
+    _install_workspace_client(monkeypatch, [other_lane])
+
+    task._assert_speed_isolated(_spark())
 
 
 def test_speed_isolation_rejects_interactive_spark_job(monkeypatch: pytest.MonkeyPatch) -> None:

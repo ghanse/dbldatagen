@@ -62,3 +62,47 @@ def test_experiment_check_propagates_cli_failure(monkeypatch: pytest.MonkeyPatch
 
     with pytest.raises(RuntimeError, match="authentication failed"):
         client.ensure_new_experiment("new-run")
+
+
+def test_select_lane_picks_first_idle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "busy_lanes", lambda: {1, 3})
+
+    assert client.select_lane(None) == 2
+
+
+def test_select_lane_refuses_busy_explicit_lane(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "busy_lanes", lambda: {2})
+
+    with pytest.raises(RuntimeError, match="lane 2 is busy"):
+        client.select_lane(2)
+
+
+def test_select_lane_refuses_when_all_are_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(client, "busy_lanes", lambda: {1, 2, 3})
+
+    with pytest.raises(RuntimeError, match="all benchmark lanes are busy"):
+        client.select_lane(None)
+
+
+def test_busy_lanes_scopes_active_runs_to_lane_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = iter(
+        [
+            [
+                {
+                    "job_id": 11,
+                    "settings": {"name": "dbldatagen-profiler-benchmark-lane-1-gh-workspace-001-lanes"},
+                },
+                {
+                    "job_id": 22,
+                    "settings": {
+                        "name": "[dev gregory_hansen] dbldatagen-profiler-tests-fast-lane-2-gh-workspace-001-lanes"
+                    },
+                },
+                {"job_id": 99, "settings": {"name": "unrelated-active-job"}},
+            ],
+            [{"job_id": 22}, {"job_id": 99}],
+        ]
+    )
+    monkeypatch.setattr(client, "_run", lambda *_args, **_kwargs: next(responses))
+
+    assert client.busy_lanes() == {2}

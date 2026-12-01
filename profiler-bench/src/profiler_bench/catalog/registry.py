@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import NamedTuple
 
@@ -21,6 +22,16 @@ TIERS: dict[str, int] = {"xs": 5_000, "r": 25_000, "s": 100_000, "m": 2_000_000}
 TIER_FILES: dict[str, int] = {"xs": 1, "r": 2, "s": 4, "m": 16}
 DEFAULT_TIER = "s"
 FINGERPRINT_PACKAGES = ("numpy", "pandas", "pyarrow", "pyspark")
+
+
+def _package_version(package: str) -> str:
+    """Returns a package version, including DBR's metadata-free built-in PySpark."""
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        if package != "pyspark":
+            raise
+        return str(importlib.import_module("pyspark").__version__)
 
 
 class Build(NamedTuple):
@@ -75,7 +86,7 @@ class Dataset:
         if tier not in _LEGACY_TIERS:
             digest.update(f"tier={tier};rows={TIERS[tier]};files={TIER_FILES[tier]}\n".encode())
         for package in FINGERPRINT_PACKAGES:
-            digest.update(f"{package}=={version(package)}\n".encode())
+            digest.update(f"{package}=={_package_version(package)}\n".encode())
         return digest.hexdigest()[:16]
 
 
