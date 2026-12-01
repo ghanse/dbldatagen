@@ -953,8 +953,10 @@ def _in_profile_text(value: str, text: _ProfileText, safe: Mapping[str, str]) ->
     """Returns whether `value` occurs in the profile text other than wholly inside k-safe literals at `safe` paths.
 
     An occurrence is excused when every character of it lies inside one k-safe literal or inside a run of adjacent
-    k-safe literals of the concatenation. Any occurrence that touches another string counts. Without `safe` paths
-    this is plain containment in any string or concatenation.
+    k-safe literals of the concatenation. Any occurrence that touches another string counts. A form whose
+    concatenation differs from its strings joined (an escape decoded across a string boundary) has no reliable
+    positions, so any occurrence in it counts. Without `safe` paths this is plain containment in any string or
+    concatenation.
     """
     if not value:
         return False
@@ -964,18 +966,26 @@ def _in_profile_text(value: str, text: _ProfileText, safe: Mapping[str, str]) ->
             return True
         if value not in joined:
             continue
-        runs = [
-            "".join(string for string, _ in run)
-            for ok, run in itertools.groupby(zip(strings, flags, strict=True), key=lambda e: e[1])
-            if ok
-        ]
-        if _occurrences(value, joined) != sum(_occurrences(value, run) for run in runs):
+        if "".join(strings) != joined:
             return True
+        runs = _safe_ranges(strings, flags)
+        for match in re.finditer(f"(?={re.escape(value)})", joined):
+            start, end = match.start(), match.start() + len(value)
+            if not any(low <= start and end <= high for low, high in runs):
+                return True
     return False
 
 
-def _occurrences(value: str, text: str) -> int:
-    return len(re.findall(f"(?={re.escape(value)})", text))
+def _safe_ranges(strings: Sequence[str], flags: Sequence[bool]) -> list[tuple[int, int]]:
+    """Returns the `[start, end)` offsets of each run of adjacent flagged strings in their concatenation."""
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for ok, run in itertools.groupby(zip(strings, flags, strict=True), key=lambda e: e[1]):
+        size = sum(len(string) for string, _ in run)
+        if ok:
+            ranges.append((offset, offset + size))
+        offset += size
+    return ranges
 
 
 _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {

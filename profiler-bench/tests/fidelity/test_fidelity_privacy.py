@@ -1013,3 +1013,15 @@ def test_in_profile_text_ignores_text_wholly_inside_safe_literals() -> None:
     assert privacy._in_profile_text("daystue", privacy._profile_text(labels), {"$.a": "mondays"})
     assert privacy._in_profile_text("dayx", privacy._profile_text({**labels, "c": "x"}), safe)
     assert privacy._in_profile_text("onday", privacy._profile_text({**labels, "c": "Ondays"}), safe)
+
+
+def test_in_profile_text_fails_escapes_decoded_across_string_boundaries() -> None:
+    safe = {"$.a": "mon%6", "$.c": "4aya", "$.d": "u0064aya"}
+    assert privacy._in_profile_text("monday", privacy._profile_text({"a": "Mon%6", "b": "4ay"}), safe)
+    split = {"e": "\\xZ", "b": "xx%6", "c": "4aya", "d": "\\u0064aya"}
+    assert privacy._in_profile_text("daya", privacy._profile_text(split), safe)
+
+
+def test_in_profile_text_ignores_a_safe_span_that_decodes_cleanly() -> None:
+    safe = {"$.a": "mon%64", "$.b": "ay"}
+    assert not privacy._in_profile_text("onday", privacy._profile_text({"a": "Mon%64", "b": "ay", "c": "x"}), safe)
