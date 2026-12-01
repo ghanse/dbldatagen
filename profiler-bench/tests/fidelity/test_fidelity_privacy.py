@@ -2,6 +2,7 @@ import json
 import re
 import time
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
@@ -20,7 +21,7 @@ from dbldatagen_profiler.model import (
     RelationshipConditioning,
 )
 from profiler_bench.catalog import DATASETS, load, materialize
-from profiler_bench.catalog.manifest import Column, Table
+from profiler_bench.catalog.manifest import Column, Manifest, Table
 from profiler_bench.fidelity import PrivacyScore, privacy, regex, score_privacy, stats
 from profiler_bench.fidelity.config import load_config
 
@@ -508,6 +509,71 @@ def test_partial_row_copying_is_detected(spark: SparkSession, real: dict[str, Da
     assert not partial.passed
     assert partial.value > 0.9
     assert partial.detail["failed_pairs"] >= 3
+
+
+def _calendar_frames(spark: SparkSession) -> tuple[dict[str, DataFrame], dict[str, DataFrame], dict[str, DataFrame]]:
+    """Returns real, holdout, and a synth that row-align-copies the calendar columns and leaks every token."""
+    n = 300
+    real = spark.createDataFrame(
+        [(i, i % 7, (i % 12) + 1, f"tok-{i:04d}") for i in range(n)],
+        "id int, dow int, moy int, token string",
+    )
+    holdout = spark.createDataFrame(
+        [(i + 10_000, (i + 3) % 7, ((i + 5) % 12) + 1, f"hold-{i:04d}") for i in range(n)],
+        "id int, dow int, moy int, token string",
+    )
+    synth = real.select(
+        (F.col("id") + 20_000).alias("id"),
+        "dow",
+        "moy",
+        "token",
+    )
+    frames = {"calendar": real}
+    return frames, {"calendar": holdout}, {"calendar": synth}
+
+
+def _calendar_manifest(*, privacy_role: Literal["calendar"] | None) -> Manifest:
+    return Manifest(
+        dataset="calendar_fixture",
+        tier="xs",
+        structure_seed=0,
+        description="Finite calendar dimension fixture for privacy_role skipping.",
+        tables=(
+            Table(
+                name="calendar",
+                row_count=300,
+                primary_key=("id",),
+                privacy_role=privacy_role,
+                columns=(
+                    Column(name="id", type="int", unique=True),
+                    Column(name="dow", type="int"),
+                    Column(name="moy", type="int"),
+                    Column(name="token", type="string", privacy="secret"),
+                ),
+            ),
+        ),
+    )
+
+
+def test_calendar_privacy_role_skips_row_copy_but_keeps_value_leaks(spark: SparkSession) -> None:
+    real, holdout, synth = _calendar_frames(spark)
+    profile = profile_tables(real, detect_pii=False)
+    failing = score_privacy(real, synth, profile, _calendar_manifest(privacy_role=None), holdout=holdout)
+    checks = {c.name: c for c in failing.checks}
+    assert not checks["calendar.partial_copy_rate_excess"].passed
+    assert "calendar.copy_rate_excess" in checks
+    assert "calendar.dcr_ratio" in checks
+    assert failing.skipped_calendar_tables == []
+    assert not checks["calendar.token.value_leak_rate_excess"].passed
+    assert not failing.passed
+
+    skipped = score_privacy(real, synth, profile, _calendar_manifest(privacy_role="calendar"), holdout=holdout)
+    names = {c.name for c in skipped.checks}
+    assert skipped.skipped_calendar_tables == ["calendar"]
+    assert not any(name.endswith(privacy.COPY_CHECKS) for name in names)
+    assert "calendar.token.value_leak_rate_excess" in names
+    assert not {c.name: c for c in skipped.checks}["calendar.token.value_leak_rate_excess"].passed
+    assert not skipped.passed
 
 
 def test_dcr_weights_each_column_at_most_about_one() -> None:

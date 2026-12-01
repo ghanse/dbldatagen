@@ -92,6 +92,7 @@ TPCDS = RealDataset(
                 "d_current_quarter string, d_current_year string"
             ),
             primary_key=("d_date_sk",),
+            privacy_role="calendar",
         ),
         RealTable(
             name="item",

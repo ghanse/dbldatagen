@@ -81,8 +81,10 @@ def test_real_manifests_validate() -> None:
         assert dataset.license and dataset.terms
         for spec, table in zip(dataset.tables, truth.tables, strict=True):
             assert table.row_count == spec.rows
+            assert table.privacy_role == spec.privacy_role
             assert spec.sql.startswith(f"SELECT * FROM {spec.source} ORDER BY ")
             assert all(c.distribution is None and not c.formats for c in table.columns)
+    assert REAL_DATASETS["tpcds_sf1"].manifest().table("date_dim").privacy_role == "calendar"
 
 
 def test_privacy_paths_must_name_columns() -> None:

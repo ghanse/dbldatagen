@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from functools import reduce
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
@@ -118,6 +118,7 @@ class RealTable:
         primary_key: Primary key columns, when the documented key holds in the data.
         unique_keys: Other unique column sets.
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
+        privacy_role: Privacy-guard role passed through to the manifest table (see `manifest.Table`).
         description: What the table holds.
     """
 
@@ -128,6 +129,7 @@ class RealTable:
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
     privacy: Mapping[str, Privacy] = field(default_factory=dict)
+    privacy_role: Literal["calendar"] | None = None
     description: str = ""
 
     @property
@@ -187,6 +189,7 @@ class RealDataset:
                     primary_key=spec.primary_key,
                     unique_keys=spec.unique_keys,
                     columns=spec.manifest_columns(),
+                    privacy_role=spec.privacy_role,
                     files=max(1, min(files, rows)),
                 )
             )
