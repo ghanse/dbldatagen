@@ -481,8 +481,7 @@ def test_real_spark_seed_raise_continues_remaining_seeds(
     monkeypatch.setattr(scorer, "score", score_or_raise)
     records = [
         score_one_seed(
-            role="baseline", dataset="numeric", tier="xs", seed=seed, profile=profile,
-            scorer=scorer, dataset_seed=0
+            role="baseline", dataset="numeric", tier="xs", seed=seed, profile=profile, scorer=scorer, dataset_seed=0
         )
         for seed in (0, 1, 2)
     ]

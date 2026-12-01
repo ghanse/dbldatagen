@@ -370,9 +370,7 @@ def load_part(
     """Returns the tables of one benchmark part as Spark DataFrames, materializing it first if needed."""
     instance = materialize_part(dataset, tier, part, root, check_hash)
     return {
-        t.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
-            spark_fs_path(instance.table_path(t.name))
-        )
+        t.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(spark_fs_path(instance.table_path(t.name)))
         for t in instance.manifest.tables
     }
 
@@ -494,9 +492,7 @@ def subset(dataset: RealDataset, tables: Mapping[str, pa.Table], cap: int) -> di
             columns = specs[name].primary_key or [f.name for f in table.schema if not pa.types.is_nested(f.type)]
             table = table.filter(_hash_below(table, columns, name, cap / table.num_rows))
         references = [
-            _references(table, fk, kept[fk.parent_table])
-            for fk in dataset.foreign_keys
-            if fk.child_table == name
+            _references(table, fk, kept[fk.parent_table]) for fk in dataset.foreign_keys if fk.child_table == name
         ]
         if references:
             table = table.filter(reduce(pc.and_, references))
