@@ -34,6 +34,13 @@ Accuracy gates run before speed gates. Compare reconstruction metrics with the r
 available. Speed measurements cover wall time, CPU, and peak memory. The privacy guard blocks acceptance regardless of
 accuracy or speed. A favorable point estimate without sufficient policy evidence is inconclusive.
 
+## Human override
+
+The human may override any gate except the privacy guard on a specific experiment. An override is recorded as a
+`disposition` with verdict `accepted`, a reason that starts with `human override:` and names each gate it overrides, and
+the evidence path of the experiment it applies to. An override covers that experiment only; it does not change the
+policy. Overridden gate failures are listed as known regressions until a later experiment clears them.
+
 ## Evidence and retention
 
 Each disposition links to reproducible commands, exact source revisions, environment and dependency versions, frozen
