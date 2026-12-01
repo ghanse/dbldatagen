@@ -54,7 +54,7 @@ def test_control_smoke_never_accepted(tmp_path: Path, smoke_policy: Path, catalo
         for name in ("run.json", "summary.json", "verdict.json", "REPORT.md", "benchmark_entry.json", "proposal.json"):
             assert (out / name).is_file()
         samples = list((out / "samples").glob("speed-*.json"))
-        assert len(samples) == 4  # 2 roles * 2 samples
+        assert len(samples) == 2  # 2 roles * 1 accuracy-proposal sample
         fidelity = list((out / "samples").glob("fidelity-*.json"))
         assert len(fidelity) == 4  # 2 roles * 2 seeds
         verdict = json.loads((out / "verdict.json").read_text())
@@ -62,8 +62,8 @@ def test_control_smoke_never_accepted(tmp_path: Path, smoke_policy: Path, catalo
         run = json.loads((out / "run.json").read_text())
         assert run["baseline"]["commit"] == run["candidate"]["commit"]
         assert "not_measured" in run
-        assert run["fidelity_spark"]["configs"]["spark.driver.memory"] == "8g"
-        assert run["policy"]["spark"]["configs"]["spark.driver.memory"] == "8g"
+        assert "fidelity_spark" not in run
+        assert "spark" not in run["policy"]
         artifacts = [
             out / name for name in ("run.json", "summary.json", "verdict.json", "REPORT.md", "benchmark_entry.json")
         ]
@@ -73,8 +73,8 @@ def test_control_smoke_never_accepted(tmp_path: Path, smoke_policy: Path, catalo
             assert os.path.expanduser("~") not in text
             assert absolute_path.search(text) is None
         orders = {tuple(json.loads(path.read_text())["order"]) for path in samples}
-        assert ("baseline", "candidate") in orders
-        assert ("candidate", "baseline") in orders
+        assert len(orders) == 1
+        assert orders <= {("baseline", "candidate"), ("candidate", "baseline")}
     finally:
         shutil.rmtree(out_root, ignore_errors=True)
 

@@ -1,0 +1,250 @@
+"""Databricks task isolation and immutable build identity."""
+
+from __future__ import annotations
+
+import hashlib
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from profiler_bench.databricks import bundle_entry, task
+from profiler_bench.databricks.task import _shared_profile_root, _verify_wheel_hashes, speed_order
+from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_wheel_hashes_reject_overwritten_same_name(tmp_path: Path) -> None:
+    profiler = tmp_path / "profiler.whl"
+    harness = tmp_path / "harness.whl"
+    profiler.write_bytes(b"first build")
+    harness.write_bytes(b"frozen harness")
+    submitted_profiler = _digest(profiler)
+    submitted_harness = _digest(harness)
+    profiler.write_bytes(b"different build under the same filename")
+
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        _verify_wheel_hashes(str(profiler), submitted_profiler, str(harness), submitted_harness)
+
+
+def test_shared_profiles_are_keyed_by_build_hash(tmp_path: Path) -> None:
+    first = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64)
+    second = _shared_profile_root(tmp_path, "baseline", "numeric", "b" * 64)
+
+    assert first != second
+    assert first.parts[-2:] == ("a" * 64, "numeric")
+
+
+def test_speed_order_is_stable_and_can_reverse() -> None:
+    assert speed_order("experiment-a") == speed_order("experiment-a")
+    orders = {tuple(speed_order(f"experiment-{index}")) for index in range(20)}
+    assert orders == {("baseline", "candidate"), ("candidate", "baseline")}
+
+
+def test_installed_profiler_identity_rejects_shim_hash_mismatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment_id = "experiment-a"
+    position = speed_order(experiment_id).index("candidate")
+    args = SimpleNamespace(
+        command="run-speed-position",
+        experiment_id=experiment_id,
+        position=str(position),
+        baseline_profiler_wheel="baseline.whl",
+        baseline_profiler_wheel_sha256="a" * 64,
+        candidate_profiler_wheel="candidate.whl",
+        candidate_profiler_wheel_sha256="b" * 64,
+    )
+    monkeypatch.setenv(task.INSTALLED_ROLE_ENV, "candidate")
+    monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
+
+    with pytest.raises(RuntimeError, match="installed profiler SHA-256 mismatch"):
+        task._installed_profiler_identity(args)
+
+
+def test_installed_profiler_identity_rejects_wrong_speed_position_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment_id = "experiment-a"
+    expected_role = speed_order(experiment_id)[0]
+    installed_role = "candidate" if expected_role == "baseline" else "baseline"
+    args = SimpleNamespace(command="run-speed-position", experiment_id=experiment_id, position="0")
+    monkeypatch.setenv(task.INSTALLED_ROLE_ENV, installed_role)
+    monkeypatch.setenv(task.INSTALLED_PROFILER_SHA_ENV, "a" * 64)
+
+    with pytest.raises(RuntimeError, match="installed profiler role mismatch"):
+        task._installed_profiler_identity(args)
+
+
+def test_bundle_speed_handoff_preserves_full_fidelity_sample_count() -> None:
+    args = SimpleNamespace(seeds="", fidelity_seeds="0,1,2,3,4")
+    fidelity_seed_count = task._fidelity_seed_count(args)
+    run = {
+        "datasets": ["edge"],
+        "fidelity_tier": "s",
+        "speed_tiers": ["s"],
+        "speed_samples_effective": {"s": 1},
+        "policy": {"fidelity_seeds": fidelity_seed_count},
+    }
+    expected = expected_sample_keys(run)
+    speed = [
+        {"kind": "speed", "role": role, "dataset": "edge", "tier": "s", "sample_index": index, "ok": True}
+        for role in ("baseline", "candidate")
+        for index in range(1)
+    ]
+    fidelity = [
+        {"kind": "fidelity", "role": role, "dataset": "edge", "tier": "s", "seed": seed, "ok": True}
+        for role in ("baseline", "candidate")
+        for seed in range(5)
+    ]
+
+    assert _sample_completeness(speed, fidelity, expected).status == "pass"
+
+
+class _Conf:
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+
+    def get(self, key: str) -> str:
+        return self.values[key]
+
+
+def _spark(*, active_jobs: list[int] | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        conf=_Conf(
+            {
+                "spark.databricks.clusterUsageTags.clusterId": "cluster-1",
+                "spark.databricks.job.runId": "42",
+            }
+        ),
+        sparkContext=SimpleNamespace(
+            statusTracker=lambda: SimpleNamespace(getActiveJobsIds=lambda: active_jobs or [])
+        ),
+    )
+
+
+def _install_workspace_client(monkeypatch: pytest.MonkeyPatch, runs: list[object]) -> None:
+    sdk = SimpleNamespace(
+        WorkspaceClient=lambda: SimpleNamespace(jobs=SimpleNamespace(list_runs=lambda **_kwargs: runs))
+    )
+    monkeypatch.setitem(sys.modules, "databricks.sdk", sdk)
+
+
+def test_speed_isolation_ignores_current_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    current = SimpleNamespace(
+        run_id=10,
+        tasks=[SimpleNamespace(run_id=42, cluster_instance=SimpleNamespace(cluster_id="cluster-1"))],
+    )
+    _install_workspace_client(monkeypatch, [current])
+
+    task._assert_speed_isolated(_spark())
+
+
+def test_speed_isolation_rejects_other_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    other = SimpleNamespace(
+        run_id=11,
+        tasks=[SimpleNamespace(run_id=43, cluster_instance=SimpleNamespace(cluster_id="cluster-1"))],
+    )
+    _install_workspace_client(monkeypatch, [other])
+
+    with pytest.raises(RuntimeError, match="conflicting runs"):
+        task._assert_speed_isolated(_spark())
+
+
+def test_speed_isolation_rejects_interactive_spark_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_workspace_client(monkeypatch, [])
+
+    with pytest.raises(RuntimeError, match="interactive Spark commands"):
+        task._assert_speed_isolated(_spark(active_jobs=[7]))
+
+
+def test_current_run_id_uses_dbutils_java_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    class JavaLong:
+        def __str__(self) -> str:
+            return "RunId(42)"
+
+    current_run = SimpleNamespace(isDefined=lambda: True, get=lambda: JavaLong())
+    context = SimpleNamespace(currentRunId=lambda: current_run)
+    notebook = SimpleNamespace(getContext=lambda: context)
+    dbutils_api = SimpleNamespace(notebook=lambda: notebook)
+    entry_point = SimpleNamespace(getDbutils=lambda: dbutils_api)
+    dbutils = SimpleNamespace(notebook=SimpleNamespace(entry_point=entry_point))
+    shell = SimpleNamespace(user_ns={"dbutils": dbutils})
+    monkeypatch.setitem(sys.modules, "IPython", SimpleNamespace(get_ipython=lambda: shell))
+    spark = SimpleNamespace(conf=_Conf({}))
+
+    assert task._current_run_id(spark) == (42, "dbutils.currentRunId")
+
+
+def test_shim_self_check_rejects_changed_bundle_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    wheel_shim = tmp_path / "bundle_entry.py"
+    wheel_shim.write_text("different")
+
+    with pytest.raises(RuntimeError, match="shim differs"):
+        bundle_entry._verify_shim(str(wheel_shim))
+
+
+def test_purge_preloaded_task_packages_preserves_unrelated_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    loaded_task_packages = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "profiler_bench"
+        or name.startswith("profiler_bench.")
+        or name == "dbldatagen_profiler"
+        or name.startswith("dbldatagen_profiler.")
+    }
+    preloaded_bench = SimpleNamespace(__file__="/cluster/profiler_bench/__init__.py")
+    preloaded_profiler = SimpleNamespace(__file__="/cluster/dbldatagen_profiler/__init__.py")
+    unrelated = SimpleNamespace(__file__="/cluster/unrelated.py")
+    monkeypatch.setitem(sys.modules, "profiler_bench.preloaded", preloaded_bench)
+    monkeypatch.setitem(sys.modules, "dbldatagen_profiler.preloaded", preloaded_profiler)
+    monkeypatch.setitem(sys.modules, "unrelated_preloaded", unrelated)
+
+    try:
+        bundle_entry._purge_preloaded_task_packages()
+
+        assert "profiler_bench.preloaded" not in sys.modules
+        assert "dbldatagen_profiler.preloaded" not in sys.modules
+        assert sys.modules["unrelated_preloaded"] is unrelated
+    finally:
+        sys.modules.update(loaded_task_packages)
+
+
+def test_activate_copies_wheels_and_prepends_isolated_site(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "package.whl"
+    wheel.write_bytes(b"wheel bytes")
+    monkeypatch.setattr(bundle_entry, "TASK_ROOT", tmp_path / "task-envs")
+
+    def make_task_root(**_kwargs: object) -> str:
+        path = tmp_path / "task"
+        path.mkdir()
+        return str(path)
+
+    monkeypatch.setattr(bundle_entry.tempfile, "mkdtemp", make_task_root)
+    captured: list[str] = []
+    monkeypatch.setattr(
+        bundle_entry.subprocess,
+        "run",
+        lambda command, **_kwargs: captured.extend(command),
+    )
+
+    task_root, environment = bundle_entry._activate([(str(wheel), _digest(wheel))])
+    try:
+        assert sys.path[0] == str(environment)
+        assert str(task_root / "wheels" / wheel.name) in captured
+        assert str(wheel) not in captured
+    finally:
+        sys.path.remove(str(environment))
+
+
+def test_verify_task_wheels_rejects_module_outside_task_site(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    environment = tmp_path / "site"
+    environment.mkdir()
+    outside = tmp_path / "cluster-library" / "dbldatagen_profiler" / "__init__.py"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("")
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(environment))
+    monkeypatch.setattr(task.importlib, "import_module", lambda _name: SimpleNamespace(__file__=str(outside)))
+
+    with pytest.raises(RuntimeError, match="escaped task environment"):
+        task._verify_task_wheels("profiler.whl", "harness.whl")

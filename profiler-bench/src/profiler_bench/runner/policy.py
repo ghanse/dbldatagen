@@ -9,7 +9,17 @@ from pathlib import Path
 from typing import Any
 
 
-DEFAULT_POLICY = Path(__file__).resolve().parents[3] / "policies" / "default.json"
+def policy_file(name: str) -> Path:
+    """Returns a frozen policy from either a source checkout or an installed wheel."""
+    module = Path(__file__).resolve()
+    for root in (module.parents[3], module.parents[2]):
+        candidate = root / "policies" / name
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"packaged policy not found: {name}")
+
+
+DEFAULT_POLICY = policy_file("default.json")
 
 
 def load_policy(path: Path | None = None) -> dict[str, Any]:
@@ -54,7 +64,7 @@ def apply_screen_overrides(policy: dict[str, Any]) -> dict[str, Any]:
     screen = screen_section(policy)
     tier = str(screen["tier"])
     seeds = int(screen["fidelity_seeds"])
-    speed = {str(name): int(count) for name, count in dict(screen.get("speed_samples", {tier: 2})).items()}
+    speed = {str(name): int(count) for name, count in dict(screen.get("speed_samples", {tier: 1})).items()}
     out = copy.deepcopy(policy)
     out["fidelity_tier"] = tier
     out["fidelity_seeds"] = seeds
