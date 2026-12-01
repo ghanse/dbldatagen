@@ -127,6 +127,7 @@ def _comparable(profile: Profile, key_columns: frozenset[tuple[str, str]] = froz
     data = profile.model_dump(mode="json")
     data.pop("created_at")
     data.pop("engine")
+    _drop_batch_only_string_stats(data)
     # Batch-only fields (streaming parity is follow-up P3.1b): cross-column dependencies, discovered keys,
     # relationships with their conditioning, and the literal suppression on key and foreign-key columns.
     data.pop("relationships")
@@ -144,6 +145,19 @@ def _comparable(profile: Profile, key_columns: frozenset[tuple[str, str]] = froz
                 if column.get(stats) is not None:
                     column[stats].update(dict.fromkeys(fields))
     return data
+
+
+def _drop_batch_only_string_stats(data: object) -> None:
+    """Drops string statistics that the mergeable streaming state does not retain."""
+    if isinstance(data, dict):
+        string = data.get("string")
+        if isinstance(string, dict):
+            string["top_values"] = None
+        for value in data.values():
+            _drop_batch_only_string_stats(value)
+    elif isinstance(data, list):
+        for item in data:
+            _drop_batch_only_string_stats(item)
 
 
 def _batch_key_columns(profile: Profile) -> frozenset[tuple[str, str]]:

@@ -14,6 +14,7 @@ import pyspark
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
 from dbldatagen_profiler.model import (
@@ -35,9 +36,11 @@ from dbldatagen_profiler.model import (
     Quantile,
     QuasiIdentifierSet,
     Relationship,
+    Semantic,
     StringStats,
     TableProfile,
     TemporalStats,
+    ValueFrequency,
     ValueTreatment,
     canonicalize_iso_fraction,
 )
@@ -72,6 +75,18 @@ _QUANTILE_GRID = (0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
 _TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
+_MAX_TOP_VALUES = 32
+_MAX_LITERAL_STRING_COLUMNS = 16
+_MAX_CATEGORICAL_DISTINCT = 64
+_MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
+_MIN_CATEGORICAL_COVERAGE_DENOMINATOR = 10
+_LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
+
+# Spark 4.1 ApproxTopK is exact when every observed distinct value fits in the
+# tracked set. Null is an item, so reserve one slot beyond the 64-value ceiling.
+_APPROX_TOP_K_VERSION = (4, 1)
+_APPROX_TOP_K_ITEMS = _MAX_CATEGORICAL_DISTINCT + 1
+_FOLD_VALUE_COUNTS_CACHE: dict[int, bool] = {}
 
 # Spark merges floating-point partial sums and percentile_approx sketches in task-completion
 # order, so distributed moments and quantiles can vary between runs. Columns with at most this
@@ -126,7 +141,15 @@ def profile_tables(
     with _utc_session_time_zones(tables.values()):
         analyses = {name: analyze_table(frame) for name, frame in tables.items()} if detect_pii else {}
         profiled_tables = [
-            _profile_table(name, frame, policy, analyses.get(name), pii_policy) for name, frame in tables.items()
+            _profile_table(
+                name,
+                frame,
+                policy,
+                analyses.get(name),
+                pii_policy,
+                emit_string_values=detect_pii,
+            )
+            for name, frame in tables.items()
         ]
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
@@ -171,15 +194,27 @@ def _profile_table(
     privacy: PrivacyPolicy,
     analysis: tuple[dict[str, Any], list[tuple[list[str], float, int]]] | None,
     pii_policy: PiiPolicy | None,
+    emit_string_values: bool = True,
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
     fields = df.schema.fields
+    include_string_counts = (
+        emit_string_values
+        and privacy.enumerations != ValueTreatment.SUPPRESSED
+        and sum(isinstance(field.dataType, _string_types()) for field in fields) <= _MAX_LITERAL_STRING_COLUMNS
+    )
     values = _with_value_counts(
         df,
         [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(fields)],
-        _collect_column_aggregates(df, aggregate_columns_per_chunk),
+        _collect_column_aggregates(
+            df,
+            aggregate_columns_per_chunk,
+            include_string_counts=include_string_counts,
+        ),
+        privacy,
+        include_strings=emit_string_values,
     )
     support = [values[f"c{index}_non_null"] for index in range(len(fields))]
     values.update(
@@ -201,7 +236,16 @@ def _profile_table(
     )
     row_count = int(values["__row_count"])
     columns = [
-        _column_from_aggregate(field, values, index, row_count, privacy, nested=False, df=df)
+        _column_from_aggregate(
+            field,
+            values,
+            index,
+            row_count,
+            privacy,
+            nested=False,
+            df=df,
+            emit_string_values=emit_string_values,
+        )
         for index, field in enumerate(df.schema.fields)
     ]
     protected = [
@@ -221,7 +265,12 @@ def _profile_table(
     )
 
 
-def _collect_column_aggregates(df: DataFrame, columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK) -> dict[str, Any]:
+def _collect_column_aggregates(
+    df: DataFrame,
+    columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
+    *,
+    include_string_counts: bool = False,
+) -> dict[str, Any]:
     """Collects bounded aggregate plans in schema order, rescanning ``df`` for each chunk.
 
     The input is deliberately not cached: materializing every table adds memory and
@@ -230,13 +279,20 @@ def _collect_column_aggregates(df: DataFrame, columns_per_chunk: int = _AGGREGAT
     if columns_per_chunk < 1:
         raise ValueError("columns_per_chunk must be positive")
 
+    fold_value_counts = _fold_value_counts(df.sparkSession)
     values: dict[str, Any] = {}
     fields = df.schema.fields
     for start in range(0, len(fields), columns_per_chunk):
         expressions = ([F.count(F.lit(1)).alias("__row_count")] if start == 0 else []) + [
             expression
             for index, field in enumerate(fields[start : start + columns_per_chunk], start=start)
-            for expression in _aggregate_expressions(df[field.name], field.dataType, index)
+            for expression in _aggregate_expressions(
+                df[field.name],
+                field.dataType,
+                index,
+                fold_value_counts=fold_value_counts,
+                include_string_counts=include_string_counts,
+            )
         ]
         values.update(_collect_aggregate(df, expressions))
     if not fields:
@@ -639,6 +695,9 @@ def _protect_column(
         )
     else:
         protect = rule is not None and rule.action not in {PiiAction.KEEP, PiiAction.PERTURB}
+    forbid_literals = (
+        semantic is not None and semantic.sensitivity.value in _LITERAL_SENSITIVITIES
+    ) or _pii_policy_covers(reference, semantic, pii_policy)
     if protect:
         if column.numeric is not None:
             updates["numeric"] = column.numeric.model_copy(
@@ -646,8 +705,8 @@ def _protect_column(
             )
         if column.temporal is not None:
             updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
-        if column.string is not None:
-            updates["string"] = column.string.model_copy(update={"top_values": None})
+    if forbid_literals and column.string is not None:
+        updates["string"] = column.string.model_copy(update={"top_values": None})
     if column.children is not None:
         updates["children"] = [
             _protect_column(
@@ -660,6 +719,15 @@ def _protect_column(
             for child in column.children
         ]
     return column.model_copy(update=updates) if updates else column
+
+
+def _pii_policy_covers(reference: str, semantic: Semantic | None, pii_policy: PiiPolicy | None) -> bool:
+    """Returns whether a PII policy rule forbids emitting literal values for a path."""
+    if pii_policy is None:
+        return False
+    if reference in pii_policy.columns:
+        return True
+    return semantic is not None and pii_policy.resolve(reference, semantic)[0].action != PiiAction.KEEP
 
 
 def _schema_paths(schema: T.StructType) -> Iterator[str]:
@@ -703,7 +771,14 @@ def _utc_session_time_zones(frames: Iterable[DataFrame]) -> Iterator[None]:
                 session.conf.set(key, previous)
 
 
-def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) -> list[Column]:
+def _aggregate_expressions(
+    column: Column,
+    data_type: T.DataType,
+    index: int,
+    *,
+    fold_value_counts: bool = False,
+    include_string_counts: bool = False,
+) -> list[Column]:
     prefix = f"c{index}"
     if isinstance(data_type, T.MapType):
         distinct_value = F.to_json(F.sort_array(F.map_entries(column)))
@@ -719,9 +794,13 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
     ]
     if isinstance(data_type, _NUMERIC_TYPES):
         expressions.extend([F.min(column).alias(f"{prefix}_min"), F.max(column).alias(f"{prefix}_max")])
+        if isinstance(data_type, tuple(_INTEGER_BITS)) and fold_value_counts:
+            expressions.append(_approx_top_k(column.cast("long"), prefix))
     elif isinstance(data_type, _string_types()):
         length = F.length(column)
         expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
+        if fold_value_counts and include_string_counts:
+            expressions.append(_approx_top_k(column, prefix))
     elif isinstance(data_type, _temporal_types()):
         expressions.extend(
             [
@@ -733,6 +812,16 @@ def _aggregate_expressions(column: Column, data_type: T.DataType, index: int) ->
         length = F.size(column)
         expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
     return expressions
+
+
+def _approx_top_k(column: Column, prefix: str) -> Column:
+    """Returns the bounded count sketch used for exact low-cardinality values."""
+    return F.call_function(
+        "approx_top_k",
+        column,
+        F.lit(_APPROX_TOP_K_ITEMS),
+        F.lit(_APPROX_TOP_K_ITEMS),
+    ).alias(f"{prefix}_top_k")
 
 
 def _order_sensitive_expressions(
@@ -773,6 +862,7 @@ def _column_from_aggregate(
     *,
     nested: bool,
     df: DataFrame,
+    emit_string_values: bool,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -792,7 +882,10 @@ def _column_from_aggregate(
     if isinstance(field.dataType, _NUMERIC_TYPES):
         attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy)
     elif isinstance(field.dataType, _string_types()):
-        attributes["string"] = StringStats(length=_length_stats(values, prefix, include_stddev=False))
+        attributes["string"] = StringStats(
+            length=_length_stats(values, prefix, include_stddev=False),
+            top_values=_top_values(values, prefix, non_null),
+        )
     elif isinstance(field.dataType, _temporal_types()):
         attributes["temporal"] = _temporal_stats(field.dataType, values, prefix, privacy)
     elif isinstance(field.dataType, T.BooleanType) and values.get(f"{prefix}_true_fraction") is not None:
@@ -801,11 +894,13 @@ def _column_from_aggregate(
         attributes["collection_length"] = _length_stats(values, prefix, include_stddev=True)
     if isinstance(field.dataType, (T.StructType, T.ArrayType, T.MapType)):
         nested_df = df if nested else df.select(df[field.name].alias(_VALUE))
-        attributes["children"] = _profile_children(nested_df, field, privacy)
+        attributes["children"] = _profile_children(nested_df, field, privacy, emit_string_values)
     return ColumnProfile(**attributes)
 
 
-def _profile_children(df: DataFrame, field: T.StructField, privacy: PrivacyPolicy) -> list[ColumnProfile]:
+def _profile_children(
+    df: DataFrame, field: T.StructField, privacy: PrivacyPolicy, emit_string_values: bool
+) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
     if isinstance(data_type, T.StructType):
@@ -813,13 +908,14 @@ def _profile_children(df: DataFrame, field: T.StructField, privacy: PrivacyPolic
             (T.StructField(child.name, child.dataType, child.nullable), value.getField(child.name))
             for child in data_type.fields
         ]
-        return _profile_nested_fields(df, fields, privacy)
+        return _profile_nested_fields(df, fields, privacy, emit_string_values)
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
         return _profile_nested_fields(
             child_df,
             [(T.StructField("element", data_type.elementType, data_type.containsNull), child_df[_VALUE])],
             privacy,
+            emit_string_values,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -831,20 +927,40 @@ def _profile_children(df: DataFrame, field: T.StructField, privacy: PrivacyPolic
             (T.StructField("value", data_type.valueType, data_type.valueContainsNull), F.col("value")),
         ],
         privacy,
+        emit_string_values,
     )
 
 
 def _profile_nested_fields(
-    df: DataFrame, children: list[tuple[T.StructField, Column]], privacy: PrivacyPolicy
+    df: DataFrame,
+    children: list[tuple[T.StructField, Column]],
+    privacy: PrivacyPolicy,
+    emit_string_values: bool,
 ) -> list[ColumnProfile]:
-    """Profiles sibling nested fields with one aggregate and one histogram value-count job per level."""
+    """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
+    fold_value_counts = _fold_value_counts(df.sparkSession)
+    include_string_counts = (
+        emit_string_values
+        and privacy.enumerations != ValueTreatment.SUPPRESSED
+        and sum(isinstance(field.dataType, _string_types()) for field, _ in children) <= _MAX_LITERAL_STRING_COLUMNS
+    )
     expressions: list[Column] = [F.count(F.lit(1)).alias("__row_count")]
     for index, (field, column) in enumerate(children):
-        expressions.extend(_aggregate_expressions(column, field.dataType, index))
+        expressions.extend(
+            _aggregate_expressions(
+                column,
+                field.dataType,
+                index,
+                fold_value_counts=fold_value_counts,
+                include_string_counts=include_string_counts,
+            )
+        )
     values = _with_value_counts(
         df,
         [(f"c{index}", column, field.dataType) for index, (field, column) in enumerate(children)],
         _collect_aggregate(df, expressions),
+        privacy,
+        include_strings=emit_string_values,
     )
     values.update(
         _collect_order_sensitive_aggregates(
@@ -865,6 +981,7 @@ def _profile_nested_fields(
             privacy,
             nested=True,
             df=df.select(column.alias(_VALUE)),
+            emit_string_values=emit_string_values,
         )
         for index, (field, column) in enumerate(children)
     ]
@@ -903,25 +1020,136 @@ def _collect_order_sensitive_aggregates(
     return values
 
 
+def _session_version_tuple(session: SparkSession) -> tuple[int, ...]:
+    """Parses the active Spark runtime version, not the PySpark client version."""
+    parts: list[int] = []
+    for part in session.version.split("."):
+        digits = "".join(character for character in part if character.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _fold_value_counts(session: SparkSession) -> bool:
+    """Returns whether this Spark session supports folded approx_top_k counts."""
+    cache_key = id(session)
+    cached = _FOLD_VALUE_COUNTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    supported = _session_version_tuple(session) >= _APPROX_TOP_K_VERSION
+    _FOLD_VALUE_COUNTS_CACHE[cache_key] = supported
+    return supported
+
+
+def _value_counts_from_top_k(top_k: object) -> list[tuple[Any, int]] | None:
+    """Converts an approx_top_k result to value/count pairs, dropping null."""
+    if not isinstance(top_k, list):
+        return None
+    pairs: list[tuple[Any, int]] = []
+    for entry in top_k:
+        if entry is None:
+            continue
+        try:
+            value, count = entry["item"], entry["count"]
+        except (KeyError, TypeError):
+            continue
+        if value is not None:
+            pairs.append((value, int(count)))
+    return pairs
+
+
 def _with_value_counts(
-    df: DataFrame, columns: list[tuple[str, Column, T.DataType]], values: dict[str, Any]
+    df: DataFrame,
+    columns: list[tuple[str, Column, T.DataType]],
+    values: dict[str, Any],
+    privacy: PrivacyPolicy,
+    *,
+    include_strings: bool,
 ) -> dict[str, Any]:
-    """Adds exact sorted (value, count) pairs for low-cardinality integer columns, in one grouped job."""
+    """Adds bounded exact value counts for histogram and frequent-string statistics."""
     eligible = [
         (prefix, column)
         for prefix, column, data_type in columns
         if isinstance(data_type, tuple(_INTEGER_BITS)) and 2 <= values[f"{prefix}_distinct"] <= _HISTOGRAM_MAX_DISTINCT
     ]
-    if not eligible:
-        return values
-    entries = F.explode(
-        F.array(*(F.struct(F.lit(prefix).alias("p"), column.cast("long").alias("v")) for prefix, column in eligible))
-    )
-    rows = df.select(entries.alias("e")).select("e.*").where(F.col("v").isNotNull()).groupBy("p", "v").count()
-    counts: dict[str, list[tuple[int, int]]] = {prefix: [] for prefix, _ in eligible}
-    for row in sorted(rows.collect(), key=lambda row: (row["p"], row["v"])):
-        counts[row["p"]].append((row["v"], row["count"]))
-    return {**values, **{f"{prefix}_value_counts": pairs for prefix, pairs in counts.items()}}
+    result = dict(values)
+    fold_value_counts = _fold_value_counts(df.sparkSession)
+    if eligible and fold_value_counts:
+        for prefix, _ in eligible:
+            pairs = _value_counts_from_top_k(values.get(f"{prefix}_top_k"))
+            distinct = int(values[f"{prefix}_distinct"])
+            if pairs is not None and len(pairs) == distinct:
+                result[f"{prefix}_value_counts"] = sorted(
+                    ((int(value), count) for value, count in pairs), key=lambda pair: pair[0]
+                )
+    elif eligible:
+        entries = F.explode(
+            F.array(
+                *(F.struct(F.lit(prefix).alias("p"), column.cast("long").alias("v")) for prefix, column in eligible)
+            )
+        )
+        integer_rows = (
+            df.select(entries.alias("e")).select("e.*").where(F.col("v").isNotNull()).groupBy("p", "v").count()
+        )
+        integer_counts: dict[str, list[tuple[int, int]]] = {prefix: [] for prefix, _ in eligible}
+        for row in sorted(integer_rows.collect(), key=lambda row: (row["p"], row["v"])):
+            integer_counts[row["p"]].append((row["v"], row["count"]))
+        result.update({f"{prefix}_value_counts": pairs for prefix, pairs in integer_counts.items()})
+
+    string_columns = [
+        (prefix, column)
+        for prefix, column, data_type in columns
+        if include_strings
+        and privacy.enumerations != ValueTreatment.SUPPRESSED
+        and isinstance(data_type, _string_types())
+        and int(values[f"{prefix}_distinct"]) <= _MAX_CATEGORICAL_DISTINCT
+    ]
+    if len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
+        string_columns = []
+    if string_columns and fold_value_counts:
+        for prefix, _ in string_columns:
+            pairs = _value_counts_from_top_k(values.get(f"{prefix}_top_k"))
+            distinct = int(values[f"{prefix}_distinct"])
+            if pairs is None or len(pairs) != distinct:
+                continue
+            k_safe = [(str(value), count) for value, count in pairs if count >= privacy.min_value_count]
+            k_safe.sort(key=lambda pair: (-pair[1], pair[0]))
+            result[f"{prefix}_top_value_counts"] = k_safe[:_MAX_TOP_VALUES]
+    elif string_columns:
+        entries = F.explode(
+            F.array(*(F.struct(F.lit(prefix).alias("p"), column.alias("v")) for prefix, column in string_columns))
+        )
+        string_counts = (
+            df.select(entries.alias("e"))
+            .select("e.*")
+            .where(F.col("v").isNotNull())
+            .groupBy("p", "v")
+            .count()
+            .where(F.col("count") >= privacy.min_value_count)
+        )
+        rank = Window.partitionBy("p").orderBy(F.desc("count"), F.asc("v"))
+        string_rows = (
+            string_counts.withColumn("rank", F.row_number().over(rank))
+            .where(F.col("rank") <= _MAX_TOP_VALUES)
+            .collect()
+        )
+        found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
+        for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
+            found[row["p"]].append((row["v"], row["count"]))
+        result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in found.items()})
+    return result
+
+
+def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[ValueFrequency] | None:
+    """Builds deterministic values only when k-safe atoms cover at least 90% of a categorical column."""
+    counts = values.get(f"{prefix}_top_value_counts")
+    if not counts or non_null <= 0:
+        return None
+    covered = sum(count for _, count in counts)
+    if covered * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR < non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR:
+        return None
+    return [ValueFrequency(value=value, frequency=count / non_null) for value, count in counts]
 
 
 def _numeric_stats(
