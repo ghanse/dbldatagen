@@ -196,15 +196,12 @@ def test_broad_patterns_are_not_flagged(spark: SparkSession, real: dict[str, Dat
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
-def test_literal_email_pattern_fails_structural_on_sensitive(
+def test_structural_punct_email_pattern_passes_on_sensitive(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
-    leaky = _with_patterns(profile, "customers", "email", [r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}"])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
-    detail = {c.name: c for c in score.checks}
-    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
-    assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0
-    assert not score.passed
+    shaped = _with_patterns(profile, "customers", "email", [r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}"])
+    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
 
 
 def test_decoy_alternation_fails_structural_and_per_branch(

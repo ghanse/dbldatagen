@@ -1308,7 +1308,7 @@ class _PatternRisk:
         literals: Per-branch required literals of length at least `privacy.min_literal_len`, flattened.
         json_path: Path of the pattern's `regex` field in the serialized profile JSON.
         budget_exceeded: Whether branch expansion or a length-cap probe exhausted the shared work budget.
-        not_generalized: Whether a sensitive-column pattern failed the literal-free structural rule.
+        not_generalized: Whether a sensitive-column pattern failed the structural generalization rule.
         not_in_dialect: Whether the raw source failed the allowlisted portable dialect check.
     """
 

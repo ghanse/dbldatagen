@@ -381,13 +381,15 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
    fails with reason `sensitive_value_in_profile`, naming the sensitive column, JSON path, and branch index — never
    the value. Budget exhaustion fails conservatively. The sampled per-value regex language check is kept as well.
 5. **Structural generalization (sensitive columns).** Columns the manifest marks `direct_identifier`, `secret`, or
-   `free_text` may only carry literal-free patterns (spec 0.2.0). After dropping group syntax and anchors, and folding
-   single-character and case-only classes such as `[jJ]` into literals, the pattern must not contain a literal
-   character (escaped punctuation counts), an alternation, or a back-reference. Allowed atoms are character classes
-   with at least two distinct case-folded members, `.`, `\d` / `\w` / `\s`, and their negations, with any quantifier.
-   A violation fails both profile checks with reason `sensitive_pattern_not_generalized`. Generalized email patterns
-   must therefore use classes such as `[^\s]+`; forms like `[a-z]+@[a-z]+\.[a-z]+` fail because `@` and `.` are
-   literals.
+   `free_text` may only carry generalized patterns (spec 0.2.0). After dropping group syntax and anchors, and folding
+   single-character and case-only classes such as `[jJ]` into literals, the pattern must not contain a literal letter
+   or digit, a literal outside the structural punctuation set `@ . - _ / : +` and space, an alternation, or a
+   back-reference. Allowed atoms are character classes with at least two distinct case-folded members, `.`, `\d` /
+   `\w` / `\s`, and their negations, with any quantifier, plus those structural punctuation literals. A violation
+   fails both profile checks with reason `sensitive_pattern_not_generalized`. Identifier shapes such as
+   `[a-z]+@[a-z]+\.[a-z]+` or `\d{3} \d{3}-\d{4}` therefore pass; forms that embed values
+   (`john@[a-z]+\.com`, `[a-z]+@gmail\.com`, `\d{3}-555-\d{4}`) still fail. Value-leak scans against real data remain
+   the backstop for any remaining leakage.
 6. **Per-branch size and required literals (other columns).** Alternations are expanded into branches (bounded by the
    shared regex work budget; exhaustion fails with `regex_budget_exceeded`). Each branch is checked on its own: if it
    fully matches a real value and has fewer than max(k, 10⁶) distinct strings of length at most

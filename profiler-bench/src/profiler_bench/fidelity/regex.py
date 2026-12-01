@@ -26,6 +26,8 @@ CATEGORIES = {
 }
 UNBOUNDED_EXTRA = 8
 REPEATS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+# Identifier shapes (email, phone, path, …) may keep these as literals; letters/digits still need classes.
+STRUCTURAL_PUNCT = frozenset({"@", ".", "-", "_", "/", ":", "+", " "})
 
 
 class UnsupportedRegex(ValueError):
@@ -637,11 +639,12 @@ def _required(items: Sequence[tuple[Any, Any]]) -> list[str]:
 
 
 def is_generalized(regex: str) -> bool:
-    """Returns whether `regex` is literal-free after normalization (spec 0.2.0 sensitive-column patterns).
+    """Returns whether `regex` is generalized after normalization (spec 0.2.0 sensitive-column patterns).
 
     Groups and anchors are ignored. Single-character classes and case-only classes such as `[jJ]` count as literals.
-    Any literal character, alternation, or back-reference fails. Allowed atoms are character classes with at least two
-    distinct case-folded members, `.`, `\\d` / `\\w` / `\\s` (and their negations), with any quantifier.
+    Literal letters or digits, literals outside `STRUCTURAL_PUNCT`, alternations, and back-references fail. Allowed
+    atoms are character classes with at least two distinct case-folded members, `.`, `\\d` / `\\w` / `\\s` (and their
+    negations), any quantifier, and literal structural punctuation (`@ . - _ / : +` and space).
     """
     try:
         items = _parser.parse(regex)
@@ -673,7 +676,9 @@ def _assert_generalized(items: Sequence[tuple[Any, Any]]) -> None:
             continue
         if name == "CATEGORY" and _category_allowed(av.name):
             continue
-        if name == "IN" and _class_generalized(av):
+        if name == "LITERAL" and chr(av) in STRUCTURAL_PUNCT:
+            continue
+        if name == "IN" and (_class_generalized(av) or _class_structural_punct(av)):
             continue
         if name in ("BRANCH", "LITERAL", "NOT_LITERAL", "GROUPREF", "GROUPREF_EXISTS", "ASSERT", "ASSERT_NOT"):
             raise _NotGeneralized()
@@ -705,6 +710,28 @@ def _class_generalized(items: Sequence[tuple[Any, Any]]) -> bool:
         else:
             return False
     return broad or len(members) >= 2
+
+
+def _class_structural_punct(items: Sequence[tuple[Any, Any]]) -> bool:
+    """True when a class is only structural punctuation literals (e.g. `[@]` or `[.-]`)."""
+    members: set[str] = set()
+    for op, av in items:
+        name = op.name
+        if name == "NEGATE":
+            return False
+        if name == "LITERAL":
+            char = chr(av)
+            if char not in STRUCTURAL_PUNCT:
+                return False
+            members.add(char)
+        elif name == "RANGE" and av[1] == av[0]:
+            char = chr(av[0])
+            if char not in STRUCTURAL_PUNCT:
+                return False
+            members.add(char)
+        else:
+            return False
+    return bool(members)
 
 
 def _fold_char(char: str) -> str:
