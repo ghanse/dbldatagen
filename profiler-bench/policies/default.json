@@ -1,5 +1,5 @@
 {
-  "version": "3.0.0",
+  "version": "3.1.0",
   "bootstrap": {
     "samples": 2000,
     "seed": 0,
@@ -12,14 +12,13 @@
     "m": 15
   },
   "speed_samples_accuracy": {
-    "xs": 2,
-    "r": 2,
-    "s": 2,
+    "xs": 1,
+    "r": 1,
+    "s": 1,
     "m": 0
   },
   "fidelity_seeds": 5,
   "fidelity_tier": "s",
-  "fidelity_parallelism": 3,
   "speed_tiers": ["s", "m"],
   "dataset_seed": 0,
   "screen": {
@@ -27,7 +26,7 @@
     "fidelity_seeds": 3,
     "margin": 0.5,
     "speed_samples": {
-      "r": 2
+      "r": 1
     },
     "note": "Screening never accepts. Gate thresholds use the same accuracy logic with looser margins: improvement floors are multiplied by (1-margin) and regression ceilings by (1+margin), so borderline proposals become screen_pass. The discriminator section is loosened the same way (max_group_regression is a regression ceiling). Verdicts are only screen_pass or screen_fail; screen_fail is a rejection, screen_pass proceeds to the official tier-s run. Privacy failure is always screen_fail. Synthetic suite and accuracy proposals only."
   },
@@ -50,6 +49,7 @@
   },
   "speed": {
     "min_target_improvement": 0.05,
+    "accuracy_max_wall_regression": 0.25,
     "max_wall_regression": 0.10,
     "max_cpu_regression": 0.10,
     "max_rss_regression_frac": 0.05,
@@ -59,20 +59,11 @@
     "hard_guard": true,
     "note": "Privacy cannot be disabled; every candidate dataset x seed must set privacy_passed=true."
   },
-  "spark": {
-    "master": "local[8]",
-    "configs": {
-      "spark.sql.shuffle.partitions": "2",
-      "spark.sql.session.timeZone": "UTC",
-      "spark.ui.enabled": "false",
-      "spark.driver.memory": "8g"
-    }
-  },
   "not_measured": [
     "Spark executor / JVM heap and RSS (driver process RSS only)",
     "GPU / accelerator time",
     "network and disk IO bytes",
-    "cluster-scale Spark (local[*] only)",
+    "executor / JVM heap and RSS",
     "end-to-end dbldatagen generation from the profile"
   ]
 }

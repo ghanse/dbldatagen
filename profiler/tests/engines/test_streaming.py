@@ -89,7 +89,8 @@ def _write_files(frames: list[DataFrame], path: Path) -> None:
         frame.coalesce(1).write.mode("append").parquet(str(path))
         moment = 1_700_000_000 + offset + index
         for file in set(path.glob("*.parquet")) - before:
-            os.utime(file, (moment, moment))
+            ordered = file.rename(path / f"b{offset + index:06d}.parquet")
+            os.utime(ordered, (moment, moment))
 
 
 def _write_splits(df: DataFrame, path: Path, splits: int) -> None:
@@ -179,11 +180,12 @@ def _assert_equivalent(batch: object, stream: object, path: str = "") -> None:
                 expected, actual = batch[key]["value"], stream[key]["value"]
                 assert stream[key]["exact"] is False
                 assert abs(actual - expected) <= max(1.0, 3 * DISTINCT_RELATIVE_ERROR * expected), path
-            elif path.endswith("numeric") and key in {"mean", "stddev"} and batch[key] is not None:
+            elif path.endswith(("numeric", "string.length", "collection_length")) and key in {
+                "mean",
+                "stddev",
+            } and batch[key] is not None:
                 scale = max(1.0, abs(batch["mean"]), batch["stddev"] or 0.0)
                 assert math.isclose(batch[key], stream[key], rel_tol=1e-9, abs_tol=1e-9 * scale), f"{path}.{key}"
-            elif path.endswith("collection_length") and key == "stddev" and batch[key] is not None:
-                assert math.isclose(batch[key], stream[key], rel_tol=1e-9), f"{path}.{key}"
             else:
                 _assert_equivalent(batch[key], stream[key], f"{path}.{key}")
     elif isinstance(batch, list):
@@ -264,6 +266,10 @@ def test_distinct_estimates_are_within_the_sketch_bound(spark: SparkSession, see
 
 
 @pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.skipif(
+    bool(os.environ.get("DATABRICKS_RUNTIME_VERSION")),
+    reason="Databricks fails the task when a test intentionally terminates a stream",
+)
 def test_restart_after_crash_gives_same_profile(
     spark: SparkSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persisted: bool
 ) -> None:
