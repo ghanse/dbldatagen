@@ -441,14 +441,16 @@ The reference sampler is designed for benchmark tiers up to `s` (about 100,000 r
 ## RSI runner and evaluator
 
 `profiler_bench.runner` compares a frozen **baseline** profiler build with a **candidate** build under a frozen
-harness. Official runs use the Databricks Asset Bundle in this directory. Both jobs share one bundle-managed
-all-purpose cluster running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Power User Compute policy,
+harness. Official runs use the Databricks Asset Bundle in this directory. The bundle manages three independent
+all-purpose cluster lanes running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Job Compute policy,
 spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
 and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
-`Standard_E32ds_v5`.
+`Standard_E32ds_v5`; `lanes` documents the deployed lane count and defaults to **3**.
 
-The `benchmark` job permits only one concurrent run. Accuracy fidelity fans out with at most 32
-`(build, dataset, seed)` cells active on the shared cluster; baseline and candidate cells may overlap. After fidelity finishes,
+Each lane has its own `benchmark_lane_N` and `tests_lane_N` jobs with `max_concurrent_runs: 1`. Every task in a run
+uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
+different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on
+one lane; baseline and candidate cells may overlap. After fidelity finishes,
 baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
 Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
 cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
@@ -484,9 +486,16 @@ The local launcher only builds and uploads wheels, deploys the bundle, starts a 
 polls it (including transient authorization failures), and downloads benchmark results:
 
 ```bash
-profiler-bench-databricks tests --candidate-worktree .. --timeout 7200
-profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --timeout 10800
+profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 7200
+profiler-bench-databricks tests --candidate-worktree .. --lane 3 --fast-only --timeout 7200
+profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 10800
 ```
+
+Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather
+than queued. The launcher prints the Jobs run URL as soon as submission succeeds. Benchmark `run.json` records the
+lane and actual cluster ID; speed isolation checks active runs only against that cluster.
+The lane resources use the isolated `gh-workspace-001-lanes` bundle target, so deploying them does not mutate the
+legacy single-cluster target or any run already active there.
 
 Speed samples retain the warmup, counts, and recorded A/B rotation. All measurements on this cluster shape form a
 new baseline and are not comparable with the former local-Spark baseline. Each result includes the full
