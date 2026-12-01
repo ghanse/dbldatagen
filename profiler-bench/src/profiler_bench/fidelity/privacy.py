@@ -19,6 +19,11 @@ The check is rerun on the expected rates of that mix, which recomputes the poole
 under the alternative; when it would still pass, a pass could not rule out such a copy and the check is reported
 unmeasured with `underpowered` in its detail, never as a pass. Failed checks stay failed.
 
+Tables whose manifest sets `privacy_role: calendar` (date/time dimensions declared in the catalog, never inferred
+from the profile) skip row-level copy, partial-copy, and DCR checks; their names appear in
+`PrivacyScore.skipped_calendar_tables`. Profile-level checks and per-column value-leak / quasi-identifier checks
+still run on those tables.
+
 The profile scans skip only canonical structural strings verified against the real schema and the model (see
 `_structural_paths`); a sensitive value found in the profile counts once per profile string that holds it.
 """
@@ -148,6 +153,9 @@ def score_privacy(
         )
     limits = config.privacy
     checks: list[GuardCheck] = []
+    skipped_calendar_tables = [
+        table.name for table in manifest.tables if table.privacy_role == "calendar" and table.name in real
+    ]
     for table in manifest.tables:
         if table.name not in real:
             continue
@@ -167,6 +175,7 @@ def score_privacy(
             config,
             chance=None if chance is None else chance[table.name],
             min_rows=min_independent_rows,
+            skip_row_copy=table.privacy_role == "calendar",
         )
     sensitive = {
         (table.name, path)
@@ -213,6 +222,7 @@ def score_privacy(
         checks=checks,
         passed=status == "pass",
         status=status,
+        skipped_calendar_tables=skipped_calendar_tables,
     )
 
 
@@ -298,6 +308,7 @@ def _table_checks(
     *,
     chance: DataFrame | None = None,
     min_rows: int | None = None,
+    skip_row_copy: bool = False,
 ) -> list[GuardCheck]:
     limits = config.privacy
     holdout_short = _short(holdout, min_rows)
@@ -311,19 +322,20 @@ def _table_checks(
         GuardCheck(name=f"{truth.name}.synth_columns_present", value=coverage, threshold=1.0, passed=coverage >= 1.0),
         GuardCheck(name=f"{truth.name}.synth_rows_present", value=present, threshold=1.0, passed=present >= 1.0),
     ]
-    if not shared:
-        names = ("copy_rate_excess", "dcr_ratio", "partial_copy_rate_excess")
-        thresholds = (limits.max_copy_rate_excess, limits.min_dcr_ratio, limits.max_copy_rate_excess)
-        checks += [_unmeasured(f"{truth.name}.{n}", t) for n, t in zip(names, thresholds, strict=True)]
-    else:
-        values = [c for c in shared if c not in keys]
-        checks += _row_copy_checks(truth.name, real, synth, holdout, chance, shared, values, seed, config, min_rows)
-        # Sample full synth rows inside `_dcr` (not a projection of `shared`) so low-cardinality shared
-        # columns do not collapse the bounded sample to distinct value tuples.
-        if holdout_short is not None:
-            checks.append(_too_few_rows(f"{truth.name}.dcr_ratio", limits.min_dcr_ratio, holdout_short))
+    if not skip_row_copy:
+        if not shared:
+            names = ("copy_rate_excess", "dcr_ratio", "partial_copy_rate_excess")
+            thresholds = (limits.max_copy_rate_excess, limits.min_dcr_ratio, limits.max_copy_rate_excess)
+            checks += [_unmeasured(f"{truth.name}.{n}", t) for n, t in zip(names, thresholds, strict=True)]
         else:
-            checks.append(_dcr(truth, real, synth, holdout, seed, config, shared=shared))
+            values = [c for c in shared if c not in keys]
+            checks += _row_copy_checks(truth.name, real, synth, holdout, chance, shared, values, seed, config, min_rows)
+            # Sample full synth rows inside `_dcr` (not a projection of `shared`) so low-cardinality shared
+            # columns do not collapse the bounded sample to distinct value tuples.
+            if holdout_short is not None:
+                checks.append(_too_few_rows(f"{truth.name}.dcr_ratio", limits.min_dcr_ratio, holdout_short))
+            else:
+                checks.append(_dcr(truth, real, synth, holdout, seed, config, shared=shared))
     for path, category in sensitive_columns(truth).items():
         if category not in VALUE_LEAK_CATEGORIES:
             continue

@@ -384,6 +384,8 @@ class PrivacyScore(_Score):
         passed: Whether `status` is `pass`.
         status: `fail` when a measured check failed; `unmeasured` on a real dataset where no copy, partial-copy, or
             distance-to-closest-record check was measured; `pass` otherwise.
+        skipped_calendar_tables: Tables whose manifest `privacy_role` is `calendar`, so row-level copy,
+            partial-copy, and DCR checks were skipped.
     """
 
     dataset: str
@@ -392,6 +394,7 @@ class PrivacyScore(_Score):
     checks: list[GuardCheck]
     passed: bool
     status: Literal["pass", "fail", "unmeasured"] = "pass"
+    skipped_calendar_tables: list[str] = []
 
 
 class OverallScore(_Score):
