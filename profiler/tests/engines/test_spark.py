@@ -4,7 +4,6 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from fractions import Fraction
 
 import jsonschema
 import pytest
@@ -572,77 +571,11 @@ def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monk
     with_groupby = count_jobs(fold=False)
     folded = count_jobs(fold=True)
 
-    # Folded value counts still remove nine jobs. Pairwise admission adds one
-    # grouped action for each of the two tables that publish multiple columns;
-    # those actions resolve to four Spark jobs in this local topology.
-    assert (with_groupby, folded) == (28, 19)
+    # Each of the three grouped fallback actions resolves to three Spark jobs
+    # with local[2]/two shuffle partitions; folded counts add no jobs.
+    assert (with_groupby, folded) == (24, 15)
     for frame in frames:
         frame.unpersist()
-
-
-def test_pairwise_admission_rejects_date_dim_like_flag_and_week(spark: SparkSession) -> None:
-    frame = spark.range(1_000).selectExpr(
-        "CAST(id % 10 AS INT) AS fiscal_week",
-        "IF(id % 10 < 2, 'Y', 'N') AS following_holiday",
-    )
-
-    columns = profile_dataframe("date_dim_like", frame).tables[0].columns
-
-    assert columns[0].numeric is not None and columns[0].numeric.histogram is not None
-    assert columns[1].string is not None and columns[1].string.top_values is None
-
-
-def test_pairwise_admission_keeps_independent_low_cardinality_pair(spark: SparkSession) -> None:
-    frame = spark.range(200).selectExpr(
-        "CAST(id % 2 AS INT) AS bucket_number",
-        "IF(CAST(id / 2 AS INT) % 2 = 0, 'A', 'B') AS cohort_label",
-    )
-
-    columns = profile_dataframe("independent", frame).tables[0].columns
-
-    assert columns[0].numeric is not None and columns[0].numeric.histogram is not None
-    assert columns[1].string is not None and columns[1].string.top_values is not None
-
-
-def test_pairwise_admission_is_deterministic_for_repartitioned_input(spark: SparkSession) -> None:
-    frame = spark.range(1_000).selectExpr(
-        "CAST(id % 10 AS INT) AS fiscal_week",
-        "IF(id % 10 < 2, 'Y', 'N') AS following_holiday",
-    )
-    profiles = [profile_dataframe("date_dim_like", frame.repartition(7)) for _ in range(2)]
-
-    assert _normalized_profile_json(profiles[0]) == _normalized_profile_json(profiles[1])
-
-
-def test_pairwise_admission_collects_once_per_nested_level(
-    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    frame = spark.range(200).selectExpr(
-        "NAMED_STRUCT('bucket_number', CAST(id % 2 AS INT), "
-        "'cohort_label', IF(CAST(id / 2 AS INT) % 2 = 0, 'A', 'B')) AS payload"
-    )
-    calls: list[int] = []
-    original = spark_engine._collect_published_pair_counts
-
-    def recording_collect(
-        df: DataFrame,
-        pairs: list[tuple[int, int]],
-        buckets: dict[int, spark_engine._PublishedBuckets],
-    ) -> dict[tuple[int, int], dict[tuple[int, int], int]]:
-        if pairs:
-            calls.append(len(pairs))
-        return original(df, pairs, buckets)
-
-    monkeypatch.setattr(spark_engine, "_collect_published_pair_counts", recording_collect)
-
-    profile_dataframe("nested_pair", frame)
-
-    assert calls == [1]
-
-
-def test_pairwise_admission_threshold_matches_frozen_copy_guard() -> None:
-    assert Fraction(1, 100) == spark_engine._MAX_COPY_RATE_EXCESS
-    assert Fraction(1, 200) == spark_engine._MAX_PAIRWISE_SUB_K_MASS
 
 
 def test_qualifying_quasi_identifier_emits_top_values(spark: SparkSession) -> None:

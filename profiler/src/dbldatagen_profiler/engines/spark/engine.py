@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from fractions import Fraction
 from itertools import combinations
 from math import isfinite, sqrt
 from typing import Any
@@ -89,11 +87,6 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 _APPROX_TOP_K_VERSION = (4, 1)
 _APPROX_TOP_K_ITEMS = _MAX_CATEGORICAL_DISTINCT + 1
 _FOLD_VALUE_COUNTS_CACHE: dict[int, bool] = {}
-# The frozen guard permits 0.01 excess copied rows. Pairwise admission spends
-# half of that margin, leaving the rest for sampling and measurement noise.
-_MAX_COPY_RATE_EXCESS = Fraction(1, 100)
-_MAX_PAIRWISE_SUB_K_MASS = _MAX_COPY_RATE_EXCESS / 2
-_PAIRWISE_PAIRS_PER_CHUNK = 16
 
 # Spark merges floating-point partial sums and percentile_approx sketches in task-completion
 # order, so distributed moments and quantiles can vary between runs. Columns with at most this
@@ -161,7 +154,6 @@ def profile_tables(
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
         published = _suppress_key_literals(keyed_tables, relationships)
-        published = [_admit_pairwise_string_values(tables[table.name], table, policy) for table in published]
         relationships = condition_relationships(tables, published, relationships, policy)
         result = Profile(
             spec_version=SPEC_VERSION,
@@ -635,264 +627,6 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
-
-
-@dataclass(frozen=True)
-class _PublishedBuckets:
-    """Sampler bucket expression, unconditional shares, and conservative buckets."""
-
-    expression: Column
-    shares: Mapping[int, Fraction]
-    always_below_k: frozenset[int] = frozenset()
-
-
-def _admit_pairwise_string_values(df: DataFrame, table: TableProfile, privacy: PrivacyPolicy) -> TableProfile:
-    """Withholds strings whose independent sampler mass targets rare real pair cells."""
-    items = [
-        (column, df[column.name], field.dataType) for column, field in zip(table.columns, df.schema.fields, strict=True)
-    ]
-    columns = _admit_pairwise_level(df, items, table.row_count, privacy)
-    return table.model_copy(update={"columns": columns})
-
-
-def _admit_pairwise_level(
-    df: DataFrame,
-    items: list[tuple[ColumnProfile, Column, T.DataType]],
-    population: int,
-    privacy: PrivacyPolicy,
-) -> list[ColumnProfile]:
-    """Checks all published string/numeric pairs at one nesting level in one grouped action."""
-    buckets = {
-        index: published
-        for index, (profile, expression, data_type) in enumerate(items)
-        if (published := _published_buckets(profile, expression, data_type, population)) is not None
-    }
-    string_indexes = [
-        index for index, (profile, _, _) in enumerate(items) if profile.string is not None and profile.string.top_values
-    ]
-    pairs = [
-        (left, right)
-        for left, right in combinations(sorted(buckets), 2)
-        if left in string_indexes or right in string_indexes
-    ]
-    counts = _collect_published_pair_counts(df, pairs, buckets)
-    withheld = {
-        left
-        for left in string_indexes
-        if any(
-            _pairwise_sub_k_mass(
-                buckets[left],
-                buckets[right],
-                _oriented_pair_counts(counts, left, right),
-                privacy.min_value_count,
-            )
-            > _MAX_PAIRWISE_SUB_K_MASS
-            for right in buckets
-            if right != left
-        )
-    }
-    columns = []
-    for index, (profile, expression, data_type) in enumerate(items):
-        admitted = profile
-        if index in withheld and profile.string is not None:
-            admitted = profile.model_copy(update={"string": profile.string.model_copy(update={"top_values": None})})
-        if admitted.children is not None:
-            admitted = admitted.model_copy(
-                update={"children": _admit_pairwise_children(df, admitted, expression, data_type, population, privacy)}
-            )
-        columns.append(admitted)
-    return columns
-
-
-def _oriented_pair_counts(
-    counts: Mapping[tuple[int, int], Mapping[tuple[int, int], int]], left: int, right: int
-) -> Mapping[tuple[int, int], int]:
-    """Returns canonical pair counts in the candidate column's orientation."""
-    if left < right:
-        return counts[(left, right)]
-    return {(right_bucket, left_bucket): count for (left_bucket, right_bucket), count in counts[(right, left)].items()}
-
-
-def _admit_pairwise_children(
-    df: DataFrame,
-    profile: ColumnProfile,
-    expression: Column,
-    data_type: T.DataType,
-    population: int,
-    privacy: PrivacyPolicy,
-) -> list[ColumnProfile]:
-    """Recurses through the same exploded populations used to profile nested children."""
-    children = profile.children or []
-    if isinstance(data_type, T.StructType):
-        items = [
-            (child, expression.getField(field.name), field.dataType)
-            for child, field in zip(children, data_type.fields, strict=True)
-        ]
-        return _admit_pairwise_level(df, items, profile.value_count or population, privacy)
-    if isinstance(data_type, T.ArrayType):
-        child_df = df.select(F.explode(expression).alias(_VALUE))
-        return _admit_pairwise_level(
-            child_df,
-            [(children[0], child_df[_VALUE], data_type.elementType)],
-            children[0].value_count or 0,
-            privacy,
-        )
-    if not isinstance(data_type, T.MapType):
-        return children
-    child_df = df.select(F.explode(expression).alias("key", "value"))
-    return _admit_pairwise_level(
-        child_df,
-        [
-            (children[0], F.col("key"), data_type.keyType),
-            (children[1], F.col("value"), data_type.valueType),
-        ],
-        children[0].value_count or 0,
-        privacy,
-    )
-
-
-def _published_buckets(
-    profile: ColumnProfile, expression: Column, data_type: T.DataType, population: int
-) -> _PublishedBuckets | None:
-    """Returns the buckets and shares independently sampled from a published column."""
-    if population <= 0:
-        return None
-    if profile.string is not None and profile.string.top_values:
-        return _string_buckets(profile, expression, population)
-    if profile.numeric is not None and profile.numeric.histogram is not None:
-        return _histogram_buckets(profile, expression, data_type, population)
-    if profile.numeric is not None and profile.numeric.quantiles:
-        return _quantile_buckets(profile, expression, data_type, population)
-    return None
-
-
-def _string_buckets(profile: ColumnProfile, expression: Column, population: int) -> _PublishedBuckets:
-    top_values = profile.string.top_values if profile.string else []
-    non_null = round(population * (1.0 - profile.null_fraction))
-    counts = [round(item.frequency * non_null) for item in top_values or []]
-    shares = {index: Fraction(count, population) for index, count in enumerate(counts)}
-    bucket = F.when(expression.isNull(), F.lit(len(counts) + 1))
-    for index, item in enumerate(top_values or []):
-        bucket = bucket.when(expression == F.lit(item.value), F.lit(index))
-    residual = len(counts)
-    emitted = sum(counts)
-    always_below_k = {residual}
-    shares[residual] = Fraction(max(0, non_null - emitted), population)
-    if non_null < population:
-        shares[len(counts) + 1] = Fraction(population - non_null, population)
-    return _PublishedBuckets(bucket.otherwise(F.lit(residual)), shares, frozenset(always_below_k))
-
-
-def _histogram_buckets(
-    profile: ColumnProfile, expression: Column, data_type: T.DataType, population: int
-) -> _PublishedBuckets:
-    histogram = profile.numeric.histogram if profile.numeric else None
-    if histogram is None:
-        raise ValueError("histogram buckets require a histogram")
-    null_bucket = len(histogram.counts)
-    unbinned = null_bucket + 1
-    bucket = F.when(expression.isNull(), F.lit(null_bucket))
-    for index, _count in enumerate(histogram.counts):
-        low = _numeric_literal(histogram.edges[index], data_type)
-        high = _numeric_literal(histogram.edges[index + 1], data_type)
-        condition = (expression >= F.lit(low)) & (
-            expression <= F.lit(high) if index == len(histogram.counts) - 1 else expression < F.lit(high)
-        )
-        bucket = bucket.when(condition, F.lit(index))
-    shares = {index: Fraction(count, population) for index, count in enumerate(histogram.counts)}
-    non_null = sum(histogram.counts)
-    if non_null < population:
-        shares[null_bucket] = Fraction(population - non_null, population)
-    shares[unbinned] = Fraction(0)
-    return _PublishedBuckets(bucket.otherwise(F.lit(unbinned)), shares, frozenset({unbinned}))
-
-
-def _quantile_buckets(
-    profile: ColumnProfile, expression: Column, data_type: T.DataType, population: int
-) -> _PublishedBuckets:
-    quantiles = sorted((profile.numeric.quantiles if profile.numeric else None) or [], key=lambda item: item.q)
-    by_value: dict[Decimal, tuple[int | float | Decimal, Fraction]] = {}
-    for quantile in quantiles:
-        key = Decimal(str(quantile.value))
-        by_value[key] = (_numeric_literal(quantile.value, data_type), Fraction(str(quantile.q)))
-    ordered = [by_value[key] for key in sorted(by_value)]
-    null_bucket = len(ordered) + 1
-    bucket = F.when(expression.isNull(), F.lit(null_bucket))
-    shares: dict[int, Fraction] = {}
-    previous = Fraction(0)
-    for index, (value, q) in enumerate(ordered):
-        bucket = bucket.when(expression <= F.lit(value), F.lit(index))
-        shares[index] = q - previous
-        previous = q
-    shares[len(ordered)] = Fraction(1) - previous
-    non_null = round(population * (1.0 - profile.null_fraction))
-    non_null_share = Fraction(non_null, population)
-    shares = {index: share * non_null_share for index, share in shares.items()}
-    if non_null < population:
-        shares[null_bucket] = Fraction(population - non_null, population)
-    return _PublishedBuckets(bucket.otherwise(F.lit(len(ordered))), shares)
-
-
-def _numeric_literal(value: object, data_type: T.DataType) -> int | float | Decimal:
-    if isinstance(data_type, T.DecimalType):
-        return Decimal(str(value))
-    if isinstance(data_type, tuple(_INTEGER_BITS)):
-        return int(str(value))
-    return float(str(value))
-
-
-def _collect_published_pair_counts(
-    df: DataFrame,
-    pairs: list[tuple[int, int]],
-    buckets: Mapping[int, _PublishedBuckets],
-) -> dict[tuple[int, int], dict[tuple[int, int], int]]:
-    """Collects all directed pair cells for one level with one bounded grouped action."""
-    result: dict[tuple[int, int], dict[tuple[int, int], int]] = {pair: {} for pair in pairs}
-    if not pairs:
-        return result
-    projected: list[DataFrame] = []
-    for start in range(0, len(pairs), _PAIRWISE_PAIRS_PER_CHUNK):
-        entries = F.explode(
-            F.array(
-                *(
-                    F.struct(
-                        F.lit(index).alias("p"),
-                        buckets[left].expression.alias("l"),
-                        buckets[right].expression.alias("r"),
-                    )
-                    for index, (left, right) in enumerate(pairs[start : start + _PAIRWISE_PAIRS_PER_CHUNK], start=start)
-                )
-            )
-        )
-        projected.append(df.select(entries.alias("e")).select("e.*"))
-    pair_rows = projected[0]
-    for chunk in projected[1:]:
-        pair_rows = pair_rows.unionByName(chunk)
-    rows = pair_rows.groupBy("p", "l", "r").count().collect()
-    for row in sorted(rows, key=lambda item: (item["p"], item["l"], item["r"])):
-        pair = pairs[int(row["p"])]
-        result[pair][(int(row["l"]), int(row["r"]))] = int(row["count"])
-    return result
-
-
-def _pairwise_sub_k_mass(
-    left: _PublishedBuckets,
-    right: _PublishedBuckets,
-    counts: Mapping[tuple[int, int], int],
-    k: int,
-) -> Fraction:
-    """Returns independent sampler mass assigned to real cells below k."""
-    return sum(
-        (
-            left_share * right_share
-            for left_bucket, left_share in left.shares.items()
-            for right_bucket, right_share in right.shares.items()
-            if left_bucket in left.always_below_k
-            or right_bucket in right.always_below_k
-            or counts.get((left_bucket, right_bucket), 0) < k
-        ),
-        start=Fraction(0),
-    )
 
 
 def _pearson_value(column: Column, data_type: T.DataType) -> Column:
