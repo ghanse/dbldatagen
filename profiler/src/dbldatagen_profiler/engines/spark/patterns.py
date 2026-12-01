@@ -1,8 +1,10 @@
 """Privacy-safe string patterns derived from character-class signatures.
 
 Each value is mapped to a signature: ASCII letters and digits become class tokens and every other character stays as
-itself. Runs of one token collapse into a shape (for example `AAA-9999` becomes `A-9`), and one batched Spark job per
-table counts each shape and the shortest and longest run at each position. A shape becomes a pattern such as
+itself. Runs of one token collapse into a shape (for example `AAA-9999` becomes `A-9`). Each row's shape key (its run
+lengths and tokens) is counted by a bounded `approx_top_k` folded into the table's column aggregate, or by one batched
+Spark job when the session lacks `approx_top_k`; keys merge into each shape's count and the shortest and longest run at
+each position on the driver. Counts that are not exact are dropped. A shape becomes a pattern such as
 `[A-Z]{3}-\\d{4}` when it covers at least `k` rows and the pattern's language is too large to single out a value.
 
 Two signature levels are counted: a fine one that keeps upper case, lower case, and digits apart, and a coarse one that
@@ -18,8 +20,9 @@ literal occurs in at least `k` rows.
 from __future__ import annotations
 
 import math
+import re
 import string
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from pyspark.sql import Column, DataFrame, Window
@@ -33,6 +36,7 @@ MAX_PATTERNS = 5
 MAX_RUNS = 24
 MAX_VALUE_LENGTH = 256
 MIN_LANGUAGE = 1_000_000
+SHAPE_KEYS = 4096
 FINE = 0
 COARSE = 1
 
@@ -42,6 +46,14 @@ _ESCAPED = frozenset(".^$*+?{}[]\\|()")
 _PUNCTUATION = frozenset(string.punctuation) - {"_"}
 _FLAGS = ("digit", "upper_af", "upper_gz", "lower_af", "lower_gz")
 _FLAG_PATTERNS = ("[0-9]", "[A-F]", "[G-Z]", "[a-f]", "[g-z]")
+_RUNS = re.compile(r"(?s)(A+|a+|9+|x+|(.)\2*)")
+_LETTERS_AND_DIGITS = string.ascii_uppercase + string.ascii_lowercase + string.digits
+_SIGNATURES = {
+    FINE: (_LETTERS_AND_DIGITS, _UPPER * 26 + _LOWER * 26 + _DIGIT * 10),
+    COARSE: (_LETTERS_AND_DIGITS, _ALNUM * 62),
+}
+_TRANSLATIONS = {level: str.maketrans(source, target) for level, (source, target) in _SIGNATURES.items()}
+_SIZE_LOGS = {_UPPER: math.log10(26), _LOWER: math.log10(26), _DIGIT: 1.0, _ALNUM: 1.0}
 
 
 @dataclass(frozen=True)
@@ -82,92 +94,137 @@ def string_paths(schema: T.StructType) -> list[tuple[tuple[str, ...], Column]]:
     return found
 
 
-def collect_shapes(
-    df: DataFrame, exprs: Sequence[Column], k: int, excluded: Sequence[Sequence[str]] | None = None
-) -> dict[int, list[Shape]]:
-    """Counts the shapes of every expression in one Spark job; returns them by expression index.
+def shape_aggregates(expr: Column, index: int, k: int) -> list[Column]:
+    """Returns aggregates that count the shape keys of one string expression, for folding into a table aggregate.
 
-    Values listed in `excluded` for an expression (its emitted top values) are not counted. Rows longer than `MAX_VALUE_LENGTH`, with more than `MAX_RUNS` runs, or whose own shape has fewer than
-    `MIN_LANGUAGE` strings are not counted. Only shapes with at least `k` rows are returned, at most
-    `4 * MAX_PATTERNS` per expression and level.
+    Each level yields a bounded `approx_top_k` of its shape keys (`s{index}_{level}`) and the number of keyed rows
+    (`s{index}_{level}_n`). The counts are exact only when they sum to the keyed rows; see `shapes_from_counts`.
     """
+    value = expr.cast("string")
+    return [
+        aggregate
+        for level in (FINE, COARSE)
+        for aggregate in (
+            F.call_function("approx_top_k", _key(value, level, k), F.lit(SHAPE_KEYS), F.lit(SHAPE_KEYS)).alias(
+                f"s{index}_{level}"
+            ),
+            F.count(_key(value, level, k)).alias(f"s{index}_{level}_n"),
+        )
+    ]
+
+
+def collect_shape_counts(df: DataFrame, exprs: Sequence[Column], k: int) -> dict[str, object]:
+    """Counts the shape keys of every expression in one Spark job, in the layout of `shape_aggregates`.
+
+    Used when the session has no `approx_top_k`. At most `SHAPE_KEYS` keys are kept per expression and level, with
+    the number of keyed rows, so a truncated level fails the same exactness check as an overflowed sketch.
+    """
+    result: dict[str, object] = {}
+    for index in range(len(exprs)):
+        for level in (FINE, COARSE):
+            result[f"s{index}_{level}"] = []
+            result[f"s{index}_{level}_n"] = 0
     if not exprs:
-        return {}
-    skipped = excluded or [()] * len(exprs)
-    values = (
-        df.select(
-            F.explode(
-                F.array(
-                    *[
-                        F.struct(F.lit(i).alias("c"), _without(e.cast("string"), skip).alias("v"))
-                        for i, (e, skip) in enumerate(zip(exprs, skipped, strict=True))
-                    ]
-                )
-            ).alias("s")
-        )
-        .select("s.c", "s.v")
-        .where(F.col("v").isNotNull() & (F.length("v") <= MAX_VALUE_LENGTH))
+        return result
+    entries = [
+        F.struct(F.lit(index).alias("c"), F.lit(level).alias("l"), _key(expr.cast("string"), level, k).alias("key"))
+        for index, expr in enumerate(exprs)
+        for level in (FINE, COARSE)
+    ]
+    window = Window.partitionBy("c", "l")
+    rows = (
+        df.select(F.explode(F.array(*entries)).alias("s"))
+        .select("s.*")
+        .where(F.col("key").isNotNull())
+        .groupBy("c", "l", "key")
+        .count()
+        .withColumn("n", F.sum("count").over(window))
+        .withColumn("rank", F.row_number().over(window.orderBy(F.desc("count"), "key")))
+        .where(F.col("rank") <= SHAPE_KEYS)
+        .collect()
     )
-    upper, lower, digits = string.ascii_uppercase, string.ascii_lowercase, string.digits
-    signatures = F.array(
-        F.struct(
-            F.lit(FINE).alias("level"),
-            F.translate("v", upper + lower + digits, _UPPER * 26 + _LOWER * 26 + _DIGIT * 10).alias("sig"),
-        ),
-        F.struct(F.lit(COARSE).alias("level"), F.translate("v", upper + lower + digits, _ALNUM * 62).alias("sig")),
-    )
-    runs = F.expr(r"regexp_extract_all(sig, '(?s)(A+|a+|9+|x+|(.)\\2*)', 0)")
-    shaped = (
-        values.select("c", "v", F.explode(signatures).alias("s"))
-        .select("c", "v", "s.level", "s.sig")
-        .select("c", "v", "level", runs.alias("runs"))
-        .select(
-            "c",
-            "v",
-            "level",
-            F.array_join(F.transform("runs", lambda r: F.substring(r, 1, 1)), "").alias("shape"),
-            F.transform("runs", F.length).alias("lens"),
-            F.aggregate("runs", F.lit(0.0), lambda acc, r: acc + F.length(r) * _size_log(r)).alias("language"),
-        )
-        .where((F.size("lens") <= MAX_RUNS) & (F.col("language") >= math.log10(max(k, MIN_LANGUAGE))))
-    )
-    aggregates = [F.count(F.lit(1)).alias("n")]
-    aggregates += [F.min(F.get("lens", p)).alias(f"lo{p}") for p in range(MAX_RUNS)]
-    aggregates += [F.max(F.get("lens", p)).alias(f"hi{p}") for p in range(MAX_RUNS)]
-    aggregates += [F.max(F.col("v").rlike(r)).alias(f) for f, r in zip(_FLAGS, _FLAG_PATTERNS, strict=True)]
-    rank = F.row_number().over(Window.partitionBy("c", "level").orderBy(F.desc("n"), "shape"))
-    grouped = (
-        shaped.groupBy("c", "level", "shape")
-        .agg(*aggregates)
-        .where(F.col("n") >= k)
-        .withColumn("rank", rank)
-        .where(F.col("rank") <= 4 * MAX_PATTERNS)
-    )
-    result: dict[int, list[Shape]] = {}
-    for row in grouped.collect():
-        width = len(row["shape"])
-        result.setdefault(row["c"], []).append(
-            Shape(
-                level=row["level"],
-                tokens=row["shape"],
-                low=tuple(row[f"lo{p}"] for p in range(width)),
-                high=tuple(row[f"hi{p}"] for p in range(width)),
-                count=row["n"],
-                flags=frozenset(f for f in _FLAGS if row[f]),
-            )
-        )
+    for row in rows:
+        items = result[f"s{row['c']}_{row['l']}"]
+        assert isinstance(items, list)
+        items.append({"item": row["key"], "count": row["count"]})
+        result[f"s{row['c']}_{row['l']}_n"] = row["n"]
     return result
 
 
-def top_value_literals(column: ColumnProfile) -> list[str]:
-    """Returns the values of a column's `string.top_values`, or an empty list."""
+def shapes_from_counts(
+    values: Mapping[str, object], index: int, k: int, excluded: Sequence[tuple[str, int]] = ()
+) -> list[Shape]:
+    """Returns the shapes of one expression from its shape-key counts, without the `excluded` value counts.
+
+    A level is skipped when its counts are not exact (they do not sum to the keyed rows) or an excluded value's
+    count is not found under its key, so no shape is built from approximate counts.
+
+    Args:
+        values: Aggregate results holding the expression's shape-key counts.
+        index: Expression index used in the aggregate aliases.
+        k: Fewest rows a shape must cover.
+        excluded: Values and their exact counts to leave out, such as the column's emitted top values.
+
+    Returns:
+        At most `4 * MAX_PATTERNS` shapes per level with at least `k` rows, by count and then tokens.
+    """
+    shapes: list[Shape] = []
+    for level in (FINE, COARSE):
+        counts = _exact_counts(values.get(f"s{index}_{level}"), values.get(f"s{index}_{level}_n"))
+        for value, count in excluded:
+            key = shape_key(value, level, k)
+            if counts is None or key is None:
+                continue
+            if counts.get(key, 0) < count:
+                counts = None
+            else:
+                counts[key] -= count
+        if counts is not None:
+            shapes.extend(_merge_keys(level, counts, k))
+    return shapes
+
+
+def shape_key(value: str, level: int, k: int) -> str | None:
+    """Returns the shape key that `shape_aggregates` counts for one value, or None when the value is not counted."""
+    if len(value) > MAX_VALUE_LENGTH:
+        return None
+    runs = [match.group(0) for match in _RUNS.finditer(value.translate(_TRANSLATIONS[level]))]
+    language = 0.0
+    for run in runs:
+        language += len(run) * _SIZE_LOGS.get(run[0], 0.0)
+    if len(runs) > MAX_RUNS or language < math.log10(max(k, MIN_LANGUAGE)):
+        return None
+    flags = "".join("1" if re.search(pattern, value) else "0" for pattern in _FLAG_PATTERNS) if level else ""
+    return ";".join([",".join(str(len(run)) for run in runs), flags, "".join(run[0] for run in runs)])
+
+
+def top_value_counts(column: ColumnProfile, row_count: int) -> list[tuple[str, int]]:
+    """Returns the values of a column's `string.top_values` with their counts, or an empty list."""
     stats = column.string
-    return [item.value for item in stats.top_values] if stats is not None and stats.top_values else []
+    if stats is None or not stats.top_values:
+        return []
+    non_null = non_null_count(column, row_count)
+    return [(item.value, round(item.frequency * non_null)) for item in stats.top_values]
 
 
-def _without(value: Column, skip: Sequence[str]) -> Column:
-    """Returns `value`, or null when it is one of `skip`."""
-    return F.when(~value.isin(*skip), value) if skip else value
+def _key(value: Column, level: int, k: int) -> Column:
+    """Returns the shape key of a value at one level (`lengths;flags;tokens`), or null when it is not counted."""
+    source, target = _SIGNATURES[level]
+    runs = F.regexp_extract_all(F.translate(value, source, target), F.lit(_RUNS.pattern), F.lit(0))
+    language = F.aggregate(runs, F.lit(0.0), lambda acc, run: acc + F.length(run) * _size_log(run))
+    flags = F.concat(*(F.when(value.rlike(p), "1").otherwise("0") for p in _FLAG_PATTERNS)) if level else F.lit("")
+    key = F.concat_ws(
+        ";",
+        F.array_join(F.transform(runs, lambda run: F.length(run).cast("string")), ","),
+        flags,
+        F.array_join(F.transform(runs, lambda run: F.substring(run, 1, 1)), ""),
+    )
+    eligible = (
+        (F.length(value) <= MAX_VALUE_LENGTH)
+        & (F.size(runs) <= MAX_RUNS)
+        & (language >= math.log10(max(k, MIN_LANGUAGE)))
+    )
+    return F.when(value.isNotNull() & eligible, key)
 
 
 def _size_log(run: Column) -> Column:
@@ -178,6 +235,45 @@ def _size_log(run: Column) -> Column:
         .when(token.isin(_DIGIT, _ALNUM), F.lit(1.0))
         .otherwise(F.lit(0.0))
     )
+
+
+def _exact_counts(items: object, keyed: object) -> dict[str, int] | None:
+    """Returns shape-key counts when they sum to the keyed rows, else None."""
+    if not isinstance(items, list) or not isinstance(keyed, int):
+        return None
+    counts = {entry["item"]: int(entry["count"]) for entry in items if entry is not None and entry["item"] is not None}
+    return counts if sum(counts.values()) == keyed else None
+
+
+def _merge_keys(level: int, counts: Mapping[str, int], k: int) -> list[Shape]:
+    """Merges shape-key counts into shapes with the shortest and longest run at each position."""
+    merged: dict[str, tuple[int, list[int], list[int], set[int]]] = {}
+    for key, count in counts.items():
+        if count <= 0:
+            continue
+        lengths_text, flags, tokens = key.split(";", 2)
+        lengths = [int(length) for length in lengths_text.split(",")] if lengths_text else []
+        seen = {position for position, bit in enumerate(flags) if bit == "1"}
+        if tokens in merged:
+            total, low, high, flagged = merged[tokens]
+            low = [min(a, b) for a, b in zip(low, lengths, strict=True)]
+            high = [max(a, b) for a, b in zip(high, lengths, strict=True)]
+            merged[tokens] = (total + count, low, high, flagged | seen)
+        else:
+            merged[tokens] = (count, lengths, lengths, seen)
+    shapes = [
+        Shape(
+            level=level,
+            tokens=tokens,
+            low=tuple(low),
+            high=tuple(high),
+            count=total,
+            flags=frozenset(_FLAGS[position] for position in flagged),
+        )
+        for tokens, (total, low, high, flagged) in merged.items()
+        if total >= k
+    ]
+    return sorted(shapes, key=lambda shape: (-shape.count, shape.tokens))[: 4 * MAX_PATTERNS]
 
 
 def patterns_for(shapes: Sequence[Shape], non_null: int, k: int, *, literal_free: bool) -> list[Pattern] | None:

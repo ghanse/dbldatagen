@@ -62,20 +62,26 @@ high-dimensional combinations of individually frequent literals from recreating 
 ### String patterns
 
 The batch engine emits up to five `string.patterns` per string column (top-level or under structs only), with
-coverage, from one extra Spark job per table. Each value maps to a character-class signature: runs of upper case,
+coverage. Each value maps to a character-class signature: runs of upper case,
 lower case, and digits become `[A-Z]`, `[a-z]`, and `\d` with the shortest and longest run seen, so `ABC-1234`
 becomes `[A-Z]{3}-\d{4}`. A coarse signature that merges letters and digits (for example `[0-9a-f]{32}`) is used
 when it covers more rows. A shape is emitted only when it covers at least `min_value_count` rows and its shortest
 matches alone number at least max(`min_value_count`, 10^6) strings, so a pattern never singles out a value. Values
 longer than 256 characters or with more than 24 runs are left to the fallback.
 
+Shape counts are folded into the table's column aggregate with `approx_top_k` (Spark 4.1 and later), so patterns add
+no Spark job; older Spark versions count shapes in one extra job per table. Either way at most 4096 distinct
+signatures (shape plus run lengths) are tracked per column and level, and a level whose counts are not exact emits
+no patterns.
+
 On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
 (their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no literal
 characters: punctuation becomes `[^\w\s]`, `_` becomes `\w`, other non-ASCII characters become `.`, and
 shapes containing whitespace are skipped. Elsewhere, other characters stay literal (each occurs in every row of a
-shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only literals, classes, `\d`/`\w`/`\s`
-and their negations, `.`, and `{m}`/`{m,n}` quantifiers. When a column emits `string.top_values`, those values are not counted, so pattern coverage describes only the
-remainder they do not cover; on key and foreign-key columns whose top values are suppressed, patterns are dropped too.
+shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only
+literals, classes, `\d`/`\w`/`\s` and their negations, `.`, and `{m}`/`{m,n}` quantifiers. When a column emits
+`string.top_values`, those values are not counted, so pattern coverage describes only the remainder they do not cover;
+on key and foreign-key columns whose top values are suppressed, patterns are dropped too.
 
 ### Streaming
 

@@ -571,9 +571,9 @@ def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monk
     with_groupby = count_jobs(fold=False)
     folded = count_jobs(fold=True)
 
-    # Each of the three grouped fallback actions resolves to three Spark jobs
-    # with local[2]/two shuffle partitions; folded counts add no jobs.
-    assert (with_groupby, folded) == (24, 15)
+    # Each table's two grouped fallback actions (string value counts and shape counts) resolve to three Spark
+    # jobs each with local[2]/two shuffle partitions; folded counts add no jobs.
+    assert (with_groupby, folded) == (33, 15)
     for frame in frames:
         frame.unpersist()
 

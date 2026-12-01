@@ -6,6 +6,8 @@ import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql import types as T
 
+from dbldatagen_profiler.engines.spark import engine as spark_engine
+from dbldatagen_profiler.engines.spark import patterns
 from dbldatagen_profiler.engines.spark.engine import profile_dataframe
 from dbldatagen_profiler.engines.spark.patterns import COARSE, FINE, MAX_PATTERNS, Shape, patterns_for
 from dbldatagen_profiler.model import Pattern, PrivacyPolicy, Profile, dump_profile
@@ -216,3 +218,66 @@ def test_patterns_describe_only_values_outside_top_values(spark: SparkSession) -
     (pattern,) = column.string.patterns or []
     assert pattern.regex == r"\d{8}"
     assert pattern.coverage == pytest.approx(20 / 320)
+
+
+def test_inexact_or_unmatched_shape_counts_emit_no_shapes() -> None:
+    key = patterns.shape_key("ABC-1234", FINE, 10)
+    assert key is not None
+    exact = {"s0_0": [{"item": key, "count": 40}], "s0_0_n": 40}
+
+    assert [s.count for s in patterns.shapes_from_counts(exact, 0, 10)] == [40]
+    assert patterns.shapes_from_counts({**exact, "s0_0_n": 41}, 0, 10) == []
+    assert patterns.shapes_from_counts(exact, 0, 10, [("ABC-1234", 41)]) == []
+    assert patterns.shapes_from_counts(exact, 0, 10, [("ABC-1234", 35)]) == []
+
+
+@pytest.mark.spark
+def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
+    values = [
+        "ABC-1234",
+        "0xDEADbeef00112233",
+        "__init__99999999",
+        "Grüße aus Köln 123456",
+        "tab\there 12345678",
+        "smile😀ABCDEFGHIJ",
+        "x" * 300,
+        "",
+        "a.b;c,d|1234567",
+    ]
+    df = spark.createDataFrame([(v,) for v in values], "v string")
+    keys = df.select(*(patterns._key(df["v"], level, 10).alias(f"l{level}") for level in (FINE, COARSE))).collect()
+
+    for value, row in zip(values, keys, strict=True):
+        assert (row["l0"], row["l1"]) == (patterns.shape_key(value, FINE, 10), patterns.shape_key(value, COARSE, 10))
+
+
+@pytest.mark.spark
+def test_folded_and_fallback_shape_counts_give_the_same_profile(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = [f"{chr(65 + i % 26)}Q-{i:06d}" for i in range(200)] + ["red"] * 50 + ["blue"] * 40
+    df = spark.createDataFrame([(v, f"{i:08x}") for i, v in enumerate(values)], "code string, hex string")
+
+    folded = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+    monkeypatch.setattr(spark_engine, "_fold_value_counts", lambda session: False)
+    fallback = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+
+    assert [c.string for c in folded.tables[0].columns] == [c.string for c in fallback.tables[0].columns]
+    assert _strings(folded, "code") and _strings(folded, "hex")
+
+
+@pytest.mark.spark
+def test_patterns_add_no_spark_jobs(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    df = spark.createDataFrame([(f"ABC-{i:06d}", f"{i:010d}") for i in range(100)], "sku string, ref string")
+    tracker = spark.sparkContext.statusTracker()
+
+    def jobs(group: str) -> int:
+        spark.sparkContext.setJobGroup(group, group)
+        profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+        spark.sparkContext.setJobGroup("", "")
+        return len(tracker.getJobIdsForGroup(group))
+
+    with_patterns = jobs("with-patterns")
+    monkeypatch.setattr(patterns, "shape_aggregates", lambda expr, index, k: [])
+    monkeypatch.setattr(patterns, "shapes_from_counts", lambda values, index, k, excluded=(): [])
+    assert jobs("without-patterns") == with_patterns
