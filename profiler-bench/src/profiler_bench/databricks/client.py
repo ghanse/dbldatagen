@@ -19,9 +19,10 @@ from typing import Any, cast
 
 CLI = "/opt/homebrew/bin/databricks"
 PROFILE = "gh-workspace-001"
-TARGET = "gh-workspace-001"
+TARGET = "gh-workspace-001-lanes"
 VOLUME_ROOT = "/Volumes/gh_workspace_001/profiler_bench"
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR", "BLOCKED"}
+DEFAULT_LANES = 3
 
 
 def _environment() -> dict[str, str]:
@@ -30,9 +31,11 @@ def _environment() -> dict[str, str]:
     return env
 
 
-def _run(command: list[str], *, cwd: Path | None = None, output: bool = False) -> dict[str, Any] | None:
+def _run(
+    command: list[str], *, cwd: Path | None = None, output: bool = False
+) -> dict[str, Any] | list[dict[str, Any]] | None:
     completed = subprocess.run(command, cwd=cwd, env=_environment(), check=True, capture_output=output, text=True)
-    return cast(dict[str, Any], json.loads(completed.stdout)) if output else None
+    return cast(dict[str, Any] | list[dict[str, Any]], json.loads(completed.stdout)) if output else None
 
 
 def build_wheels(worktree: Path, destination: Path) -> dict[str, Path]:
@@ -88,6 +91,48 @@ def deploy(bundle_root: Path, variables: dict[str, str]) -> None:
     _run([CLI, "bundle", "deploy", "-t", TARGET, "--profile", PROFILE, *flags], cwd=bundle_root)
 
 
+def _lane_job_ids() -> dict[int, set[int]]:
+    """Returns deployed benchmark/test job ids grouped by lane."""
+    payload = _run([CLI, "jobs", "list", "--profile", PROFILE, "--output", "json"], output=True) or {}
+    lanes: dict[int, set[int]] = {lane: set() for lane in range(1, DEFAULT_LANES + 1)}
+    jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
+    for job in jobs:
+        name = str((job.get("settings") or {}).get("name", ""))
+        match = re.search(
+            rf"dbldatagen-profiler-(?:benchmark|tests(?:-fast)?)-lane-([1-3])-{re.escape(TARGET)}$", name
+        )
+        if match is not None:
+            lanes[int(match.group(1))].add(int(job["job_id"]))
+    return lanes
+
+
+def busy_lanes() -> set[int]:
+    """Returns lanes with an active benchmark or test run."""
+    jobs = _lane_job_ids()
+    payload = _run(
+        [CLI, "jobs", "list-runs", "--active-only", "--profile", PROFILE, "--output", "json"],
+        output=True,
+    ) or {}
+    runs = payload.get("runs", []) if isinstance(payload, dict) else payload
+    active_job_ids = {int(run["job_id"]) for run in runs if run.get("job_id") is not None}
+    return {lane for lane, job_ids in jobs.items() if job_ids & active_job_ids}
+
+
+def select_lane(requested: int | None) -> int:
+    """Selects an idle lane, refusing an explicit busy or invalid lane."""
+    if requested is not None and requested not in range(1, DEFAULT_LANES + 1):
+        raise ValueError(f"lane must be between 1 and {DEFAULT_LANES}: {requested}")
+    busy = busy_lanes()
+    if requested is not None:
+        if requested in busy:
+            raise RuntimeError(f"lane {requested} is busy; refusing submission")
+        return requested
+    available = next((lane for lane in range(1, DEFAULT_LANES + 1) if lane not in busy), None)
+    if available is None:
+        raise RuntimeError("all benchmark lanes are busy; refusing submission")
+    return available
+
+
 def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
     stream = io.StringIO()
     csv.writer(stream, lineterminator="").writerow(f"{name}={value}" for name, value in parameters.items())
@@ -118,7 +163,8 @@ def poll(run_id: int, timeout_s: float) -> dict[str, Any]:
     while time.monotonic() < deadline:
         try:
             payload = _run([CLI, "jobs", "get-run", str(run_id), "--profile", PROFILE, "--output", "json"], output=True)
-            assert payload is not None
+            if not isinstance(payload, dict):
+                raise RuntimeError(f"jobs get-run returned an invalid payload: {payload!r}")
             transient_since = None
         except subprocess.CalledProcessError:
             transient_since = transient_since or time.monotonic()
@@ -169,11 +215,17 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--seeds", default="0")
     parser.add_argument("--timeout", type=float, default=10800)
     parser.add_argument("--output", type=Path, default=Path("databricks-results"))
+    parser.add_argument("--lane", type=int, default=None, help="lane 1-3; defaults to the first idle lane")
+    parser.add_argument("--fast-only", action="store_true", help="tests job only: run the three fast runner shards")
     return parser.parse_args()
 
 
 def main() -> int:
     args = _arguments()
+    if args.fast_only and args.job != "tests":
+        raise ValueError("--fast-only is valid only for the tests job")
+    lane = select_lane(args.lane)
+    print(f"lane={lane}", flush=True)
     args.experiment_id = args.experiment_id or f"smoke-{time.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     if args.job == "benchmark":
         ensure_new_experiment(args.experiment_id)
@@ -198,6 +250,7 @@ def main() -> int:
                 "baseline_profiler_wheel_sha256": baseline_sha,
                 "candidate_profiler_wheel_sha256": candidate_sha,
                 "harness_wheel_sha256": harness_sha,
+                "lanes": str(DEFAULT_LANES),
             },
         )
         parameters = (
@@ -223,7 +276,8 @@ def main() -> int:
                 "seeds": args.seeds,
             }
         )
-        run_id = start(bundle_root, args.job, parameters)
+        job = "tests_fast" if args.fast_only else args.job
+        run_id = start(bundle_root, f"{job}_lane_{lane}", parameters)
         poll(run_id, args.timeout)
         if args.job == "benchmark":
             download(args.experiment_id, args.output / args.experiment_id)
