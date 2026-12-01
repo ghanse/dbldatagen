@@ -301,12 +301,14 @@ for each profile string that holds it. The concatenation of all strings counts o
 holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
 `<reason>:<path>` detail keys that locate them.
 
-One collision is excused: a sensitive value that equals a `top_values` literal of another column, when that column is
-not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs in at least
-`privacy.min_value_count` of its real rows, e.g. a last name equal to a published day name. The value then gives
-nothing away beyond a k-safe category. Such hits are counted under `excused_cross_column_collisions` in the detail of
-both profile checks and do not fail them; the same value in a pattern, in the sensitive column's own top values, inside
-a longer string, across adjacent profile strings, or as a literal held by fewer than k rows of its column still fails.
+One collision is excused: a sensitive value that lies wholly inside `top_values` literals of other columns, when each
+such column is not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs
+in at least `privacy.min_value_count` of its real rows, e.g. a last name equal to or inside a published category label.
+Every character of each match must lie inside one such k-safe literal, or inside a run of adjacent ones in the
+concatenation. The value then gives nothing away beyond k-safe categories. Such hits are counted under
+`excused_cross_column_collisions` in the detail of both profile checks and do not fail them; the same value in a
+pattern, in the sensitive column's own top values, inside any other string, across a k-safe literal and any other
+profile string, or inside a literal held by fewer than k rows of its column still fails.
 
 **Real datasets** (`--suite real`) adjust the data checks:
 - The holdout baseline is the holdout part's rows that equal no profiled row (`privacy.independent_rows`).

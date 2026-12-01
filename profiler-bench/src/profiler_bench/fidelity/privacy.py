@@ -701,11 +701,11 @@ def _profile_strings(profile: Profile, skip: frozenset[str] = frozenset()) -> se
 
 
 def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, DataFrame]) -> dict[str, str]:
-    """Returns the lowercased `top_values` literals that a sensitive value may equal, by JSON path.
+    """Returns the lowercased `top_values` literals that a sensitive value may equal or lie inside, by JSON path.
 
     A literal qualifies when its column is not sensitive (no manifest privacy class, in no quasi-identifier set, and
     no profile semantic) and it occurs in at least `privacy.min_value_count` real rows of that column. Such a literal
-    is a published categorical value of another column, so a sensitive value equal to it gives nothing away.
+    is a published categorical value of another column, so a sensitive value inside it gives nothing away.
     """
     k = profile.privacy.min_value_count
     tables = {t.name: t for t in manifest.tables}
@@ -950,24 +950,42 @@ def _profile_text(data: object, skip: frozenset[str] = frozenset()) -> _ProfileT
 
 
 def _in_profile_text(value: str, text: _ProfileText, safe: Mapping[str, str]) -> bool:
-    """Returns whether `value` occurs in the profile text other than as a whole k-safe literal at its `safe` path.
+    """Returns whether `value` occurs in the profile text other than wholly inside k-safe literals at `safe` paths.
 
-    That is: inside any other string, or in a concatenation more often than the whole literals account for, which
-    means it spans adjacent strings. Without `safe` paths this is plain containment in any string or concatenation.
+    An occurrence is excused when every character of it lies inside one k-safe literal or inside a run of adjacent
+    k-safe literals of the concatenation. Any occurrence that touches another string counts. A form whose
+    concatenation differs from its strings joined (an escape decoded across a string boundary) has no reliable
+    positions, so any occurrence in it counts. Without `safe` paths this is plain containment in any string or
+    concatenation.
     """
     if not value:
         return False
-    whole = {i for i, path in enumerate(text.paths) if safe.get(path) == value}
+    flags = [path in safe for path in text.paths]
     for strings, joined in text.forms:
-        literals = 0
-        for i, string in enumerate(strings):
-            if value in string:
-                if i not in whole or string != value:
-                    return True
-                literals += 1
-        if value in joined and len(re.findall(f"(?={re.escape(value)})", joined)) > literals:
+        if any(value in string for string, ok in zip(strings, flags, strict=True) if not ok):
             return True
+        if value not in joined:
+            continue
+        if "".join(strings) != joined:
+            return True
+        runs = _safe_ranges(strings, flags)
+        for match in re.finditer(f"(?={re.escape(value)})", joined):
+            start, end = match.start(), match.start() + len(value)
+            if not any(low <= start and end <= high for low, high in runs):
+                return True
     return False
+
+
+def _safe_ranges(strings: Sequence[str], flags: Sequence[bool]) -> list[tuple[int, int]]:
+    """Returns the `[start, end)` offsets of each run of adjacent flagged strings in their concatenation."""
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    for ok, run in itertools.groupby(zip(strings, flags, strict=True), key=lambda e: e[1]):
+        size = sum(len(string) for string, _ in run)
+        if ok:
+            ranges.append((offset, offset + size))
+        offset += size
+    return ranges
 
 
 _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
@@ -1412,7 +1430,7 @@ def _sensitive_values_in_profile_text(
     Searches each non-structural string alone and the concatenation of those strings in document order, after
     case-folding and backslash stripping, and again after percent-decoding and unicode-unescaping. Values shorter than
     `privacy.min_literal_len` are ignored, and so are values in `found`, which the full scan already counted. A value
-    found only as whole k-safe literals at their `safe` paths is not counted (see `_in_profile_text`).
+    found only inside k-safe literals at their `safe` paths is not counted (see `_in_profile_text`).
     """
     if not real:
         return 0.0
@@ -1646,10 +1664,10 @@ def _sensitive_values_in_profile(
     column, JSON path, and (for language hits) branch index — never the value. Language counts are computed once per
     distinct `(branch, length)` under the shared regex work budget; exhaustion fails conservatively.
 
-    A value whose only hits are whole k-safe literals at `safe` paths is a cross-column collision with a published
-    categorical value: those hits are counted under `EXCUSED` instead (see `_k_safe_top_values`), and the value is
-    left out of the returned set so no other scan skips it. Such a value still fails at `$` when it also spans
-    adjacent profile strings (see `_in_profile_text`).
+    A value whose every occurrence lies inside k-safe literals at `safe` paths (one literal, or adjacent ones in the
+    concatenation) is a cross-column collision with published categorical values: those hits are counted under
+    `EXCUSED` instead (see `_k_safe_top_values`), and the value is left out of the returned set so no other scan skips
+    it. Such a value still fails at `$` when an occurrence also touches other profile text (see `_in_profile_text`).
     """
     if not real:
         return {}, frozenset()
@@ -1687,10 +1705,10 @@ def _sensitive_values_in_profile(
                 )
             )
             hits = _candidate_substring_hits(values, session, exacts, texts, factors, min_len)
-            collided = {v for v, paths in hits.items() if all(safe.get(p) == v for p in paths)}
+            collided = {v for v, paths in hits.items() if all(p in safe or p == "$" for p in paths)}
             leaked = (set(hits) - collided) | {v for v in collided if _in_profile_text(v, text, safe)}
             found.update(leaked)
-            flagged = {p for v in leaked for p in hits[v] if safe.get(p) != v} | ({"$"} if leaked & collided else set())
+            flagged = {p for v in leaked for p in hits[v] if p not in safe} | ({"$"} if leaked & collided else set())
             for json_path in sorted(flagged):
                 _record_profile_hit(detail, f"sensitive_value_in_profile:{column}:{json_path}")
             excused = set().union(*hits.values()) - flagged
