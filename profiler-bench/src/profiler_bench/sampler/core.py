@@ -279,6 +279,14 @@ def _ordered_values(
             residual[index] = replacement
     if any(value in atom_set for value in residual):
         report.add(path, "approximated", "numeric.top_values.residual_collision")
+    if column.distinct_count and residual:
+        target = max(1, min(len(residual), column.distinct_count.value - len(atom_set)))
+        unique = sorted(set(residual))
+        if len(unique) > target:
+            positions = np.linspace(0, len(unique) - 1, target, dtype=int)
+            pool = [unique[index] for index in positions]
+            residual = [*pool, *[pool[int(index)] for index in rng.integers(0, len(pool), len(residual) - target)]]
+        report.add(path, "used", "distinct_count")
     result = [*atoms, *residual]
     rng.shuffle(result)
     return result

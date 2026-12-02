@@ -116,6 +116,34 @@ def test_numeric_top_values_draw_exact_seeded_atoms(
     assert "numeric.top_values" in first.report.columns["t.x"].used
 
 
+def test_numeric_top_values_preserve_residual_distinct_count(spark: SparkSession) -> None:
+    stats = NumericStats(
+        quantiles=[Quantile(q=0, value=0.0), Quantile(q=1, value=100.0)],
+        top_values=[NumericValueFrequency(value=10.0, frequency=0.9)],
+    )
+    request = profile(
+        TableProfile(
+            name="t",
+            row_count=5_000,
+            columns=[
+                column(
+                    "x",
+                    LogicalType.FLOAT64,
+                    numeric=stats,
+                    distinct_count=DistinctCount(value=81, exact=True),
+                )
+            ],
+        )
+    )
+
+    result = sample(request, spark, seed=91)
+    values = [row.x for row in result.tables["t"].collect()]
+
+    assert len(set(values)) == 81
+    assert values.count(10.0) == 4_500
+    assert "distinct_count" in result.report.columns["t.x"].used
+
+
 @pytest.mark.parametrize(
     ("kind", "expected"),
     [
