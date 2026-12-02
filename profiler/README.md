@@ -44,16 +44,20 @@ uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
   --format parquet -o profile.json
 ```
 
-The input format may be `parquet`, `csv`, or `delta`. PySpark is an optional extra; install
+The input format may be `parquet`, `csv`, or `delta`. `--max-top-values N` caps the frequent string values per column
+(default 100; see [Frequent string values](#frequent-string-values)). PySpark is an optional extra; install
 `dbldatagen-profiler[spark]` when using the engine as a library.
 
 ### Frequent string values
 
-The batch engine emits up to 32 `string.top_values`, ordered by frequency and then value, only when the full column
-has at most 64 distinct non-null values and the emitted k-safe values cover at least 90% of its non-null population.
-Each value is counted exactly, occurs at least `privacy.min_value_count` times, and its frequency uses that population.
-On Spark 4.1+, exact counts are folded into the existing chunked aggregate with `approx_top_k(..., 65, 65)`; older
-sessions use the grouped fallback. The extra slot accounts for null, so all 64 non-null values remain tracked.
+The batch engine emits up to `max_top_values` `string.top_values` (default 100), ordered by frequency and then value,
+only when the full column has at most `max_top_values` distinct non-null values and the emitted k-safe values cover at
+least 90% of its non-null population. Each value is counted exactly, occurs at least `privacy.min_value_count` times,
+and its frequency uses that population. Set the cap with `profile_tables(..., max_top_values=N)` (also on
+`profile_dataframe`) or `dbldatagen-profile profile --max-top-values N`; it is a profiling option, not part of the
+profile. On Spark 4.1+, exact counts are folded into the existing chunked aggregate with
+`approx_top_k(..., max_top_values + 1, max_top_values + 1)`; older sessions use the grouped fallback. The extra slot
+accounts for null, so every eligible non-null value stays tracked, and the exact distinct count decides eligibility.
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
@@ -311,7 +315,9 @@ The `privacy` block records the policy the producer applied:
 - `extremes` and `enumerations`: `exact`, `generalized`, or `suppressed`. When suppressed, min/max statistics and
   range bounds (for `extremes`), or `top_values` and enumeration constraints (for `enumerations`), must be absent.
 
-All raw-literal fields are optional, so a strict-privacy producer can leave them out.
+All raw-literal fields are optional, so a strict-privacy producer can leave them out. How many `top_values` a column
+may publish is the batch engine's `max_top_values` profiling option (default 100), not part of the policy: the model
+accepts any number, as long as each value meets `min_value_count`.
 
 PII detection is enabled during Spark profiling by default. Full-column validators require an 80% sampled match
 rate; free-text span detection requires 20%; account IDs require 90% sampled uniqueness. A column-name hint alone
