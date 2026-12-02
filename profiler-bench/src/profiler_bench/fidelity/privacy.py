@@ -1429,14 +1429,15 @@ def _domain_row_count(
     domain: str,
     cache: dict[tuple[str, str, str], int],
 ) -> int:
-    """Returns how many rows of `path` carry `domain` after `@`, counting against real data only."""
-    key = (table, path, domain.casefold())
+    """Returns how many rows of `path` equal `local@domain` with exactly one `@` (case-sensitive domain)."""
+    key = (table, path, domain)
     if key not in cache:
         expr = ".".join(identifier(part) for part in path.split("."))
         cache[key] = (
             frame.selectExpr(f"CAST({expr} AS STRING) AS v")
             .where(F.col("v").isNotNull())
-            .where(F.lower(F.element_at(F.split(F.col("v"), "@"), -1)) == F.lit(domain.casefold()))
+            .where(F.size(F.split(F.col("v"), "@")) == 2)
+            .where(F.element_at(F.split(F.col("v"), "@"), 2) == F.lit(domain))
             .count()
         )
     return cache[key]
@@ -1446,9 +1447,8 @@ def _domain_factor(factor: str, domain: str | None) -> bool:
     """True when `factor` is only the verified domain (or `@domain`), so it is not a value leak by itself."""
     if domain is None:
         return False
-    folded = factor.casefold().replace("\\", "")
-    target = domain.casefold()
-    return folded == target or folded == f"@{target}"
+    literal = factor.replace("\\", "")
+    return literal == domain or literal == f"@{domain}"
 
 
 def _pattern_paths_from_dump(dump: object) -> dict[tuple[str, str, int], str]:
