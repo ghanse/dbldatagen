@@ -973,9 +973,7 @@ def _apply_constraints(table: TableProfile, columns: dict[str, list[Any]], repor
                     else (
                         max(low, value)
                         if high is None
-                        else min(high, value)
-                        if low is None
-                        else min(high, max(low, value))
+                        else min(high, value) if low is None else min(high, max(low, value))
                     )
                 )
                 for value in columns[constraint.column]

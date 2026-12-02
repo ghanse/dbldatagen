@@ -32,9 +32,8 @@ def test_0_2_profile_with_semantic_evidence_still_loads(minimal_profile: dict[st
     }
     profile = load_profile(minimal_profile, strict=True)
     assert profile.spec_version == "0.2.0"
-    assert (
-        profile.model_dump(mode="json")["tables"][0]["columns"][0]["semantic"]
-        == (minimal_profile["tables"][0]["columns"][0]["semantic"])
+    assert profile.model_dump(mode="json")["tables"][0]["columns"][0]["semantic"] == (
+        minimal_profile["tables"][0]["columns"][0]["semantic"]
     )
 
 

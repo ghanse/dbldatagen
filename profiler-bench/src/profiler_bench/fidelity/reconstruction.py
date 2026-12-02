@@ -227,14 +227,16 @@ def _score_table(
         lambda: _repetition_scores(real_df, synth_full, truth, foreign_keys),
     )
     columns = [
-        column.model_copy(
-            update={
-                "metrics": {**column.metrics, "repetition": repetition[column.path][0]},
-                "raw": {**column.raw, "repetition_tvd": repetition[column.path][1]},
-            }
+        (
+            column.model_copy(
+                update={
+                    "metrics": {**column.metrics, "repetition": repetition[column.path][0]},
+                    "raw": {**column.raw, "repetition_tvd": repetition[column.path][1]},
+                }
+            )
+            if column.path in repetition
+            else column
         )
-        if column.path in repetition
-        else column
         for column in columns
     ]
     row_frame_kinds = {leaf.path: kinds[leaf.path] for leaf in real_leaves if leaf.frame == ROW_FRAME}
