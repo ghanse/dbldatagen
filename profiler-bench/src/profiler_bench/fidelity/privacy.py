@@ -1083,7 +1083,7 @@ _FIELD_CHOICES: dict[tuple[frozenset[str], str], frozenset[str]] = {
     if (choices := _choices(info.annotation))
 }
 
-_SUBSTITUTION_DOMAIN_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}")
+_OPAQUE_SUBSTITUTION_DOMAIN_RE = re.compile(r"domain_\d+")
 _SUBSTITUTION_NORMALIZATIONS = frozenset({"exact", "nfc_casefold_whitespace"})
 
 
@@ -1101,7 +1101,6 @@ def _substitution_domain_paths(dump: object, source_types: Mapping[tuple[str, st
         normalization = domain.get("normalization")
         if (
             not isinstance(name, str)
-            or _SUBSTITUTION_DOMAIN_NAME_RE.fullmatch(name) is None
             or not isinstance(columns, list)
             or not columns
             or not all(isinstance(column, str) for column in columns)
@@ -1117,8 +1116,10 @@ def _substitution_domain_paths(dump: object, source_types: Mapping[tuple[str, st
         if not all(resolved):
             continue
         base = f"$.substitution_domains[{index}]"
-        found.update({f"{base}.name", f"{base}.serialization_version"})
+        found.add(f"{base}.serialization_version")
         found.update(f"{base}.columns[{column_index}]" for column_index in range(len(columns)))
+        if name in columns or _OPAQUE_SUBSTITUTION_DOMAIN_RE.fullmatch(name) is not None:
+            found.add(f"{base}.name")
         if normalization is not None:
             found.add(f"{base}.normalization")
     return frozenset(found)

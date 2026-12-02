@@ -1090,6 +1090,8 @@ class Profile(_SpecModel):
             unknown = sorted(set(domain.columns) - valid_paths)
             if unknown:
                 raise ValueError(f"substitution domain refers to unknown columns {unknown}")
+            if domain.name not in domain.columns and re.fullmatch(r"domain_\d+", domain.name) is None:
+                raise ValueError("substitution domain name must be a member path or an opaque 'domain_<n>' label")
             overlap = sorted(set(domain.columns) & domain_columns)
             if overlap:
                 raise ValueError(f"columns belong to multiple substitution domains: {overlap}")

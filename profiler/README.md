@@ -278,11 +278,13 @@ Substitution uses HMAC-SHA256 domains. Relationship-linked columns share a domai
 nulls and empty strings are unchanged. Email domains are replaced by default because they may identify a group.
 Discovered foreign keys are recorded in the profile's canonical `substitution_domains` list. A producer may also
 declare a domain for semantically equivalent identifier paths, including nested and otherwise unrelated cross-table
-paths. Domain names and sorted fully-qualified paths are stable mapping inputs:
+paths. Domain names are either a member path (producers use the lexicographically first member) or an opaque
+`domain_<n>` label. Names supplied through `SubstitutionOptions.domains` group columns but are not published or used
+as HMAC input; substitution derives the member-path name. Sorted paths and the derived name are stable inputs:
 
 ```json
 "substitution_domains": [{
-  "name": "customer-email",
+  "name": "customers.contact.email",
   "columns": ["customers.contact.email", "customers.email", "orders.email"],
   "serialization_version": "v1"
 }]

@@ -787,12 +787,18 @@ def _domains(profile: Profile, options: SubstitutionOptions) -> dict[str, str]: 
             )
         for reference in profile_domain.columns:
             explicit[reference] = profile_domain.name
+    option_groups: dict[str, list[str]] = {}
     for name, value in options.domains.items():
         if isinstance(value, str):
-            explicit[name] = value
+            option_groups.setdefault(value, []).append(name)
         else:
-            for reference in value:
-                explicit[reference] = name
+            option_groups.setdefault(name, []).extend(value)
+    for members in option_groups.values():
+        if not members:
+            continue
+        canonical_label = min(members)
+        for reference in members:
+            explicit[reference] = canonical_label
     groups: dict[str, list[str]] = {}
     for reference, domain_label in explicit.items():
         if reference not in references:

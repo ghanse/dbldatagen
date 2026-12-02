@@ -284,10 +284,12 @@ def test_nested_array_struct_email_is_detected_substituted_and_domain_consistent
     assert contacts.children[0].children[0].semantic is not None
     assert contacts.children[0].children[0].semantic.pii_class.value == "email"
     options = SubstitutionOptions(domains={"email-domain": ["t.contacts.element.email", "t.backup_email"]})
-    row = substitute({"t": frame}, profile, key=b"nested-email-key", options=options).tables["t"].first()
+    result = substitute({"t": frame}, profile, key=b"nested-email-key", options=options)
+    row = result.tables["t"].first()
     assert row is not None
     assert row.contacts[0].email == row.backup_email
     assert row.contacts[0].email != "alice@example.com"
+    assert {item["domain"] for item in result.report["columns"]} == {"t.backup_email"}
 
 
 def test_nested_map_phone_value_is_detected_and_substituted(spark: SparkSession) -> None:
@@ -459,7 +461,9 @@ def test_nested_and_top_level_values_use_same_resolved_mapping_after_rehash(spar
     candidates = [f"a{index}@example.com" for index in range(10)]
     by_surrogate: dict[str, list[str]] = {}
     for value in candidates:
-        surrogate = _mapping_surrogate(PiiClass.EMAIL, value, "shared-email", b"nested-rehash-key", options, 0)
+        surrogate = _mapping_surrogate(
+            PiiClass.EMAIL, value, "t.contacts.element.email", b"nested-rehash-key", options, 0
+        )
         by_surrogate.setdefault(surrogate, []).append(value)
     first, second = next(values[:2] for values in by_surrogate.values() if len(values) >= 2)
     frame = spark.createDataFrame(
@@ -1237,7 +1241,7 @@ def test_profile_domain_shares_mapping_across_top_level_nested_and_tables(spark:
         update={
             "substitution_domains": [
                 SubstitutionDomain(
-                    name="person-email",
+                    name="orders.email",
                     columns=["orders.email", "people.contact.email", "people.email"],
                 )
             ]
