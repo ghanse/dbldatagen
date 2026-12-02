@@ -1253,7 +1253,7 @@ def _check_column_privacy(
     stats = column.numeric or column.temporal
     histogram = column.numeric.histogram if column.numeric else None
     if policy.extremes == ValueTreatment.SUPPRESSED and stats is not None:
-        _check_suppressed_extremes(column.name, stats, histogram)
+        _check_suppressed_extremes(column.name, stats, histogram, numeric_top_values)
     if (string.top_values or numeric_top_values) and policy.enumerations == ValueTreatment.SUPPRESSED:
         raise ValueError(f"column {column.name!r}: top_values present but privacy.enumerations is suppressed")
     if value_count is None:
@@ -1298,8 +1298,16 @@ def _check_quantile_intervals(name: str, published: list[float], non_null_rows: 
         raise ValueError(f"column {name!r}: quantile intervals cover fewer than {k} rows: {narrow}")
 
 
-def _check_suppressed_extremes(name: str, stats: NumericStats | TemporalStats, histogram: Histogram | None) -> None:
-    """Rejects min/max, q=0/1, and exact histogram outer edges under extremes=suppressed."""
+def _check_suppressed_extremes(
+    name: str,
+    stats: NumericStats | TemporalStats,
+    histogram: Histogram | None,
+    top_values: list[NumericValueFrequency] | None,
+) -> None:
+    """Rejects published extrema, including extrema repeated as numeric top values."""
+    extrema = {str(value) for value in (stats.min, stats.max) if value is not None}
+    if any(str(item.value) in extrema for item in top_values or []):
+        raise ValueError(f"column {name!r}: numeric top_values contain a suppressed min/max")
     if stats.min is not None or stats.max is not None:
         raise ValueError(f"column {name!r}: min/max present but privacy.extremes is suppressed")
     if any(q.q in (0.0, 1.0) for q in stats.quantiles or []):

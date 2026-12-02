@@ -148,6 +148,41 @@ def test_numeric_top_values_preserve_residual_distinct_count(spark: SparkSession
     assert "distinct_count" in result.report.columns["t.x"].used
 
 
+def test_numeric_top_values_remove_atoms_from_histogram_residual(spark: SparkSession) -> None:
+    stats = NumericStats(
+        histogram=Histogram(edges=[0, 10, 20], counts=[6_000, 4_000]),
+        top_values=[NumericValueFrequency(value=5, frequency=0.2)],
+    )
+    request = profile(TableProfile(name="t", row_count=10_000, columns=[column("x", LogicalType.INT32, numeric=stats)]))
+
+    values = [row.x for row in sample(request, spark, seed=37).tables["t"].collect()]
+    residual = [value for value in values if value != 5]
+
+    assert values.count(5) == 2_000
+    assert 5 not in residual
+    assert sum(value >= 10 for value in residual) / len(residual) == pytest.approx(0.5, abs=0.02)
+
+
+def test_numeric_top_values_remove_plateau_from_quantile_residual(spark: SparkSession) -> None:
+    stats = NumericStats(
+        quantiles=[
+            Quantile(q=0, value=0),
+            Quantile(q=0.4, value=0),
+            Quantile(q=0.7, value=10),
+            Quantile(q=1, value=20),
+        ],
+        top_values=[NumericValueFrequency(value=0, frequency=0.4)],
+    )
+    request = profile(TableProfile(name="t", row_count=10_000, columns=[column("x", LogicalType.INT32, numeric=stats)]))
+
+    values = [row.x for row in sample(request, spark, seed=41).tables["t"].collect()]
+    residual = [value for value in values if value != 0]
+
+    assert values.count(0) == 4_000
+    assert 0 not in residual
+    assert np.quantile(residual, [0.25, 0.5, 0.75]).tolist() == pytest.approx([5, 10, 15], abs=1)
+
+
 @pytest.mark.parametrize(
     ("kind", "expected"),
     [
