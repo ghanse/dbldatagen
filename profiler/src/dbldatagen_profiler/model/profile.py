@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.6.0"
+SPEC_VERSION = "0.7.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -1072,6 +1072,33 @@ class SourceInfo(_SpecModel):
     sampling: SamplingInfo | None = None
 
 
+class SubstitutionDomain(_SpecModel):
+    """Canonical group of fully-qualified paths that share keyed PII surrogates.
+
+    ``serialization_version`` identifies the canonical HMAC-input encoding. Domain
+    names and paths are part of the mapping contract and therefore must be stable.
+    """
+
+    name: str = Field(min_length=1)
+    columns: list[str] = Field(min_length=1)
+    serialization_version: Literal["v1"] = "v1"
+
+    @model_validator(mode="after")
+    def _check_canonical_columns(self) -> SubstitutionDomain:
+        if self.columns != sorted(set(self.columns)):
+            raise ValueError("SubstitutionDomain.columns must be unique and sorted")
+        return self
+
+
+def _column_paths(columns: list[ColumnProfile], prefix: str = "") -> Iterator[str]:
+    """Yields canonical dotted paths for profile columns, including nested leaves."""
+    for column in columns:
+        path = f"{prefix}.{column.name}" if prefix else column.name
+        yield path
+        if column.children:
+            yield from _column_paths(column.children, path)
+
+
 class Profile(_SpecModel):
     """Profile of one or more tables and the relationships between them.
 
@@ -1084,6 +1111,7 @@ class Profile(_SpecModel):
         source: Optional metadata about the profiled source.
         tables: Table profiles.
         relationships: Optional foreign key relationships between tables.
+        substitution_domains: Canonical path groups that share keyed PII surrogates.
     """
 
     spec_version: str = Field(pattern=rf"^{SUPPORTED_MAJOR_VERSION}\.\d+\.\d+$")
@@ -1093,6 +1121,7 @@ class Profile(_SpecModel):
     source: SourceInfo | None = None
     tables: list[TableProfile] = Field(min_length=1)
     relationships: list[Relationship] | None = None
+    substitution_domains: list[SubstitutionDomain] | None = None
 
     @model_validator(mode="after")
     def _check_relationship_refs(self) -> Profile:
@@ -1109,6 +1138,25 @@ class Profile(_SpecModel):
                     raise ValueError(f"relationship refers to unknown columns {unknown} in table {table!r}")
             if rel.conditioning is not None:
                 self._check_conditioning(rel, tables)
+        domain_names: set[str] = set()
+        domain_columns: set[str] = set()
+        domains = self.substitution_domains or []
+        if domains != sorted(domains, key=lambda domain: domain.name):
+            raise ValueError("Profile.substitution_domains must be sorted by name")
+        valid_paths = {f"{table.name}.{path}" for table in self.tables for path in _column_paths(table.columns)}
+        for domain in domains:
+            if domain.name in domain_names:
+                raise ValueError(f"duplicate substitution domain name {domain.name!r}")
+            domain_names.add(domain.name)
+            unknown = sorted(set(domain.columns) - valid_paths)
+            if unknown:
+                raise ValueError(f"substitution domain refers to unknown columns {unknown}")
+            if domain.name not in domain.columns and re.fullmatch(r"domain_\d+", domain.name) is None:
+                raise ValueError("substitution domain name must be a member path or an opaque 'domain_<n>' label")
+            overlap = sorted(set(domain.columns) & domain_columns)
+            if overlap:
+                raise ValueError(f"columns belong to multiple substitution domains: {overlap}")
+            domain_columns.update(domain.columns)
         return self
 
     def _check_conditioning(self, rel: Relationship, tables: dict[str, TableProfile]) -> None:

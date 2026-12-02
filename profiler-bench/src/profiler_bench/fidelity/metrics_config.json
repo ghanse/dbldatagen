@@ -1,5 +1,5 @@
 {
-  "version": "2.5.0",
+  "version": "2.6.0",
   "sampling": {
     "max_rows": 20000,
     "discriminator_rows": 4000,

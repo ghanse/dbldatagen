@@ -289,6 +289,31 @@ dbldatagen-profile pii substitute --table customers=customers.parquet \
 
 Substitution uses HMAC-SHA256 domains. Relationship-linked columns share a domain, preserving equality and joins;
 nulls and empty strings are unchanged. Email domains are replaced by default because they may identify a group.
+Discovered foreign keys are recorded in the profile's canonical `substitution_domains` list. A producer may also
+declare a domain for semantically equivalent identifier paths, including nested and otherwise unrelated cross-table
+paths. Domain names are either a member path (producers use the lexicographically first member) or an opaque
+`domain_<n>` label. Names supplied through `SubstitutionOptions.domains` group columns but are not published or used
+as HMAC input; substitution derives the member-path name. Sorted paths and the derived name are stable inputs:
+
+```json
+"substitution_domains": [{
+  "name": "customers.contact.email",
+  "columns": ["customers.contact.email", "customers.email", "orders.email"],
+  "serialization_version": "v1"
+}]
+```
+
+The default equality policy is `exact`: Unicode spelling, case, leading/trailing whitespace, and repeated whitespace
+are significant, matching earlier releases byte-for-byte. Opt in with
+`--normalization nfc_casefold_whitespace` to apply Unicode NFC, Unicode case-folding, trim, and whitespace collapse.
+Because that can merge distinct source values, substitution fails by default and reports the domain and collision
+count. `--normalization-collisions report` explicitly accepts the merge and records
+`normalization_collisions` in the value-free report. Use that mode only when those spellings represent one identity.
+
+HMAC input serialization is versioned as `v1`: UTF-8 bytes of
+`domain + U+001F + normalized-value + U+001F + decimal-retry-counter`. The version is recorded on every domain and
+in the substitution report. Fixed golden vectors protect this contract across Python and Spark upgrades. Changing
+the key, domain name, normalization policy, serialization version, or value intentionally changes the mapping.
 
 The default PII policy substitutes every sensitivity, including quasi-identifiers. Postal codes, cities, and other
 categorical quasi-identifiers receive keyed surrogates that preserve equality, frequencies, distinct counts, and

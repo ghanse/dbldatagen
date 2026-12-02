@@ -589,6 +589,53 @@ def test_baseline_profiles_of_every_xs_dataset_pass_closed_strings(spark: SparkS
         assert privacy._unexpected_profile_strings(profile, real) == {}, name
 
 
+@pytest.mark.parametrize("name", ["customers.email", "domain_3"])
+def test_valid_substitution_domains_pass_closed_strings(
+    real: dict[str, DataFrame], profile: Profile, name: str
+) -> None:
+    data = profile.model_dump(mode="json")
+    data["substitution_domains"] = [
+        {
+            "name": name,
+            "columns": ["customers.email"],
+            "serialization_version": "v1",
+        }
+    ]
+    with_domain = Profile.model_validate(data)
+    assert privacy._unexpected_profile_strings(with_domain, real) == {}
+
+
+@pytest.mark.parametrize(
+    ("name", "columns", "suffix"),
+    [
+        ("customers.email", ["customers.email.alice@example.com"], ".columns[0]"),
+    ],
+)
+def test_value_bearing_substitution_domain_fails_closed_strings(
+    real: dict[str, DataFrame], profile: Profile, name: str, columns: list[str], suffix: str
+) -> None:
+    data = profile.model_dump(mode="json")
+    data["substitution_domains"] = [{"name": name, "columns": columns, "serialization_version": "v1"}]
+    unexpected = privacy._unexpected_profile_strings(profile, real, data=data)
+    assert unexpected["unexpected_profile_string"] >= 1.0
+    assert any(key.endswith(suffix) for key in unexpected if key.startswith("unexpected_profile_string:"))
+
+
+def test_real_value_substitution_domain_name_fails_closed_strings(real: dict[str, DataFrame], profile: Profile) -> None:
+    row = real["products"].select("sku").first()
+    assert row is not None
+    real_name = row[0]
+    data = profile.model_dump(mode="json")
+    data["substitution_domains"] = [{"name": real_name, "columns": ["customers.email"], "serialization_version": "v1"}]
+    unexpected = privacy._unexpected_profile_strings(profile, real, data=data)
+    assert any(
+        key.endswith(".substitution_domains[0].name")
+        for key in unexpected
+        if key.startswith("unexpected_profile_string:")
+    )
+    assert "$.substitution_domains[0].name" not in privacy._structural_paths(data, real)
+
+
 def test_partial_row_copying_is_detected(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
     synth = _independent(spark)
     copied = ["email", "signup_date", "country"]
