@@ -1448,7 +1448,7 @@ def _domain_factor(factor: str, domain: str | None) -> bool:
     if domain is None:
         return False
     literal = factor.replace("\\", "")
-    return literal == domain or literal == f"@{domain}"
+    return literal in (domain, f"@{domain}")
 
 
 def _pattern_paths_from_dump(dump: object) -> dict[tuple[str, str, int], str]:
