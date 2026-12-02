@@ -89,6 +89,12 @@ literals, classes, `\d`/`\w`/`\s` and their negations, `.`, and `{m}`/`{m,n}` qu
 `string.top_values`, those values are not counted, so pattern coverage describes only the remainder they do not cover;
 on key and foreign-key columns whose top values are suppressed, patterns are dropped too.
 
+Email-like values (exactly one `@` and a domain of ASCII letters, digits, dots, and hyphens) also have their domain
+counted, in the same aggregate and with the same 4096 bound. Each exact domain shared by at least `min_value_count`
+rows gets its own pattern, with the local part as classes and the domain as a literal (`[a-z]{4,8}@example\.com`);
+rows with rarer domains keep the class-only domain shape. This is the one literal allowed on direct identifiers. It is
+skipped on columns covered by a PII policy rule.
+
 ### Streaming
 
 `dbldatagen_profiler.engines.streaming` profiles data as it arrives. Each micro-batch is reduced to a mergeable

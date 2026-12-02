@@ -716,7 +716,8 @@ def _with_string_patterns(
     Without PII detection (`semantics` is None) no column is known to be non-sensitive, so every pattern is
     literal-free. Semantics and PII policy rules are keyed by dotted path, which is ambiguous when a field name
     contains a dot, so such columns are literal-free too. Columns known to be sensitive or covered by a PII policy rule
-    get no short-code patterns below `patterns.MIN_LANGUAGE`.
+    get no short-code patterns below `patterns.MIN_LANGUAGE`, and columns covered by a PII policy rule get no literal
+    email domains.
     """
     k = privacy.min_value_count
     found: dict[tuple[str, ...], list[Pattern]] = {}
@@ -725,7 +726,8 @@ def _with_string_patterns(
         excluded = patterns.top_value_counts(column, row_count)
         shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded)
         dotted = ".".join(path)
-        protected = _literal_free(f"{table}.{dotted}", (semantics or {}).get(dotted), pii_policy)
+        semantic = (semantics or {}).get(dotted)
+        protected = _literal_free(f"{table}.{dotted}", semantic, pii_policy)
         literal_free = semantics is None or any("." in name for name in path) or protected
         emitted = patterns.patterns_for(
             shapes,
@@ -733,6 +735,7 @@ def _with_string_patterns(
             k,
             literal_free=literal_free,
             short_codes=not protected,
+            domains=not _policy_covered(f"{table}.{dotted}", semantic, pii_policy),
         )
         if emitted:
             found[path] = emitted
@@ -743,6 +746,11 @@ def _literal_free(reference: str, semantic: Semantic | None, pii_policy: PiiPoli
     """Returns whether a column's patterns must be literal-free: it is sensitive or any PII policy rule covers it."""
     if semantic is not None and semantic.sensitivity.value in _LITERAL_FREE:
         return True
+    return _policy_covered(reference, semantic, pii_policy)
+
+
+def _policy_covered(reference: str, semantic: Semantic | None, pii_policy: PiiPolicy | None) -> bool:
+    """Returns whether a PII policy rule other than keep covers a column, or the policy names it."""
     if pii_policy is None:
         return False
     if reference in pii_policy.columns:

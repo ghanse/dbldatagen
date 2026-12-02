@@ -21,6 +21,11 @@ literals: letters and digits are always classes, structural punctuation (`@ . - 
 because it is formatting rather than data, other punctuation becomes `[^\\w\\s]`, other whitespace becomes `\\s`, and
 other non-ASCII characters become `.`. On other columns, literal characters are kept only as whole runs of a shape, so
 every literal occurs in at least `k` rows.
+
+Email-like values (exactly one `@` and a domain of ASCII letters, digits, dots, and hyphens) are also counted by domain
+and fine shape (`DOMAIN`). Rows whose exact domain occurs in at least `k` rows get one pattern per domain, with the
+local part as classes and the domain as a literal (`[a-z]{4,8}@example\\.com`), unless a PII policy rule covers the
+column; the other rows keep class-only domain shapes.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ SHAPE_KEYS = 4096
 FINE = 0
 COARSE = 1
 SHORT = 2
+DOMAIN = 3
 
 _UPPER, _LOWER, _DIGIT, _ALNUM = "A", "a", "9", "x"
 _CLASS_SIZES = {_UPPER: 26, _LOWER: 26, _DIGIT: 10, _ALNUM: 10}
@@ -64,6 +70,7 @@ _SIGNATURES = {
     SHORT: (_LETTERS_AND_DIGITS, _UPPER * 26 + _LOWER * 26 + _DIGIT * 10),
 }
 _TRANSLATIONS = {level: str.maketrans(source, target) for level, (source, target) in _SIGNATURES.items()}
+_DOMAIN_RE = re.compile(r"[A-Za-z0-9.-]+")
 _SIZE_LOGS = {_UPPER: math.log10(26), _LOWER: math.log10(26), _DIGIT: 1.0, _ALNUM: 1.0}
 
 
@@ -78,6 +85,7 @@ class Shape:
         high: Longest run at each position.
         count: Rows with this shape.
         flags: Character classes seen in the shape's rows, used to size the coarse alphanumeric class.
+        domain: Literal email domain after the shape's runs (which then describe only the local part), or empty.
     """
 
     level: int
@@ -86,6 +94,22 @@ class Shape:
     high: tuple[int, ...]
     count: int
     flags: frozenset[str] = frozenset()
+    domain: str = ""
+
+    def without_domain(self) -> Shape:
+        """Returns the fine shape of the whole value, with `@` and the domain as runs."""
+        if not self.domain:
+            return self
+        runs = [match.group(0) for match in _RUNS.finditer(self.domain.translate(_TRANSLATIONS[FINE]))]
+        lengths = (1, *(len(run) for run in runs))
+        return Shape(
+            level=self.level,
+            tokens=self.tokens + "@" + "".join(run[0] for run in runs),
+            low=self.low + lengths,
+            high=self.high + lengths,
+            count=self.count,
+            flags=self.flags,
+        )
 
 
 def string_paths(schema: T.StructType) -> list[tuple[tuple[str, ...], Column]]:
@@ -109,12 +133,13 @@ def shape_aggregates(expr: Column, index: int, k: int) -> list[Column]:
     """Returns aggregates that count the shape keys of one string expression, for folding into a table aggregate.
 
     Each level yields a bounded `approx_top_k` of its shape keys (`s{index}_{level}`) and the number of keyed rows
-    (`s{index}_{level}_n`); the `SHORT` level counts the values of small-language short-code shapes instead. The counts are exact only when they sum to the keyed rows; see `shapes_from_counts`.
+    (`s{index}_{level}_n`); the `SHORT` level counts the values of small-language short-code shapes instead, and the
+    `DOMAIN` level counts email domains with the value's fine shape key. The counts are exact only when they sum to the keyed rows; see `shapes_from_counts`.
     """
     value = expr.cast("string")
     return [
         aggregate
-        for level in (FINE, COARSE, SHORT)
+        for level in (FINE, COARSE, SHORT, DOMAIN)
         for aggregate in (
             F.call_function("approx_top_k", _key(value, level, k), F.lit(SHAPE_KEYS), F.lit(SHAPE_KEYS)).alias(
                 f"s{index}_{level}"
@@ -132,7 +157,7 @@ def collect_shape_counts(df: DataFrame, exprs: Sequence[Column], k: int) -> dict
     """
     result: dict[str, object] = {}
     for index in range(len(exprs)):
-        for level in (FINE, COARSE, SHORT):
+        for level in (FINE, COARSE, SHORT, DOMAIN):
             result[f"s{index}_{level}"] = []
             result[f"s{index}_{level}_n"] = 0
     if not exprs:
@@ -140,7 +165,7 @@ def collect_shape_counts(df: DataFrame, exprs: Sequence[Column], k: int) -> dict
     entries = [
         F.struct(F.lit(index).alias("c"), F.lit(level).alias("l"), _key(expr.cast("string"), level, k).alias("key"))
         for index, expr in enumerate(exprs)
-        for level in (FINE, COARSE, SHORT)
+        for level in (FINE, COARSE, SHORT, DOMAIN)
     ]
     window = Window.partitionBy("c", "l")
     rows = (
@@ -170,7 +195,8 @@ def shapes_from_counts(
     A level is skipped when its counts are not exact (they do not sum to the keyed rows) or an excluded value's
     count is not found under its key, so no shape is built from approximate counts. Fine short-code keys below the
     language threshold are dropped unless the `SHORT` value counts are exact and every value of their shape has `k`
-    rows.
+    rows. When the `DOMAIN` counts are exact, the rows of domains with at least `k` rows move out of both levels into
+    per-domain shapes.
 
     Args:
         values: Aggregate results holding the expression's shape-key counts.
@@ -179,13 +205,54 @@ def shapes_from_counts(
         excluded: Values and their exact counts to leave out, such as the column's emitted top values.
 
     Returns:
-        At most `4 * MAX_PATTERNS` shapes per level with at least `k` rows, by count and then tokens.
+        At most `4 * MAX_PATTERNS` shapes per level with at least `k` rows, by count and then tokens, then the
+        per-domain shapes.
     """
-    counts = {level: _level_counts(values, index, level, k, excluded) for level in (FINE, COARSE, SHORT)}
+    counts = {level: _level_counts(values, index, level, k, excluded) for level in (FINE, COARSE, SHORT, DOMAIN)}
     fine = counts[FINE]
+    domains: list[Shape] = []
     if fine is not None:
-        counts[FINE] = _without_rare_short_codes(fine, counts[SHORT], k)
-    return [shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k)]
+        fine = _without_rare_short_codes(fine, counts[SHORT], k)
+        domains = _domain_shapes(fine, counts[COARSE], counts[DOMAIN] or {}, k)
+        counts[FINE] = fine
+    return [shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k)] + domains
+
+
+def _domain_shapes(
+    fine: dict[str, int], coarse: dict[str, int] | None, domains: Mapping[str, int], k: int
+) -> list[Shape]:
+    """Moves the rows of domains with at least `k` rows out of the level counts into per-domain local-part shapes."""
+    totals: dict[str, int] = {}
+    for key, count in domains.items():
+        domain = key.split("@", 1)[0]
+        totals[domain] = totals.get(domain, 0) + count
+    merged: dict[tuple[str, str], tuple[int, list[int], list[int]]] = {}
+    for key, count in sorted(domains.items()):
+        domain, flags, full = key.split("@", 2)
+        coarse_key = _coarse_key(full, flags, k) if coarse is not None else None
+        if count <= 0 or totals[domain] < k or fine.get(full, 0) < count:
+            continue
+        if coarse is not None and coarse_key is not None:
+            if coarse.get(coarse_key, 0) < count:
+                continue
+            coarse[coarse_key] -= count
+        fine[full] -= count
+        lengths_text, _, tokens = full.split(";", 2)
+        cut = tokens.index("@")
+        local, lengths = tokens[:cut], [int(n) for n in lengths_text.split(",")[:cut]]
+        if (domain, local) in merged:
+            total, low, high = merged[(domain, local)]
+            merged[(domain, local)] = (
+                total + count,
+                [min(a, b) for a, b in zip(low, lengths, strict=True)],
+                [max(a, b) for a, b in zip(high, lengths, strict=True)],
+            )
+        else:
+            merged[(domain, local)] = (count, lengths, lengths)
+    return [
+        Shape(level=FINE, tokens=local, low=tuple(low), high=tuple(high), count=total, domain=domain)
+        for (domain, local), (total, low, high) in merged.items()
+    ]
 
 
 def _level_counts(
@@ -223,6 +290,22 @@ def _without_rare_short_codes(fine: dict[str, int], short: dict[str, int] | None
     }
 
 
+def _coarse_key(fine: str, flags: str, k: int) -> str | None:
+    """Returns the coarse key of a value from its fine key and coarse flags, or None when the coarse level skips it."""
+    lengths_text, _, tokens = fine.split(";", 2)
+    runs: list[tuple[str, int]] = []
+    for fine_token, length in zip(tokens, (int(n) for n in lengths_text.split(",")), strict=True):
+        token = _ALNUM if fine_token in _CLASS_TOKENS else fine_token
+        if runs and runs[-1][0] == _ALNUM == token:
+            runs[-1] = (token, runs[-1][1] + length)
+        else:
+            runs.append((token, length))
+    language = sum(length * _SIZE_LOGS.get(token, 0.0) for token, length in runs)
+    if len(runs) > MAX_RUNS or language < math.log10(max(k, MIN_LANGUAGE)):
+        return None
+    return ";".join([",".join(str(n) for _, n in runs), flags, "".join(t for t, _ in runs)])
+
+
 def _key_language(key: str) -> float:
     """Returns log10 of the language of a shape key: the product of its runs' class sizes."""
     lengths, _, tokens = key.split(";", 2)
@@ -235,8 +318,14 @@ def shape_key(value: str, level: int, k: int) -> str | None:
     """Returns the shape key that `shape_aggregates` counts for one value, or None when the value is not counted.
 
     At the `SHORT` level the key is the value itself, for values whose fine shape is a short code below the language
-    threshold.
+    threshold. At the `DOMAIN` level it is `domain@coarse flags@fine key`, for values with one `@` and an ASCII host-name
+    domain.
     """
+    if level == DOMAIN:
+        parts = value.split("@")
+        fine = shape_key(value, FINE, k) if len(parts) == 2 and _DOMAIN_RE.fullmatch(parts[1]) else None
+        flags = "".join("1" if re.search(pattern, value) else "0" for pattern in _FLAG_PATTERNS)
+        return None if fine is None else f"{parts[1]}@{flags}@{fine}"
     if len(value) > MAX_VALUE_LENGTH:
         return None
     runs = [match.group(0) for match in _RUNS.finditer(value.translate(_TRANSLATIONS[level]))]
@@ -265,8 +354,14 @@ def top_value_counts(column: ColumnProfile, row_count: int) -> list[tuple[str, i
 def _key(value: Column, level: int, k: int) -> Column:
     """Returns the shape key of a value at one level (`lengths;flags;tokens`), or null when it is not counted.
 
-    At the `SHORT` level the key is the value itself; see `shape_key`.
+    At the `SHORT` level the key is the value itself and at the `DOMAIN` level `domain@flags@fine key`; see
+    `shape_key`.
     """
+    if level == DOMAIN:
+        domain = F.substring_index(value, "@", -1)
+        email = (F.size(F.split(value, "@")) == 2) & domain.rlike("^[A-Za-z0-9.-]+$")
+        flags = F.concat(*(F.when(value.rlike(p), "1").otherwise("0") for p in _FLAG_PATTERNS))
+        return F.when(email, F.concat(domain, F.lit("@"), flags, F.lit("@"), _key(value, FINE, k)))
     source, target = _SIGNATURES[level]
     runs = F.regexp_extract_all(F.translate(value, source, target), F.lit(_RUNS.pattern), F.lit(0))
     language = F.aggregate(runs, F.lit(0.0), lambda acc, run: acc + F.length(run) * _size_log(run))
@@ -347,7 +442,13 @@ def _merge_keys(level: int, counts: Mapping[str, int], k: int) -> list[Shape]:
 
 
 def patterns_for(
-    shapes: Sequence[Shape], non_null: int, k: int, *, literal_free: bool, short_codes: bool = True
+    shapes: Sequence[Shape],
+    non_null: int,
+    k: int,
+    *,
+    literal_free: bool,
+    short_codes: bool = True,
+    domains: bool = True,
 ) -> list[Pattern] | None:
     """Returns up to `MAX_PATTERNS` privacy-safe patterns with coverage from the shapes of one column.
 
@@ -357,33 +458,31 @@ def patterns_for(
         k: Fewest rows a pattern must match.
         literal_free: Whether the column may not carry literal characters.
         short_codes: Whether patterns made only of digit and letter runs need only `k` strings in their language.
+        domains: Whether per-domain shapes may carry their literal domain; otherwise they rejoin the class-only
+            shapes, as do domain shapes whose pattern would cover fewer than `k` rows or have too small a language.
 
     Returns:
         Patterns ordered by coverage, or None when no shape qualifies.
     """
+
+    def qualifies(count: int, atoms: Sequence[tuple[str, int, int, int]]) -> bool:
+        return count >= k and _large(atoms, k, short_codes=short_codes)
+
     best: list[tuple[str, int]] = []
     for level in (FINE, COARSE):
-        merged: dict[tuple[str, ...], tuple[int, list[tuple[str, int, int, int]]]] = {}
-        for shape in (s for s in shapes if s.level == level):
-            atoms = _atoms(shape, literal_free=literal_free)
-            if atoms is None:
-                continue
-            key = tuple(a for a, _, _, _ in atoms)
-            if key in merged:
-                count, previous = merged[key]
-                atoms = [
-                    (a, size, min(lo, plo), max(hi, phi))
-                    for (a, size, lo, hi), (_, _, plo, phi) in zip(atoms, previous, strict=True)
-                ]
-                merged[key] = (count + shape.count, atoms)
-            else:
-                merged[key] = (shape.count, atoms)
+        level_shapes = [s if domains else s.without_domain() for s in shapes if s.level == level or s.domain]
+        merged = _merge_atoms(level_shapes, literal_free=literal_free)
+        failed = {
+            key for key, (count, atoms) in merged.items() if key[-1].startswith("@") and not qualifies(count, atoms)
+        }
+        if failed:
+            level_shapes = [
+                s.without_domain() if s.domain and _atom_key(s, literal_free=literal_free) in failed else s
+                for s in level_shapes
+            ]
+            merged = _merge_atoms(level_shapes, literal_free=literal_free)
         candidates = sorted(
-            (
-                (_serialize(atoms), count)
-                for count, atoms in merged.values()
-                if count >= k and _large(atoms, k, short_codes=short_codes)
-            ),
+            ((_serialize(atoms), count) for count, atoms in merged.values() if qualifies(count, atoms)),
             key=lambda item: (-item[1], item[0]),
         )[:MAX_PATTERNS]
         if sum(c for _, c in candidates) > sum(c for _, c in best):
@@ -391,6 +490,33 @@ def patterns_for(
     if not best or non_null <= 0:
         return None
     return [Pattern(regex=regex, coverage=count / non_null) for regex, count in best]
+
+
+def _merge_atoms(
+    shapes: Sequence[Shape], *, literal_free: bool
+) -> dict[tuple[str, ...], tuple[int, list[tuple[str, int, int, int]]]]:
+    """Merges shapes that map to the same atoms, summing counts and widening run lengths."""
+    merged: dict[tuple[str, ...], tuple[int, list[tuple[str, int, int, int]]]] = {}
+    for shape in shapes:
+        atoms = _atoms(shape, literal_free=literal_free)
+        if atoms is None:
+            continue
+        key = tuple(a for a, _, _, _ in atoms)
+        if key in merged:
+            count, previous = merged[key]
+            atoms = [
+                (a, size, min(lo, plo), max(hi, phi))
+                for (a, size, lo, hi), (_, _, plo, phi) in zip(atoms, previous, strict=True)
+            ]
+            merged[key] = (count + shape.count, atoms)
+        else:
+            merged[key] = (shape.count, atoms)
+    return merged
+
+
+def _atom_key(shape: Shape, *, literal_free: bool) -> tuple[str, ...] | None:
+    atoms = _atoms(shape, literal_free=literal_free)
+    return None if atoms is None else tuple(a for a, _, _, _ in atoms)
 
 
 def with_patterns(columns: Sequence[ColumnProfile], found: dict[tuple[str, ...], list[Pattern]]) -> list[ColumnProfile]:
@@ -435,6 +561,8 @@ def _atoms(shape: Shape, *, literal_free: bool) -> list[tuple[str, int, int, int
             atoms[-1] = (text, size, plo + low, phi + high)
         else:
             atoms.append((text, size, low, high))
+    if shape.domain:
+        atoms.append(("@" + "".join(f"\\{c}" if c in _ESCAPED else c for c in shape.domain), 1, 1, 1))
     return atoms
 
 

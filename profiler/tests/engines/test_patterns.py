@@ -9,7 +9,7 @@ from pyspark.sql import types as T
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import patterns
 from dbldatagen_profiler.engines.spark.engine import profile_dataframe
-from dbldatagen_profiler.engines.spark.patterns import COARSE, FINE, MAX_PATTERNS, SHORT, Shape, patterns_for
+from dbldatagen_profiler.engines.spark.patterns import COARSE, DOMAIN, FINE, MAX_PATTERNS, SHORT, Shape, patterns_for
 from dbldatagen_profiler.model import Pattern, PrivacyPolicy, Profile, dump_profile
 from dbldatagen_profiler.model.profile import _is_generalized_pattern
 from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
@@ -218,8 +218,8 @@ def test_detected_identifiers_get_literal_free_patterns(spark: SparkSession) -> 
 
     assert emitted
     assert all(_is_generalized_pattern(p.regex) and DIALECT.fullmatch(p.regex) for p in emitted)
-    assert any("@" in p.regex and "\\." in p.regex for p in emitted)
-    assert all("user" not in p.regex and "example" not in p.regex for p in emitted)
+    assert [p.regex for p in emitted] == [r"[a-z]{4}\d{3}\.[a-z]{4}@example\.com"]
+    assert all("user" not in p.regex and "name" not in p.regex for p in emitted)
 
 
 @pytest.mark.spark
@@ -371,6 +371,104 @@ def test_rare_short_codes_fall_back_to_large_shapes(spark: SparkSession) -> None
     assert [p.regex for p in _strings(profile, "postal_code")] == [r"\d{5}-\d{4}"]
 
 
+def _email_counts(values: dict[str, int]) -> dict[str, object]:
+    fine: dict[str, int] = {}
+    coarse: dict[str, int] = {}
+    domain: dict[str, int] = {}
+    for value, count in values.items():
+        fine_key, domain_key = patterns.shape_key(value, FINE, 10), patterns.shape_key(value, DOMAIN, 10)
+        coarse_key = patterns.shape_key(value, COARSE, 10)
+        assert fine_key is not None and domain_key is not None and coarse_key is not None
+        fine[fine_key] = fine.get(fine_key, 0) + count
+        coarse[coarse_key] = coarse.get(coarse_key, 0) + count
+        domain[domain_key] = domain.get(domain_key, 0) + count
+    return {
+        "s0_0": [{"item": key, "count": count} for key, count in fine.items()],
+        "s0_0_n": sum(fine.values()),
+        "s0_1": [{"item": key, "count": count} for key, count in coarse.items()],
+        "s0_1_n": sum(coarse.values()),
+        "s0_3": [{"item": key, "count": count} for key, count in domain.items()],
+        "s0_3_n": sum(domain.values()),
+    }
+
+
+def test_coarse_keys_derive_from_fine_keys_and_flags() -> None:
+    for value in ("first.last42@example.com", "ABCdef-12@mail.test", "x_9Y@a-b.io"):
+        fine, coarse = patterns.shape_key(value, FINE, 10), patterns.shape_key(value, COARSE, 10)
+        domain = patterns.shape_key(value, DOMAIN, 10)
+        assert fine is not None and domain is not None
+        assert patterns._coarse_key(fine, domain.split("@")[1], 10) == coarse
+
+
+def test_domain_keys_need_one_at_and_a_host_name() -> None:
+    assert patterns.shape_key("first.last42@example.com", DOMAIN, 10) == "example.com@10011@5,1,4,2,1,7,1,3;;a.a9@a.a"
+    assert patterns.shape_key("a@b@example.com", DOMAIN, 10) is None
+    assert patterns.shape_key("user@exa mple.com", DOMAIN, 10) is None
+    assert patterns.shape_key("ABC-1234", DOMAIN, 10) is None
+
+
+def test_k_safe_domains_get_literal_domain_patterns_and_the_rest_keep_classes() -> None:
+    counts = _email_counts(
+        {"anna.berg12@example.com": 40, "carl.dahl34@example.com": 20, "eva.ferm56@x.org": 6, "ida.jung78@y.org": 6}
+    )
+
+    shapes = patterns.shapes_from_counts(counts, 0, 10)
+    emitted = patterns_for(shapes, 72, 10, literal_free=True)
+
+    assert [(p.regex, p.coverage) for p in emitted or []] == [
+        (r"[a-z]{4}\.[a-z]{4}\d{2}@example\.com", 60 / 72),
+        (r"[a-z]{3}\.[a-z]{4}\d{2}@[a-z]\.[a-z]{3}", 12 / 72),
+    ]
+    assert all(_is_generalized_pattern(p.regex) for p in emitted or [])
+
+
+def test_rare_domains_are_never_published() -> None:
+    counts = _email_counts({"anna.berg12@example.com": 9, "carl.dahl34@example.org": 9})
+
+    shapes = patterns.shapes_from_counts(counts, 0, 10)
+    emitted = patterns_for(shapes, 18, 10, literal_free=True)
+
+    assert [p.regex for p in emitted or []] == [r"[a-z]{4}\.[a-z]{4}\d{2}@[a-z]{7}\.[a-z]{3}"]
+
+
+def test_inexact_domain_counts_keep_class_only_shapes() -> None:
+    counts = {**_email_counts({"anna.berg12@example.com": 40}), "s0_3_n": 41}
+
+    shapes = patterns.shapes_from_counts(counts, 0, 10)
+
+    assert [p.regex for p in patterns_for(shapes, 40, 10, literal_free=True) or []] == [
+        r"[a-z]{4}\.[a-z]{4}\d{2}@[a-z]{7}\.[a-z]{3}"
+    ]
+
+
+def test_domain_shapes_fall_back_to_classes_when_disabled_or_too_small() -> None:
+    domain = Shape(FINE, "a.a9", (4, 1, 4, 2), (4, 1, 4, 2), 30, domain="example.com")
+    small = Shape(FINE, "a.a9", (4, 1, 4, 2), (4, 1, 4, 2), 6, domain="mail.test")
+    rest = Shape(FINE, "a.a9@a.a", (4, 1, 4, 2, 1, 4, 1, 4), (4, 1, 4, 2, 1, 4, 1, 4), 5)
+
+    assert [p.regex for p in patterns_for([domain, small, rest], 41, 10, literal_free=True) or []] == [
+        r"[a-z]{4}\.[a-z]{4}\d{2}@example\.com",
+        r"[a-z]{4}\.[a-z]{4}\d{2}@[a-z]{4}\.[a-z]{4}",
+    ]
+    assert [p.regex for p in patterns_for([domain], 30, 10, literal_free=True, domains=False) or []] == [
+        r"[a-z]{4}\.[a-z]{4}\d{2}@[a-z]{7}\.[a-z]{3}"
+    ]
+
+
+@pytest.mark.spark
+def test_email_domains_are_literal_only_when_k_safe_and_not_policy_covered(spark: SparkSession) -> None:
+    rows = [(f"user{i:03d}.name@example.com",) for i in range(60)] + [(f"user{i:03d}.name@x{i}.org",) for i in range(5)]
+    df = spark.createDataFrame(rows, "email string")
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    profile = profile_dataframe("t", df, privacy=privacy)
+    policy = PiiPolicy(columns={"t.email": PiiRule(action=PiiAction.KEEP)})
+    covered = profile_dataframe("t", df, privacy=privacy, detect_pii=False, pii_policy=policy)
+
+    assert [p.regex for p in _strings(profile, "email")] == [r"[a-z]{4}\d{3}\.[a-z]{4}@example\.com"]
+    assert [p.regex for p in _strings(covered, "email")] == [r"[a-z]{4}\d{3}\.[a-z]{4}@[a-z]{7}\.[a-z]{3}"]
+
+
 @pytest.mark.spark
 def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
     values = [
@@ -387,9 +485,13 @@ def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
         "CA",
         "Ab1",
         "12-34",
+        "first.last42@example.com",
+        "a@b@example.com",
+        "user@exa mple.com",
+        "user@",
     ]
     df = spark.createDataFrame([(v,) for v in values], "v string")
-    levels = (FINE, COARSE, SHORT)
+    levels = (FINE, COARSE, SHORT, DOMAIN)
     keys = df.select(*(patterns._key(df["v"], level, 10).alias(f"l{level}") for level in levels)).collect()
 
     for value, row in zip(values, keys, strict=True):

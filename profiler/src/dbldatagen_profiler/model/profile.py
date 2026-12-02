@@ -1211,7 +1211,9 @@ def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy
         if column.literals() or string.top_values:
             raise ValueError(f"column {column.name!r}: direct identifiers and secrets cannot carry literal statistics")
         if string.patterns and any(not _is_generalized_pattern(pattern.regex) for pattern in string.patterns):
-            raise ValueError(f"column {column.name!r}: sensitive patterns must contain character classes only")
+            raise ValueError(
+                f"column {column.name!r}: sensitive patterns must contain character classes only, apart from an email domain"
+            )
     if column.semantic is not None and column.semantic.sensitivity == Sensitivity.FREE_TEXT and string.top_values:
         raise ValueError(f"column {column.name!r}: free text cannot carry top_values")
     stats = column.numeric or column.temporal
@@ -1267,6 +1269,11 @@ def _check_histogram_privacy(name: str, histogram: Histogram, non_null_rows: flo
 
 
 def _is_generalized_pattern(regex: str) -> bool:
-    """Returns whether a regex consists only of character classes and structural operators."""
+    """Returns whether a regex consists only of character classes and structural operators.
+
+    One literal email domain may end the regex after `@` (such as `@example\\.com`); the producer emits it only for a
+    domain shared by at least `min_value_count` rows, and the pattern's own coverage is checked against that count.
+    """
+    regex = re.sub(r"@(?:[A-Za-z0-9-]|\\\.)+$", "@", regex)
     stripped = re.sub(r"\\[dDsSwW]|\[[^]]+\]|\{\d+(,\d*)?\}|[.*+?^$|()\\-]", "", regex)
     return re.search(r"[A-Za-z0-9]", stripped) is None
