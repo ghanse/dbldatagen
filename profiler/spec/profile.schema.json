@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.5.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.6.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -890,7 +890,7 @@
       "type": "string"
     },
     "NumericStats": {
-      "description": "Distribution statistics for an integer, floating-point, or decimal column.\n\nAttributes:\n    min: Optional smallest value, encoded by the column's logical type.\n    max: Optional largest value, encoded by the column's logical type.\n    mean: Optional arithmetic mean, as an approximate JSON number.\n    stddev: Optional sample standard deviation, as an approximate JSON number.\n    quantiles: Optional list of quantiles.\n    histogram: Optional histogram.",
+      "description": "Distribution statistics for an integer, floating-point, or decimal column.\n\nAttributes:\n    min: Optional smallest value, encoded by the column's logical type.\n    max: Optional largest value, encoded by the column's logical type.\n    mean: Optional arithmetic mean, as an approximate JSON number.\n    stddev: Optional sample standard deviation, as an approximate JSON number.\n    quantiles: Optional list of quantiles.\n    histogram: Optional histogram.\n    top_values: Optional frequent numeric atoms. Values use the column's exact literal encoding.",
       "properties": {
         "min": {
           "anyOf": [
@@ -984,9 +984,58 @@
             }
           ],
           "default": null
+        },
+        "top_values": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/NumericValueFrequency"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Top Values"
         }
       },
       "title": "NumericStats",
+      "type": "object"
+    },
+    "NumericValueFrequency": {
+      "description": "Exact numeric value and its share of the non-null values.",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Value"
+        },
+        "frequency": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Frequency",
+          "type": "number"
+        }
+      },
+      "required": [
+        "value",
+        "frequency"
+      ],
+      "title": "NumericValueFrequency",
       "type": "object"
     },
     "Pattern": {
