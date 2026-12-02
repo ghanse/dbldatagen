@@ -88,6 +88,18 @@ def _build_parser() -> argparse.ArgumentParser:
     substitute.add_argument("--key-file", type=Path, required=True, help="File containing the substitution key.")
     substitute.add_argument("--policy", type=Path, help="PII handling policy YAML or JSON file.")
     substitute.add_argument(
+        "--normalization",
+        choices=("exact", "nfc_casefold_whitespace"),
+        default="exact",
+        help="Value equality policy used by keyed substitution (default: exact).",
+    )
+    substitute.add_argument(
+        "--normalization-collisions",
+        choices=("fail", "report"),
+        default="fail",
+        help="Fail on or intentionally merge normalization-equivalent source values (default: fail).",
+    )
+    substitute.add_argument(
         "--allow-insecure-key-file",
         action="store_true",
         help="Allow a key file readable by group or other users.",
@@ -231,9 +243,13 @@ def _pii_substitute(args: argparse.Namespace) -> int:
         _, tables = _spark_inputs(args)
         profile = load_profile(args.profile.read_text(encoding="utf-8"), strict=True)
         substitute = import_module("dbldatagen_profiler.pii").substitute
+        substitution_options = import_module("dbldatagen_profiler.pii").SubstitutionOptions
         load_policy = import_module("dbldatagen_profiler.pii").load_policy
         policy = load_policy(args.policy) if args.policy else None
-        result = substitute(tables, profile, key=key, policy=policy)
+        options = substitution_options(
+            normalization=args.normalization, normalization_collisions=args.normalization_collisions
+        )
+        result = substitute(tables, profile, key=key, policy=policy, options=options)
         args.output.mkdir(parents=True, exist_ok=True)
         for name, frame in result.tables.items():
             frame.write.mode("error").parquet(str(args.output / name))

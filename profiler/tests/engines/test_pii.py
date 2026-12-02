@@ -26,6 +26,7 @@ from dbldatagen_profiler.model import (
     Relationship,
     Semantic,
     Sensitivity,
+    SubstitutionDomain,
     TableProfile,
     dump_profile,
     load_profile,
@@ -43,6 +44,7 @@ from dbldatagen_profiler.pii import (
 )
 from dbldatagen_profiler.pii.detect import analyze_table
 from dbldatagen_profiler.pii.substitute import (
+    _canonical_hmac_input,
     _digest,
     _exact_numeric_quantum,
     _gaussian_noise_decimal,
@@ -56,6 +58,19 @@ from dbldatagen_profiler.pii.substitute import (
 
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
+
+
+def test_hmac_v1_canonical_serialization_and_golden_surrogates() -> None:
+    assert _canonical_hmac_input("customers.email", "Jöhn@example.com", 7) == (
+        b"customers.email\x1fJ\xc3\xb6hn@example.com\x1f7"
+    )
+    options = SubstitutionOptions()
+    assert _mapping_surrogate(PiiClass.EMAIL, "alice@example.com", "customers.email", b"golden-key", options, 0) == (
+        "uf@masked.invalid"
+    )
+    assert _mapping_surrogate(PiiClass.ACCOUNT_ID, "1234567890", "customer-id", b"golden-key", options, 2) == (
+        "9537322949"
+    )
 
 
 def test_detects_validators_and_negatives_deterministically(spark: SparkSession) -> None:
@@ -269,10 +284,12 @@ def test_nested_array_struct_email_is_detected_substituted_and_domain_consistent
     assert contacts.children[0].children[0].semantic is not None
     assert contacts.children[0].children[0].semantic.pii_class.value == "email"
     options = SubstitutionOptions(domains={"email-domain": ["t.contacts.element.email", "t.backup_email"]})
-    row = substitute({"t": frame}, profile, key=b"nested-email-key", options=options).tables["t"].first()
+    result = substitute({"t": frame}, profile, key=b"nested-email-key", options=options)
+    row = result.tables["t"].first()
     assert row is not None
     assert row.contacts[0].email == row.backup_email
     assert row.contacts[0].email != "alice@example.com"
+    assert {item["domain"] for item in result.report["columns"]} == {"t.backup_email"}
 
 
 def test_nested_map_phone_value_is_detected_and_substituted(spark: SparkSession) -> None:
@@ -407,8 +424,10 @@ def test_generic_substitution_preserves_spark_types_without_fallback(spark: Spar
             replaced = {row[name] for row in output_rows}
             assert len(replaced) == len(original) == 2
             assert original.isdisjoint(replaced)
-        for source_row, output_row in zip(source_rows, output_rows, strict=True):
-            ratio = abs(output_row.magnitude / source_row.magnitude)
+        source_magnitudes = sorted(row.magnitude for row in source_rows)
+        output_magnitudes = sorted(row.magnitude for row in output_rows)
+        for source_magnitude, output_magnitude in zip(source_magnitudes, output_magnitudes, strict=True):
+            ratio = abs(output_magnitude / source_magnitude)
             assert 0.5 <= ratio <= 1.5
     finally:
         if previous is None:
@@ -442,7 +461,9 @@ def test_nested_and_top_level_values_use_same_resolved_mapping_after_rehash(spar
     candidates = [f"a{index}@example.com" for index in range(10)]
     by_surrogate: dict[str, list[str]] = {}
     for value in candidates:
-        surrogate = _mapping_surrogate(PiiClass.EMAIL, value, "shared-email", b"nested-rehash-key", options, 0)
+        surrogate = _mapping_surrogate(
+            PiiClass.EMAIL, value, "t.contacts.element.email", b"nested-rehash-key", options, 0
+        )
         by_surrogate.setdefault(surrogate, []).append(value)
     first, second = next(values[:2] for values in by_surrogate.values() if len(values) >= 2)
     frame = spark.createDataFrame(
@@ -1189,6 +1210,65 @@ def test_substitution_is_keyed_and_partition_deterministic(spark: SparkSession) 
 
     assert output(b"same-key", 1) == output(b"same-key", 4)
     assert output(b"same-key", 2) != output(b"different-key", 2)
+
+
+def test_profile_domain_shares_mapping_across_top_level_nested_and_tables(spark: SparkSession) -> None:
+    people = spark.createDataFrame(
+        [("same@example.com", Row(email="same@example.com"))], "email string, contact struct<email:string>"
+    )
+    orders = spark.createDataFrame([("same@example.com",)], "email string")
+    direct = _semantic("email", "direct_identifier")
+    profile = _profile(
+        [
+            (
+                "people",
+                1,
+                [
+                    _column("email", direct),
+                    {
+                        "name": "contact",
+                        "logical_type": "struct",
+                        "source_type": "struct<email:string>",
+                        "nullable": True,
+                        "null_fraction": 0.0,
+                        "children": [_column("email", direct)],
+                    },
+                ],
+            ),
+            ("orders", 1, [_column("email", direct)]),
+        ]
+    ).model_copy(
+        update={
+            "substitution_domains": [
+                SubstitutionDomain(
+                    name="orders.email",
+                    columns=["orders.email", "people.contact.email", "people.email"],
+                )
+            ]
+        }
+    )
+    output = substitute({"people": people, "orders": orders}, profile, key=b"profile-domain-key").tables
+    person = output["people"].first()
+    order = output["orders"].first()
+    assert person is not None and order is not None
+    assert person.email == person.contact.email == order.email
+
+
+def test_normalization_is_opt_in_and_audits_merges(spark: SparkSession) -> None:
+    values = [("  Jos\N{LATIN SMALL LETTER E WITH ACUTE}  ",), ("JOSE\N{COMBINING ACUTE ACCENT}",)]
+    frame = spark.createDataFrame(values, "account_id string")
+    profile = _profile([("t", 2, [_column("account_id", _semantic("account_id", "direct_identifier"))])])
+    exact = substitute({"t": frame}, profile, key=b"normalization-key").tables["t"]
+    assert exact.select("account_id").distinct().count() == 2
+
+    options = SubstitutionOptions(normalization="nfc_casefold_whitespace")
+    with pytest.raises(ValueError, match="normalization would merge 1 distinct values"):
+        substitute({"t": frame}, profile, key=b"normalization-key", options=options)
+
+    options = SubstitutionOptions(normalization="nfc_casefold_whitespace", normalization_collisions="report")
+    result = substitute({"t": frame}, profile, key=b"normalization-key", options=options)
+    assert result.tables["t"].select("account_id").distinct().count() == 1
+    assert result.report["columns"][0]["normalization_collisions"] == 1
 
 
 def test_three_table_composite_fk_integrity_and_fanout_are_preserved(spark: SparkSession) -> None:

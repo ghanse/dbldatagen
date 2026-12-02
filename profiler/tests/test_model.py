@@ -46,6 +46,33 @@ def test_minimal_profile_omits_unset_blocks(minimal_profile: dict[str, Any]) -> 
     assert dumped["tables"][0]["columns"][0] == minimal_profile["tables"][0]["columns"][0]
 
 
+def test_substitution_domains_are_canonical_and_reference_profile_paths(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["substitution_domains"] = [{"name": "t.id", "columns": ["t.id"], "serialization_version": "v1"}]
+    profile = load_profile(minimal_profile, strict=True)
+    assert profile.substitution_domains is not None
+    assert profile.substitution_domains[0].model_dump(mode="json") == minimal_profile["substitution_domains"][0]
+
+    minimal_profile["substitution_domains"][0]["columns"] = ["t.missing"]
+    with pytest.raises(ValidationError, match="unknown columns"):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_substitution_domain_columns_must_be_sorted(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["tables"][0]["columns"].append(column(name="a"))
+    minimal_profile["substitution_domains"] = [{"name": "t.id", "columns": ["t.id", "t.a"]}]
+    with pytest.raises(ValidationError, match="unique and sorted"):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_substitution_domain_name_is_structural_or_opaque(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["substitution_domains"] = [{"name": "Alice", "columns": ["t.id"]}]
+    with pytest.raises(ValidationError, match="member path or an opaque"):
+        load_profile(minimal_profile, strict=True)
+
+    minimal_profile["substitution_domains"][0]["name"] = "domain_3"
+    assert load_profile(minimal_profile, strict=True).substitution_domains is not None
+
+
 def test_quantile_values_keep_their_json_type() -> None:
     stats = {"quantiles": [{"q": 0.5, "value": 4}, {"q": 0.9, "value": 4.5}]}
     parsed = ColumnProfile.model_validate(column(logical_type="float64", source_type="double", numeric=stats))
@@ -488,3 +515,59 @@ def test_decimal_literals_fit_precision_and_scale(
     for value in invalid:
         with pytest.raises(ValidationError):
             ColumnProfile.model_validate(column(**extra, numeric={"min": value}))
+
+
+def test_repetition_accepts_contiguous_value_free_buckets() -> None:
+    parsed = ColumnProfile.model_validate(
+        column(
+            distinct_count={"value": 20, "exact": True},
+            repetition=[
+                {"min": 1, "max": 1, "distinct_count": 10},
+                {"min": 2, "max": 4, "distinct_count": 10},
+            ],
+        )
+    )
+    assert parsed.repetition is not None
+    assert sum(bucket.distinct_count for bucket in parsed.repetition) == 20
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"logical_type": "float64", "source_type": "double"},
+        {"repetition": [{"min": 0, "max": 1, "distinct_count": 10}]},
+        {"repetition": [{"min": 2, "max": 1, "distinct_count": 10}]},
+        {"repetition": [{"min": 2, "max": 3, "distinct_count": 10}]},
+        {
+            "repetition": [
+                {"min": 1, "max": 1, "distinct_count": 10},
+                {"min": 3, "max": 4, "distinct_count": 10},
+            ]
+        },
+        {
+            "repetition": [
+                {"min": 1, "distinct_count": 10},
+                {"min": 2, "max": 4, "distinct_count": 10},
+            ]
+        },
+        {
+            "distinct_count": {"value": 19, "exact": True},
+            "repetition": [{"min": 1, "max": 2, "distinct_count": 20}],
+        },
+    ],
+)
+def test_repetition_rejects_invalid_shapes(overrides: dict[str, object]) -> None:
+    values: dict[str, object] = {"repetition": [{"min": 1, "max": 2, "distinct_count": 10}]}
+    values.update(overrides)
+    with pytest.raises(ValidationError, match=r"repetition|Repetition"):
+        ColumnProfile.model_validate(column(**values))
+
+
+def test_repetition_enforces_privacy_and_row_mass(minimal_profile: dict[str, Any]) -> None:
+    target = minimal_profile["tables"][0]["columns"][0]
+    target["repetition"] = [{"min": 1, "max": 1, "distinct_count": 2}]
+    with pytest.raises(ValidationError, match="at least 10 distinct"):
+        load_profile(minimal_profile)
+    target["repetition"] = [{"min": 1, "max": 1, "distinct_count": 10}]
+    with pytest.raises(ValidationError, match="cannot cover 2 non-null"):
+        load_profile(minimal_profile)

@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -72,6 +72,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Pattern,
     PiiClass,
     PrivacyPolicy,
@@ -80,12 +81,14 @@ from dbldatagen_profiler.model import (
     RangeConstraint,
     Relationship,
     RelationshipConditioning,
+    RepetitionBucket,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
     Sensitivity,
     SourceInfo,
     StringStats,
+    SubstitutionDomain,
     TableProfile,
     TemporalStats,
     ValueFrequency,
@@ -739,9 +742,11 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             id(column): prefix for prefix, column in _indexed_columns(table.columns, f"$.tables[{table_index}].columns")
         }
         for path, values, column in _literal_columns(real[table.name], table.columns):
-            if not (column.string and column.string.top_values) or path in covered or column.semantic is not None:
+            string_values = column.string.top_values if column.string and column.string.top_values else []
+            numeric_values = column.numeric.top_values if column.numeric and column.numeric.top_values else []
+            if not (string_values or numeric_values) or path in covered or column.semantic is not None:
                 continue
-            literals = [v.value for v in column.string.top_values]
+            literals = [v.value for v in string_values] + [str(v.value) for v in numeric_values]
             counts = {
                 r["v"]: r["count"]
                 for r in values.selectExpr("CAST(v AS STRING) AS v")
@@ -752,7 +757,9 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             }
             for index, literal in enumerate(literals):
                 if counts.get(literal, 0) >= k:
-                    safe[f"{prefixes[id(column)]}.string.top_values[{index}].value"] = literal.lower()
+                    block = "string" if index < len(string_values) else "numeric"
+                    block_index = index if block == "string" else index - len(string_values)
+                    safe[f"{prefixes[id(column)]}.{block}.top_values[{block_index}].value"] = literal.lower()
     return safe
 
 
@@ -802,7 +809,9 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "TableProfile": frozenset(TableProfile.model_fields),
     "ColumnProfile": frozenset(ColumnProfile.model_fields),
     "DistinctCount": frozenset(DistinctCount.model_fields),
+    "RepetitionBucket": frozenset(RepetitionBucket.model_fields),
     "NumericStats": frozenset(NumericStats.model_fields),
+    "NumericValueFrequency": frozenset(NumericValueFrequency.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
     "TemporalStats": frozenset(TemporalStats.model_fields),
     "BooleanStats": frozenset(BooleanStats.model_fields),
@@ -826,6 +835,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "ConditioningBin": frozenset(ConditioningBin.model_fields),
     "Semantic": frozenset(Semantic.model_fields),
     "SemanticEvidence": frozenset(SemanticEvidence.model_fields),
+    "SubstitutionDomain": frozenset(SubstitutionDomain.model_fields),
 }
 
 
@@ -1013,9 +1023,11 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".patterns": _OBJECT_FIELDS["Pattern"],
     ".top_values": _OBJECT_FIELDS["ValueFrequency"],
     ".quantiles": _OBJECT_FIELDS["Quantile"],
+    ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
+    ".substitution_domains": _OBJECT_FIELDS["SubstitutionDomain"],
     ".unique_keys": _OBJECT_FIELDS["KeyCandidate"],
     ".evidence": _OBJECT_FIELDS["SemanticEvidence"],
     ".cells": _OBJECT_FIELDS["ConditioningCell"],
@@ -1057,12 +1069,12 @@ _CONSTRAINT_FIELDS = {
 }
 
 
-_MODEL_CLASSES = (
+_MODEL_CLASSES: tuple[type[BaseModel], ...] = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
-    NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
-    KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
-    ConditioningBin, Semantic, SemanticEvidence,
+    RepetitionBucket, NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats,
+    Pattern, ValueFrequency, Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
+    ExpressionConstraint, Dependency, Relationship, FanOutStats, RelationshipConditioning, ConditioningCell,
+    ConditionedFanOutStats, ConditionedValue, ConditioningBin, Semantic, SemanticEvidence, SubstitutionDomain,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
     r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
@@ -1086,6 +1098,47 @@ _FIELD_CHOICES: dict[tuple[frozenset[str], str], frozenset[str]] = {
     if (choices := _choices(info.annotation))
 }
 
+_OPAQUE_SUBSTITUTION_DOMAIN_RE = re.compile(r"domain_\d+")
+_SUBSTITUTION_NORMALIZATIONS = frozenset({"exact", "nfc_casefold_whitespace"})
+
+
+def _substitution_domain_paths(dump: object, source_types: Mapping[tuple[str, str], str]) -> frozenset[str]:
+    """Returns strings in fully valid substitution domains that are safe structural metadata."""
+    if not isinstance(dump, dict) or not isinstance(dump.get("substitution_domains"), list):
+        return frozenset()
+    found: set[str] = set()
+    for index, domain in enumerate(dump["substitution_domains"]):
+        if not isinstance(domain, dict):
+            continue
+        name = domain.get("name")
+        columns = domain.get("columns")
+        version = domain.get("serialization_version")
+        normalization = domain.get("normalization")
+        if (
+            not isinstance(name, str)
+            or not isinstance(columns, list)
+            or not columns
+            or not all(isinstance(column, str) for column in columns)
+            or columns != sorted(set(columns))
+            or version != "v1"
+            or (normalization is not None and normalization not in _SUBSTITUTION_NORMALIZATIONS)
+        ):
+            continue
+        resolved = []
+        for column in columns:
+            table, separator, path = column.partition(".")
+            resolved.append(bool(separator) and (table, path) in source_types)
+        if not all(resolved):
+            continue
+        base = f"$.substitution_domains[{index}]"
+        found.add(f"{base}.serialization_version")
+        found.update(f"{base}.columns[{column_index}]" for column_index in range(len(columns)))
+        if name in columns or _OPAQUE_SUBSTITUTION_DOMAIN_RE.fullmatch(name) is not None:
+            found.add(f"{base}.name")
+        if normalization is not None:
+            found.add(f"{base}.normalization")
+    return frozenset(found)
+
 
 def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[str]:
     """Returns JSON paths of profile strings that are canonical structural text, verified independently.
@@ -1098,6 +1151,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
     if not real:
         return frozenset()
     names, source_types = _schema_names_and_source_types(real)
+    domain_paths = _substitution_domain_paths(dump, source_types)
     referable = names | {path for _, path in source_types}
     engine = {"$.engine.name": "pyspark", "$.engine.version": pyspark.__version__}
     found: set[str] = set()
@@ -1120,7 +1174,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
         node: object, path: str, fields: frozenset[str] | None, table: str | None, column: str | None, depth: int
     ) -> None:
         if isinstance(node, str):
-            if structural(path, node, fields, table, column):
+            if path in domain_paths or structural(path, node, fields, table, column):
                 found.add(path)
         elif isinstance(node, list):
             for index, item in enumerate(node):
@@ -1154,10 +1208,13 @@ def _allow_closed_string(  # noqa: PLR0911
     source_type_key: tuple[str, str] | None,
     schema_names: frozenset[str],
     source_types: Mapping[tuple[str, str], str],
+    domain_paths: frozenset[str],
     *,
     allow_expressions: bool,
 ) -> bool:
     """Returns whether `value` at `path` is an allowed closed-string form."""
+    if path in domain_paths:
+        return True
     if _is_literal_audit_path(path):
         return True
     if _is_pattern_regex_path(path):
@@ -1201,6 +1258,7 @@ def _walk_closed_strings(
     *,
     schema_names: frozenset[str],
     source_types: Mapping[tuple[str, str], str],
+    domain_paths: frozenset[str],
     allow_expressions: bool,
     paths: list[str],
 ) -> None:
@@ -1208,7 +1266,13 @@ def _walk_closed_strings(
     if isinstance(node, str):
         source_key = (table, column_path) if table and column_path and path.endswith(".source_type") else None
         if not _allow_closed_string(
-            path, node, source_key, schema_names, source_types, allow_expressions=allow_expressions
+            path,
+            node,
+            source_key,
+            schema_names,
+            source_types,
+            domain_paths,
+            allow_expressions=allow_expressions,
         ):
             paths.append(path)
         return
@@ -1224,6 +1288,7 @@ def _walk_closed_strings(
                 item_depth,
                 schema_names=schema_names,
                 source_types=source_types,
+                domain_paths=domain_paths,
                 allow_expressions=allow_expressions,
                 paths=paths,
             )
@@ -1243,7 +1308,7 @@ def _walk_closed_strings(
         current_column = name if column_depth <= 1 else f"{column_path}.{name}"
     for key, value in node.items():
         child_path = f"{path}.{key}"
-        if allowed_keys is not None and key not in allowed_keys:
+        if allowed_keys is not None and key not in allowed_keys and child_path not in domain_paths:
             if not _is_non_string_scalar(value):
                 paths.append(child_path)
             continue
@@ -1256,6 +1321,7 @@ def _walk_closed_strings(
             column_depth,
             schema_names=schema_names,
             source_types=source_types,
+            domain_paths=domain_paths,
             allow_expressions=allow_expressions,
             paths=paths,
         )
@@ -1282,6 +1348,7 @@ def _unexpected_profile_strings(
             for path, column in _profile_paths(table.columns, "")
         }
     paths: list[str] = []
+    domain_paths = _substitution_domain_paths(dump, source_types)
     _walk_closed_strings(
         dump,
         "$",
@@ -1291,6 +1358,7 @@ def _unexpected_profile_strings(
         0,
         schema_names=schema_names,
         source_types=source_types,
+        domain_paths=domain_paths,
         allow_expressions=profile.privacy.allow_expression_constraints,
         paths=paths,
     )
@@ -1448,7 +1516,7 @@ def _domain_factor(factor: str, domain: str | None) -> bool:
     if domain is None:
         return False
     literal = factor.replace("\\", "")
-    return literal == domain or literal == f"@{domain}"
+    return literal in (domain, f"@{domain}")
 
 
 def _pattern_paths_from_dump(dump: object) -> dict[tuple[str, str, int], str]:
@@ -1584,6 +1652,15 @@ def _build_candidate_set(
     texts.append(_TextCandidate(_decode_profile_text(joined).casefold().replace("\\", ""), "$"))
     exacts: list[_TextCandidate] = []
     factors: list[_TextCandidate] = []
+    for table_index, table in enumerate(profile.tables):
+        prefix = f"$.tables[{table_index}].columns"
+        for column_path, column in _indexed_columns(table.columns, prefix):
+            for index, item in enumerate(column.numeric.top_values or [] if column.numeric else []):
+                candidate = _TextCandidate(
+                    str(item.value).casefold(), f"{column_path}.numeric.top_values[{index}].value"
+                )
+                exacts.append(candidate)
+                texts.append(candidate)
     budget_exceeded = False
     for risk in risks.values():
         if risk.not_in_dialect or not risk.json_path:
@@ -1959,6 +2036,7 @@ def _k_violations(
         for path, values, column in _literal_columns(df, table.columns):
             if column.string and column.string.top_values:
                 listed.append((f"{path} top_values", values, [v.value for v in column.string.top_values]))
+            _audit_numeric_top_values(table.name, path, values, column, profile, sensitive, listed, violations)
             if (table.name, path) in sensitive:
                 continue
             budget_hits += _pattern_k_sources(
@@ -2000,6 +2078,31 @@ def _k_violations(
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
     return violations
+
+
+def _audit_numeric_top_values(
+    table: str,
+    path: str,
+    values: DataFrame,
+    column: ColumnProfile,
+    profile: Profile,
+    sensitive: set[tuple[str, str]],
+    listed: list[tuple[str, DataFrame, list[str]]],
+    violations: dict[str, float],
+) -> None:
+    if not column.numeric or not column.numeric.top_values:
+        return
+    literals = [str(value.value) for value in column.numeric.top_values]
+    listed.append((f"{path} numeric top_values", values, literals))
+    if (table, path) in sensitive:
+        violations[f"{table}.{path} sensitive numeric top_values"] = float(len(literals))
+    if profile.privacy.extremes != ValueTreatment.SUPPRESSED:
+        return
+    extrema = values.agg(F.min("v").alias("min"), F.max("v").alias("max")).first()
+    suppressed = {str(extrema["min"]), str(extrema["max"])} if extrema is not None else set()
+    exposed = sum(literal in suppressed for literal in literals)
+    if exposed:
+        violations[f"{table}.{path} suppressed numeric extremes"] = float(exposed)
 
 
 def _parents_in_conditioning_cell(

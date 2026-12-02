@@ -764,10 +764,10 @@ def _domain_text(atoms: Sequence[tuple[Any, Any]]) -> str | None:
             chars.append(char)
             continue
         if name == "IN":
-            char = _exact_class(av)
-            if char is None or char not in DOMAIN_SUFFIX_CHARS:
+            exact = _exact_class(av)
+            if exact is None or exact not in DOMAIN_SUFFIX_CHARS:
                 return None
-            chars.append(char)
+            chars.append(exact)
             continue
         if name in REPEATS and av[0] == av[1] and av[0] >= 1:
             inner_atoms = _linearize_domain_atoms(av[2])
