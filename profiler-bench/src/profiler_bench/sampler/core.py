@@ -241,9 +241,70 @@ def _generate_scalar(
     else:
         values = [None] * count
         report.add(path, "unmet", "logical_type")
+    if column.repetition is not None:
+        return _apply_repetition(column, values, count, rng, report, path)
     if kind == LogicalType.STRING and column.string and column.string.top_values:
         return values
     return _apply_pool(column, values, rng, report, path, uniforms)
+
+
+def _apply_repetition(
+    column: ColumnProfile,
+    values: list[Any],
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[Any]:
+    """Assigns anonymous generated values to rows with the declared frequency-of-frequencies."""
+    buckets = column.repetition or []
+    if not buckets or not count:
+        return values
+    declared_sizes = [bucket.distinct_count for bucket in buckets]
+    declared_low = sum(bucket.min * size for bucket, size in zip(buckets, declared_sizes, strict=True))
+    declared_high = sum(
+        (bucket.max if bucket.max is not None else count) * size
+        for bucket, size in zip(buckets, declared_sizes, strict=True)
+    )
+    if declared_low <= count <= declared_high:
+        bucket_sizes = declared_sizes
+    else:
+        representative = sum(
+            (bucket.min if bucket.max is None else (bucket.min + bucket.max) / 2) * bucket.distinct_count
+            for bucket in buckets
+        )
+        scale = count / max(representative, 1)
+        bucket_sizes = [max(1, round(bucket.distinct_count * scale)) for bucket in buckets]
+    minimums = np.repeat([bucket.min for bucket in buckets], bucket_sizes).astype(int)
+    maximums = np.repeat([bucket.max if bucket.max is not None else count for bucket in buckets], bucket_sizes).astype(
+        int
+    )
+    while int(minimums.sum()) > count and len(minimums) > 1:
+        index = int(np.argmax(minimums))
+        minimums, maximums = np.delete(minimums, index), np.delete(maximums, index)
+    if int(minimums.sum()) > count:
+        minimums[0] = count
+        maximums[0] = max(count, maximums[0])
+    while int(maximums.sum()) < count:
+        minimums = np.append(minimums, buckets[-1].min)
+        maximums = np.append(maximums, buckets[-1].max if buckets[-1].max is not None else count)
+    counts = minimums.copy()
+    _adjust_variable_counts(counts, count, minimums, maximums, rng)
+    distinct = len(counts)
+    pool: list[Any] = []
+    for index in range(distinct):
+        candidate = values[index % len(values)]
+        if candidate in pool:
+            candidate = _unique_value(candidate, index, column, pool)
+            while candidate in pool:
+                candidate = _unique_value(candidate, index + len(pool), column, pool)
+        pool.append(candidate)
+    result = [value for value, repeats in zip(pool, counts, strict=True) for _ in range(int(repeats))]
+    rng.shuffle(result)
+    report.add(path, "used", "repetition")
+    if column.distinct_count is not None:
+        report.add(path, "used", "distinct_count")
+    return result
 
 
 def _ordered_values(  # noqa: PLR0912, PLR0915
@@ -554,6 +615,8 @@ def _apply_pool(
 
 
 def _bucket_size(cardinality: Cardinality | None, count: int) -> int | None:
+    if cardinality is None:
+        return None
     return {
         Cardinality.CONSTANT: 1,
         Cardinality.LOW: min(100, max(1, count // 20)),
@@ -681,7 +744,7 @@ def _apply_conditioned_child(
         if isinstance(constraint, EnumerationConstraint) and constraint.column == child_name
     ]
     applied = False
-    assert parent_cells is not None
+    assert parent_cells is not None and relationship.conditioning is not None
     for cell in relationship.conditioning.cells:
         if not cell.child_values:
             continue

@@ -319,3 +319,29 @@ def test_shuffling_one_of_two_equal_uuid_columns_drops_the_score(spark: SparkSes
     assert same.score == pytest.approx(1.0)
     assert broken.groups["dependence_random"] < same.groups["dependence_random"] - 0.2
     assert broken.score < same.score - 0.01
+
+
+def test_frequency_of_frequencies_scores_repetition_on_non_key_columns(spark: SparkSession) -> None:
+    real_values = [f"v{i}" for i in range(10)] + [f"v{i}" for i in range(10, 20) for _ in range(3)]
+    synth_values = [f"v{i}" for i in range(20) for _ in range(2)]
+    table = Table(
+        name="t",
+        row_count=40,
+        primary_key=("id",),
+        columns=(Column(name="id", type="bigint", unique=True), Column(name="account", type="string")),
+    )
+    manifest = Manifest(dataset="fof", tier="xs", structure_seed=0, description="", tables=(table,))
+    real = spark.createDataFrame(pd.DataFrame({"id": range(40), "account": real_values}))
+    synth = spark.createDataFrame(pd.DataFrame({"id": range(40), "account": synth_values}))
+
+    identical = score_reconstruction({"t": real}, {"t": real}, manifest, seed=0).tables[0]
+    changed = score_reconstruction({"t": real}, {"t": synth}, manifest, seed=0).tables[0]
+    same_metrics = next(column.metrics for column in identical.columns if column.path == "account")
+    changed_metrics = next(column.metrics for column in changed.columns if column.path == "account")
+    id_metrics = next(column.metrics for column in changed.columns if column.path == "id")
+
+    assert same_metrics["repetition"] == 1.0
+    assert changed_metrics["distinct"] == 1.0
+    assert changed_metrics["repetition"] == 0.0
+    assert "repetition" not in id_metrics
+    assert changed.groups["distinct"] < identical.groups["distinct"]
