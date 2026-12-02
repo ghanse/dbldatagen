@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.4.0"
+SPEC_VERSION = "0.5.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -267,6 +267,24 @@ class DistinctCount(_SpecModel):
     exact: bool
 
 
+class RepetitionBucket(_SpecModel):
+    """Frequency-of-frequencies bucket for anonymous column values.
+
+    ``distinct_count`` values each occur between ``min`` and ``max`` times. An
+    omitted ``max`` means the final bucket has no upper bound.
+    """
+
+    min: Annotated[int, Field(ge=1)]
+    max: Annotated[int, Field(ge=1)] | None = None
+    distinct_count: Annotated[int, Field(ge=1)]
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> RepetitionBucket:
+        if self.max is not None and self.max < self.min:
+            raise ValueError("RepetitionBucket.max must be at least min")
+        return self
+
+
 class Quantile(_SpecModel):
     """Value at a given quantile of the non-null values.
 
@@ -505,6 +523,7 @@ class ColumnProfile(_SpecModel):
         scale: Digits after the decimal point; required for `decimal` and absent otherwise.
         children: Nested field profiles; required for `struct`, `array`, and `map`, absent otherwise.
         distinct_count: Optional number of distinct non-null values.
+        repetition: Optional frequency-of-frequencies buckets for anonymous string or integer values.
         cardinality: Optional cardinality bucket.
         numeric: Optional statistics for numeric types.
         string: Optional statistics for `string`.
@@ -525,6 +544,7 @@ class ColumnProfile(_SpecModel):
     scale: Count | None = None
     children: list[ColumnProfile] | None = None
     distinct_count: DistinctCount | None = None
+    repetition: list[RepetitionBucket] | None = Field(default=None, min_length=1)
     cardinality: Cardinality | None = None
     numeric: NumericStats | None = None
     string: StringStats | None = None
@@ -535,7 +555,7 @@ class ColumnProfile(_SpecModel):
     semantic: Semantic | None = None
 
     @model_validator(mode="after")
-    def _check_type_consistency(self) -> ColumnProfile:
+    def _check_type_consistency(self) -> ColumnProfile:  # noqa: PLR0912
         kind = self.logical_type
         if not self.nullable and self.null_fraction > 0:
             raise ValueError(f"column {self.name!r} is not nullable but has null_fraction={self.null_fraction}")
@@ -554,6 +574,23 @@ class ColumnProfile(_SpecModel):
         for block, ok in allowed.items():
             if getattr(self, block) is not None and not ok:
                 raise ValueError(f"column {self.name!r}: {block} stats are not valid for logical_type={kind.value}")
+        if self.repetition is not None:
+            if kind not in EXACT_INTEGER_TYPES | {LogicalType.INT64, LogicalType.UINT64, LogicalType.STRING}:
+                raise ValueError(f"column {self.name!r}: repetition is valid only for string and integer columns")
+            if self.repetition[0].min != 1:
+                raise ValueError(f"column {self.name!r}: repetition buckets must start at 1")
+            for left, right in pairwise(self.repetition):
+                if left.max is None:
+                    raise ValueError(f"column {self.name!r}: only the final repetition bucket may omit max")
+                if right.min != left.max + 1:
+                    raise ValueError(f"column {self.name!r}: repetition buckets must be ordered and contiguous")
+            if self.distinct_count and self.distinct_count.exact:
+                distinct = sum(bucket.distinct_count for bucket in self.repetition)
+                if distinct != self.distinct_count.value:
+                    raise ValueError(
+                        f"column {self.name!r}: repetition distinct counts sum to {distinct}, "
+                        f"not exact distinct_count {self.distinct_count.value}"
+                    )
         check_literals(self, self.literals(), "statistics")
         return self
 
@@ -1189,7 +1226,9 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy) -> None:
                 )
 
 
-def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy) -> None:
+def _check_column_privacy(  # noqa: PLR0912
+    column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy
+) -> None:
     """Checks that a column's statistics follow the privacy policy.
 
     Args:
@@ -1202,6 +1241,12 @@ def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy
             literal-bearing statistics have no known value count, or a suppressed value class is present.
     """
     k = policy.min_value_count
+    if column.repetition is not None:
+        sparse = [bucket.distinct_count for bucket in column.repetition if bucket.distinct_count < k]
+        if sparse:
+            raise ValueError(
+                f"column {column.name!r}: repetition buckets must each cover at least {k} distinct values: {sparse}"
+            )
     string = column.string or StringStats()
     if column.semantic is not None and column.semantic.sensitivity in {
         Sensitivity.DIRECT_IDENTIFIER,
@@ -1224,6 +1269,15 @@ def _check_column_privacy(column: ColumnProfile, value_count: int | None, policy
             raise ValueError(f"column {column.name!r}: nested patterns, top_values, or histogram require value_count")
         return
     non_null_rows = value_count * (1.0 - column.null_fraction)
+    if column.repetition is not None:
+        low = sum(bucket.min * bucket.distinct_count for bucket in column.repetition)
+        high = sum(
+            (bucket.max if bucket.max is not None else round(non_null_rows)) * bucket.distinct_count
+            for bucket in column.repetition
+        )
+        target = round(non_null_rows)
+        if not low <= target <= high:
+            raise ValueError(f"column {column.name!r}: repetition buckets cannot cover {target} non-null values")
     if stats is not None and stats.quantiles and non_null_rows < k * QUANTILE_INTERVALS:
         raise ValueError(f"column {column.name!r}: quantiles require at least {k * QUANTILE_INTERVALS} non-null values")
     if histogram is not None:

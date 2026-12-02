@@ -221,6 +221,22 @@ def _score_table(
         for n in real_types
         if n not in good
     ]
+    repetition = timed(
+        "repetition_scoring",
+        "spark",
+        lambda: _repetition_scores(real_df, synth_full, truth, foreign_keys),
+    )
+    columns = [
+        column.model_copy(
+            update={
+                "metrics": {**column.metrics, "repetition": repetition[column.path][0]},
+                "raw": {**column.raw, "repetition_tvd": repetition[column.path][1]},
+            }
+        )
+        if column.path in repetition
+        else column
+        for column in columns
+    ]
     row_frame_kinds = {leaf.path: kinds[leaf.path] for leaf in real_leaves if leaf.frame == ROW_FRAME}
     row_frame_kinds |= _derive(real_leaves, kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], config)
     pairs = timed(
@@ -257,7 +273,9 @@ def _score_table(
             "schema": (schema_match + _ratio(real_rows, synth_rows)) / 2,
             "marginal": mean([m for m in marginal if m is not None]),
             "null_fraction": mean([c.metrics["null_fraction"] for c in columns if "null_fraction" in c.metrics]),
-            "distinct": mean([c.metrics["distinct"] for c in columns if "distinct" in c.metrics]),
+            "distinct": mean(
+                [value for c in columns for name, value in c.metrics.items() if name in {"distinct", "repetition"}]
+            ),
             "dependence_declared": mean([p.score for p in pairs if p.declared]),
             "dependence_random": mean([p.score for p in pairs if not p.declared]),
             "constraints": mean([c.score for c in checks]),
@@ -329,6 +347,51 @@ def _column_stats(df: DataFrame) -> tuple[int, dict[str, tuple[int, int | None]]
     return rows, {
         f.name: (found.get(i, (0, 0))[0], found.get(i, (0, 0))[1] if _atomic(f) else None) for i, f in enumerate(fields)
     }
+
+
+def _repetition_scores(
+    real: DataFrame,
+    synth: DataFrame,
+    truth: Table,
+    foreign_keys: Sequence[ForeignKey],
+) -> dict[str, tuple[float, float]]:
+    """Returns FoF score and TV distance for eligible non-key top-level columns."""
+    hidden = declared_identifiers(truth, foreign_keys)
+    eligible = {
+        field.name
+        for field in real.schema.fields
+        if field.name not in hidden and isinstance(field.dataType, (T.StringType, *INTEGRAL_TYPES))
+    }
+    scores: dict[str, tuple[float, float]] = {}
+    for name in sorted(eligible):
+        real_fof = _frequency_of_frequencies(real, name)
+        synth_fof = _frequency_of_frequencies(synth, name) if name in synth.columns else {}
+        keys = set(real_fof) | set(synth_fof)
+        real_total, synth_total = sum(real_fof.values()), sum(synth_fof.values())
+        distance = 0.5 * sum(
+            abs(real_fof.get(key, 0) / max(real_total, 1) - synth_fof.get(key, 0) / max(synth_total, 1)) for key in keys
+        )
+        scores[name] = (clamp(1 - distance), distance)
+    return scores
+
+
+def _frequency_of_frequencies(df: DataFrame, name: str) -> dict[int, int]:
+    """Counts distinct non-null values in exponentially widening occurrence buckets."""
+    rows = (
+        df.select(quoted(name).alias("value"))
+        .where(F.col("value").isNotNull())
+        .groupBy("value")
+        .count()
+        .groupBy("count")
+        .agg(F.count(F.lit(1)).alias("distinct"))
+        .collect()
+    )
+    buckets: dict[int, int] = {}
+    for row in rows:
+        count = int(row["count"])
+        bucket = count if count <= 2 else 1 << (count - 1).bit_length()
+        buckets[bucket] = buckets.get(bucket, 0) + int(row["distinct"])
+    return buckets
 
 
 def _text(field: T.StructField) -> str:

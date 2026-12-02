@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -80,6 +80,7 @@ from dbldatagen_profiler.model import (
     RangeConstraint,
     Relationship,
     RelationshipConditioning,
+    RepetitionBucket,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
@@ -796,6 +797,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "TableProfile": frozenset(TableProfile.model_fields),
     "ColumnProfile": frozenset(ColumnProfile.model_fields),
     "DistinctCount": frozenset(DistinctCount.model_fields),
+    "RepetitionBucket": frozenset(RepetitionBucket.model_fields),
     "NumericStats": frozenset(NumericStats.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
     "TemporalStats": frozenset(TemporalStats.model_fields),
@@ -1007,6 +1009,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".patterns": _OBJECT_FIELDS["Pattern"],
     ".top_values": _OBJECT_FIELDS["ValueFrequency"],
     ".quantiles": _OBJECT_FIELDS["Quantile"],
+    ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
@@ -1051,12 +1054,12 @@ _CONSTRAINT_FIELDS = {
 }
 
 
-_MODEL_CLASSES = (
+_MODEL_CLASSES: tuple[type[BaseModel], ...] = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
-    NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
-    KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
-    ConditioningBin, Semantic, SemanticEvidence,
+    RepetitionBucket, NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency,
+    Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
+    ExpressionConstraint, Dependency, Relationship, FanOutStats, RelationshipConditioning, ConditioningCell,
+    ConditionedFanOutStats, ConditionedValue, ConditioningBin, Semantic, SemanticEvidence,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
     r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"

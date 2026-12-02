@@ -133,3 +133,41 @@ def test_every_logical_type_constructs(spark: SparkSession) -> None:
 
     assert frame.count() == 3
     assert frame.schema.names == [item.name for item in columns]
+
+
+def test_repetition_reconstructs_frequency_of_frequencies(spark: SparkSession) -> None:
+    column = ColumnProfile.model_validate(
+        {
+            "name": "account",
+            "logical_type": "string",
+            "source_type": "string",
+            "nullable": False,
+            "null_fraction": 0.0,
+            "distinct_count": {"value": 20, "exact": True},
+            "string": {"patterns": [{"regex": "[A-Z]{4}", "coverage": 1.0}]},
+            "repetition": [
+                {"min": 1, "max": 1, "distinct_count": 10},
+                {"min": 2, "max": 4, "distinct_count": 10},
+            ],
+        }
+    )
+    profile = Profile(
+        spec_version="0.5.0",
+        created_at=datetime.now(timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        tables=[TableProfile(name="accounts", row_count=40, columns=[column])],
+    )
+
+    result = sample(profile, spark, seed=7)
+    frequencies = result.tables["accounts"].groupBy("account").count()
+    fof = {
+        row["bucket"]: row["count"]
+        for row in frequencies.select(F.when(F.col("count") == 1, "single").otherwise("repeated").alias("bucket"))
+        .groupBy("bucket")
+        .count()
+        .collect()
+    }
+
+    assert fof == {"single": 10, "repeated": 10}
+    assert set(frequencies.select("count").rdd.flatMap(lambda row: row).collect()) <= {1, 2, 3, 4}
+    assert "repetition" in result.report.columns["accounts.account"].used
