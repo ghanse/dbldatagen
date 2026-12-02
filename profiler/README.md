@@ -81,7 +81,7 @@ no patterns.
 
 On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
 (their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no data
-characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : +` and the space,
+characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : + ( )` and the space,
 written `[ ]`) stays literal because it is formatting rather than data, other punctuation becomes `[^\w\s]`, other
 whitespace becomes `\s`, and other non-ASCII characters become `.`. Elsewhere, other characters stay literal (each occurs in every row of a
 shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only

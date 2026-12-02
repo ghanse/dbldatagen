@@ -17,7 +17,7 @@ merges them into one alphanumeric class (so mixed tokens such as hex digests for
 whose patterns cover more rows wins; ties go to the fine level.
 
 Literal-free columns (direct identifiers, secrets, free text, or policy-protected columns) carry no data characters as
-literals: letters and digits are always classes, structural punctuation (`@ . - _ / : +` and the space) stays literal
+literals: letters and digits are always classes, structural punctuation (`@ . - _ / : + ( )` and the space) stays literal
 because it is formatting rather than data, other punctuation becomes `[^\\w\\s]`, other whitespace becomes `\\s`, and
 other non-ASCII characters become `.`. On other columns, literal characters are kept only as whole runs of a shape, so
 every literal occurs in at least `k` rows.
@@ -53,7 +53,7 @@ _CLASS_TOKENS = frozenset({_UPPER, _LOWER, _DIGIT})
 _CLASS_ATOMS = frozenset({"[A-Z]", "[a-z]", r"\d"})
 _ESCAPED = frozenset(".^$*+?{}[]\\|()")
 _PUNCTUATION = frozenset(string.punctuation)
-_STRUCTURAL = frozenset("@.-_/:+ ")
+_STRUCTURAL = frozenset("@.-_/:+() ")
 _FLAGS = ("digit", "upper_af", "upper_gz", "lower_af", "lower_gz")
 _FLAG_PATTERNS = ("[0-9]", "[A-F]", "[G-Z]", "[a-f]", "[g-z]")
 _RUNS = re.compile(r"(?s)(A+|a+|9+|x+|(.)\2*)")
