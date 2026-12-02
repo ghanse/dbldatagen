@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.5.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.7.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -31,7 +31,7 @@
       "type": "string"
     },
     "ColumnProfile": {
-      "description": "Profile of a single column, or of a field nested inside a complex column.\n\nNested types use `children`: a struct lists its fields, an array has one child\nnamed \"element\", and a map has two children named \"key\" and \"value\". Child\nstatistics are computed over all nested values, not over rows.\n\nAttributes:\n    name: Column or field name.\n    logical_type: Engine-neutral logical type.\n    source_type: Type name as reported by the source system, e.g. \"decimal(10,2)\".\n    nullable: Whether the schema allows nulls.\n    null_fraction: Fraction of values that are null.\n    precision: Total digits; required for `decimal` and absent otherwise.\n    scale: Digits after the decimal point; required for `decimal` and absent otherwise.\n    children: Nested field profiles; required for `struct`, `array`, and `map`, absent otherwise.\n    distinct_count: Optional number of distinct non-null values.\n    cardinality: Optional cardinality bucket.\n    numeric: Optional statistics for numeric types.\n    string: Optional statistics for `string`.\n    temporal: Optional statistics for `date`, `time`, `timestamp`, and `timestamp_ntz`.\n    boolean: Optional statistics for `boolean`.\n    collection_length: Optional distribution of entry counts for non-null `array` and `map` values.\n    value_count: Optional number of values, including nulls, that a nested column's statistics cover. Only valid\n        on nested columns; required on `array` and `map` children, and on their descendants, that carry\n        `patterns` or `top_values`. Struct fields without it inherit their parent's count.",
+      "description": "Profile of a single column, or of a field nested inside a complex column.\n\nNested types use `children`: a struct lists its fields, an array has one child\nnamed \"element\", and a map has two children named \"key\" and \"value\". Child\nstatistics are computed over all nested values, not over rows.\n\nAttributes:\n    name: Column or field name.\n    logical_type: Engine-neutral logical type.\n    source_type: Type name as reported by the source system, e.g. \"decimal(10,2)\".\n    nullable: Whether the schema allows nulls.\n    null_fraction: Fraction of values that are null.\n    precision: Total digits; required for `decimal` and absent otherwise.\n    scale: Digits after the decimal point; required for `decimal` and absent otherwise.\n    children: Nested field profiles; required for `struct`, `array`, and `map`, absent otherwise.\n    distinct_count: Optional number of distinct non-null values.\n    repetition: Optional frequency-of-frequencies buckets for anonymous string or integer values.\n    cardinality: Optional cardinality bucket.\n    numeric: Optional statistics for numeric types.\n    string: Optional statistics for `string`.\n    temporal: Optional statistics for `date`, `time`, `timestamp`, and `timestamp_ntz`.\n    boolean: Optional statistics for `boolean`.\n    collection_length: Optional distribution of entry counts for non-null `array` and `map` values.\n    value_count: Optional number of values, including nulls, that a nested column's statistics cover. Only valid\n        on nested columns; required on `array` and `map` children, and on their descendants, that carry\n        `patterns` or `top_values`. Struct fields without it inherit their parent's count.",
       "properties": {
         "name": {
           "minLength": 1,
@@ -106,6 +106,22 @@
             }
           ],
           "default": null
+        },
+        "repetition": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/RepetitionBucket"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repetition"
         },
         "cardinality": {
           "anyOf": [
@@ -874,7 +890,7 @@
       "type": "string"
     },
     "NumericStats": {
-      "description": "Distribution statistics for an integer, floating-point, or decimal column.\n\nAttributes:\n    min: Optional smallest value, encoded by the column's logical type.\n    max: Optional largest value, encoded by the column's logical type.\n    mean: Optional arithmetic mean, as an approximate JSON number.\n    stddev: Optional sample standard deviation, as an approximate JSON number.\n    quantiles: Optional list of quantiles.\n    histogram: Optional histogram.",
+      "description": "Distribution statistics for an integer, floating-point, or decimal column.\n\nAttributes:\n    min: Optional smallest value, encoded by the column's logical type.\n    max: Optional largest value, encoded by the column's logical type.\n    mean: Optional arithmetic mean, as an approximate JSON number.\n    stddev: Optional sample standard deviation, as an approximate JSON number.\n    quantiles: Optional list of quantiles.\n    histogram: Optional histogram.\n    top_values: Optional frequent numeric atoms. Values use the column's exact literal encoding.",
       "properties": {
         "min": {
           "anyOf": [
@@ -968,9 +984,58 @@
             }
           ],
           "default": null
+        },
+        "top_values": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/NumericValueFrequency"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Top Values"
         }
       },
       "title": "NumericStats",
+      "type": "object"
+    },
+    "NumericValueFrequency": {
+      "description": "Exact numeric value and its share of the non-null values.",
+      "properties": {
+        "value": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Value"
+        },
+        "frequency": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Frequency",
+          "type": "number"
+        }
+      },
+      "required": [
+        "value",
+        "frequency"
+      ],
+      "title": "NumericValueFrequency",
       "type": "object"
     },
     "Pattern": {
@@ -1290,6 +1355,40 @@
         "cells"
       ],
       "title": "RelationshipConditioning",
+      "type": "object"
+    },
+    "RepetitionBucket": {
+      "description": "Frequency-of-frequencies bucket for anonymous column values.\n\n``distinct_count`` values each occur between ``min`` and ``max`` times. An\nomitted ``max`` means the final bucket has no upper bound.",
+      "properties": {
+        "min": {
+          "minimum": 1,
+          "title": "Min",
+          "type": "integer"
+        },
+        "max": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max"
+        },
+        "distinct_count": {
+          "minimum": 1,
+          "title": "Distinct Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min",
+        "distinct_count"
+      ],
+      "title": "RepetitionBucket",
       "type": "object"
     },
     "SamplingInfo": {

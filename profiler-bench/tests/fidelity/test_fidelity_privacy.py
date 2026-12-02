@@ -13,12 +13,20 @@ from pyspark.sql import functions as F
 
 from dbldatagen_profiler.engines.spark import profile_tables
 from dbldatagen_profiler.model import (
+    ColumnProfile,
     ConditionedFanOutStats,
     ConditioningBin,
     ConditioningCell,
+    EngineInfo,
+    LogicalType,
+    NumericStats,
+    NumericValueFrequency,
+    PrivacyPolicy,
     Profile,
     Relationship,
     RelationshipConditioning,
+    TableProfile,
+    ValueTreatment,
 )
 from profiler_bench.catalog import DATASETS, load, materialize
 from profiler_bench.catalog.manifest import Column, Manifest, Table
@@ -196,14 +204,99 @@ def test_broad_patterns_are_not_flagged(spark: SparkSession, real: dict[str, Dat
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
-def test_literal_email_pattern_fails_structural_on_sensitive(
+def test_structural_punct_email_pattern_passes_on_sensitive(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
-    leaky = _with_patterns(profile, "customers", "email", [r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}"])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    shaped = _with_patterns(profile, "customers", "email", [r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}"])
+    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def test_k_safe_domain_suffix_passes_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    shaped = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@example\.com"])
+    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def test_rare_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    k = profile.privacy.min_value_count
+    order = Window.orderBy("customer_id")
+    rare = real["customers"].withColumn(
+        "email",
+        F.when(F.row_number().over(order) < k, F.lit("user@rare-domain.test")).otherwise(F.col("email")),
+    )
+    frames = {**real, "customers": rare}
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@rare-domain\.test"])
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_local_literal_with_domain_suffix_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    leaky = _with_patterns(profile, "customers", "email", [r"john@example\.com"])
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_absent_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@missing\.example"])
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_case_merged_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    """Exact spelling below k must fail even when other casings would push the merged count over k."""
+    k = profile.privacy.min_value_count
+    order = Window.orderBy("customer_id")
+    # k-1 exact "CaseDomain.test", plus enough "casedomain.test" that a case-folded count would be >= k.
+    cased = real["customers"].withColumn(
+        "email",
+        F.when(F.row_number().over(order) < k, F.lit("user@CaseDomain.test"))
+        .when(F.row_number().over(order) < 2 * k, F.lit("user@casedomain.test"))
+        .otherwise(F.col("email")),
+    )
+    frames = {**real, "customers": cased}
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@CaseDomain\.test"])
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_multi_at_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    """Rows with more than one '@' must not count toward the domain's k threshold."""
+    k = profile.privacy.min_value_count
+    order = Window.orderBy("customer_id")
+    # k-1 single-@ values, plus enough multi-@ values whose last segment is the domain.
+    multi = real["customers"].withColumn(
+        "email",
+        F.when(F.row_number().over(order) < k, F.lit("user@MultiAt.domain"))
+        .when(F.row_number().over(order) < 2 * k, F.lit("a@b@MultiAt.domain"))
+        .otherwise(F.col("email")),
+    )
+    frames = {**real, "customers": multi}
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@MultiAt\.domain"])
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert not score.passed
 
 
@@ -983,6 +1076,51 @@ def test_k_safe_cross_column_collision_is_excused(
         assert detail[name].passed, detail[name].detail
         assert detail[name].detail[privacy.EXCUSED] >= 1.0
     assert detail["profile.sensitive_value_leaks"].detail[privacy.EXCUSED] >= 2.0
+
+
+def test_k_safe_numeric_atom_is_a_value_leak_candidate(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    k = profile.privacy.min_value_count
+    row = real["order_items"].groupBy("quantity").count().where(F.col("count") >= k).orderBy(F.desc("count")).first()
+    assert row is not None
+    literal = str(row["quantity"])
+    data = profile.model_dump(mode="json")
+    items = next(t for t in data["tables"] if t["name"] == "order_items")
+    column = next(c for c in items["columns"] if c["name"] == "quantity")
+    column["numeric"] = {**(column.get("numeric") or {}), "top_values": [{"value": int(literal), "frequency": 0.5}]}
+
+    candidate = Profile.model_validate(data)
+    candidates = privacy._build_candidate_set(candidate, {}, load_config())
+    expected_path = next(item.path for item in candidates.exacts if item.text == literal)
+
+    assert expected_path.endswith(".numeric.top_values[0].value")
+    assert privacy._is_literal_audit_path(expected_path)
+
+
+def test_numeric_atom_guard_audits_real_k_extremes_and_sensitivity(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([(1,)] * 9 + [(2,)] * 11, "n int")
+    column = ColumnProfile(
+        name="n",
+        logical_type=LogicalType.INT32,
+        source_type="int",
+        nullable=False,
+        null_fraction=0.0,
+        numeric=NumericStats(top_values=[NumericValueFrequency(value=1, frequency=0.5)]),
+    )
+    candidate = Profile(
+        spec_version="0.5.0",
+        created_at="2026-01-01T00:00:00Z",
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED),
+        tables=[TableProfile(name="t", row_count=20, columns=[column])],
+    )
+
+    violations = privacy._k_violations(candidate, {"t": frame}, {}, 0, load_config(), {("t", "n")})
+
+    assert violations["t.n numeric top_values"] == 1.0
+    assert violations["t.n suppressed numeric extremes"] == 1.0
+    assert violations["t.n sensitive numeric top_values"] == 1.0
 
 
 def test_collision_with_a_sub_k_literal_fails(

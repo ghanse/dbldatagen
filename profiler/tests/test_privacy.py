@@ -25,6 +25,54 @@ def top_values(*frequencies: float) -> dict[str, Any]:
     return {"top_values": [{"value": f"v{i}", "frequency": f} for i, f in enumerate(frequencies)]}
 
 
+def numeric_top_values(*entries: tuple[object, float]) -> dict[str, Any]:
+    return {"top_values": [{"value": value, "frequency": frequency} for value, frequency in entries]}
+
+
+def numeric_profile(minimal_profile: dict[str, Any], stats: dict[str, Any], **overrides: object) -> dict[str, Any]:
+    table = minimal_profile["tables"][0]
+    table["row_count"] = 1000
+    table["columns"].append(
+        {
+            "name": "n",
+            "logical_type": "int64",
+            "source_type": "long",
+            "nullable": False,
+            "null_fraction": 0.0,
+            "numeric": stats,
+            **overrides,
+        }
+    )
+    return minimal_profile
+
+
+def test_numeric_top_values_are_k_safe_distinct_and_bounded(minimal_profile: dict[str, Any]) -> None:
+    load_profile(numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(("1", 0.01), ("2", 0.9))))
+    for entries, message in [
+        ((("1", 0.009),), "fewer than 10"),
+        ((("1", 0.5), (1, 0.5)), "must be distinct"),
+        ((("1", 0.6), ("2", 0.5)), "sum to at most 1"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            load_profile(numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(*entries)))
+
+
+def test_numeric_top_values_use_exact_types_and_reject_sensitive_columns(minimal_profile: dict[str, Any]) -> None:
+    invalid = numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values((2**63 - 1, 0.5)))
+    with pytest.raises(ValidationError, match="not valid int64 literals"):
+        load_profile(invalid)
+    sensitive = {
+        "pii_class": "account_id",
+        "sensitivity": "quasi_identifier",
+        "confidence": 1.0,
+        "evidence": [],
+    }
+    with pytest.raises(ValidationError, match="sensitive columns cannot carry numeric top_values"):
+        load_profile(
+            numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(("1", 0.5)), semantic=sensitive)
+        )
+
+
 def enumeration(min_value_count: int) -> dict[str, Any]:
     """Returns an enumeration constraint on column `s`."""
     return {
@@ -281,6 +329,72 @@ def test_quantiles_require_k_rows_per_grid_interval(minimal_profile: dict[str, A
 
     with pytest.raises(ValidationError, match="quantiles require at least 60 non-null values"):
         load_profile(minimal_profile, strict=True)
+
+
+def dense_quantiles(steps: int, *, ends: bool = True) -> list[dict[str, Any]]:
+    """Returns quantiles at every 1/`steps`, optionally without q=0 and q=1."""
+    points = range(steps + 1) if ends else range(1, steps)
+    return [{"q": i / steps, "value": float(i)} for i in points]
+
+
+@pytest.mark.parametrize("extremes", ["exact", "suppressed"])
+def test_strict_validation_rejects_a_dense_grid_on_too_few_rows(minimal_profile: dict[str, Any], extremes: str) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10, "extremes": extremes}
+    minimal_profile["tables"][0]["row_count"] = 60
+    quantiles = dense_quantiles(100, ends=extremes == "exact")
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(copy.deepcopy(minimal_profile))
+    with pytest.raises(ValidationError, match="quantile intervals cover fewer than 10 rows"):
+        load_profile(minimal_profile, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("quantiles", "ok"),
+    [
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.83, "value": 9.0}], True),
+        ([{"q": 0.16, "value": 1.0}, {"q": 0.83, "value": 9.0}], False),
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.84, "value": 9.0}], False),
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.33, "value": 5.0}, {"q": 0.83, "value": 9.0}], False),
+    ],
+)
+def test_strict_quantile_intervals_include_the_implicit_ends(
+    minimal_profile: dict[str, Any], quantiles: list[dict[str, Any]], ok: bool
+) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10, "extremes": "suppressed"}
+    minimal_profile["tables"][0]["row_count"] = 60
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+    if ok:
+        load_profile(minimal_profile, strict=True)
+    else:
+        with pytest.raises(ValidationError, match="quantile intervals cover fewer than 10 rows"):
+            load_profile(minimal_profile, strict=True)
+
+
+@pytest.mark.parametrize(
+    "positions",
+    [[0.0, 0.5, 0.5, 1.0], [0.0, 0.25, 0.75, 0.5, 1.0], [0.0, 0.0, 0.5, 1.0], [0.5, 1.0, 1.0]],
+)
+def test_strict_quantile_positions_must_be_strictly_increasing(
+    minimal_profile: dict[str, Any], positions: list[float]
+) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10}
+    minimal_profile["tables"][0]["row_count"] = 1000
+    quantiles = [{"q": q, "value": float(i)} for i, q in enumerate(positions)]
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(copy.deepcopy(minimal_profile))
+    with pytest.raises(ValidationError, match="quantile positions must be strictly increasing"):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_strict_quantile_intervals_tolerate_float_rounding(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10}
+    minimal_profile["tables"][0]["row_count"] = 200
+    quantiles = [{"q": i / 100, "value": float(i)} for i in range(0, 101, 5)]
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(minimal_profile, strict=True)
 
 
 @pytest.mark.parametrize(("coverage", "ok"), [(0.02, True), (0.018, False)])

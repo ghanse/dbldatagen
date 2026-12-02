@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -72,6 +72,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Pattern,
     PiiClass,
     PrivacyPolicy,
@@ -80,6 +81,7 @@ from dbldatagen_profiler.model import (
     RangeConstraint,
     Relationship,
     RelationshipConditioning,
+    RepetitionBucket,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
@@ -184,7 +186,13 @@ def score_privacy(
         for path, category in sensitive_columns(table).items()
         if category in VALUE_LEAK_CATEGORIES
     }
-    risks = _pattern_risks(profile, config, sensitive)
+    direct_identifiers = {
+        (table.name, path)
+        for table in manifest.tables
+        for path, category in sensitive_columns(table).items()
+        if category == "direct_identifier"
+    }
+    risks = _pattern_risks(profile, config, sensitive, real=real, direct_identifiers=direct_identifiers)
     safe = _k_safe_top_values(profile, manifest, real)
     leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
     violations = _k_violations(profile, real, risks, seed, config, sensitive)
@@ -734,9 +742,11 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             id(column): prefix for prefix, column in _indexed_columns(table.columns, f"$.tables[{table_index}].columns")
         }
         for path, values, column in _literal_columns(real[table.name], table.columns):
-            if not (column.string and column.string.top_values) or path in covered or column.semantic is not None:
+            string_values = column.string.top_values if column.string and column.string.top_values else []
+            numeric_values = column.numeric.top_values if column.numeric and column.numeric.top_values else []
+            if not (string_values or numeric_values) or path in covered or column.semantic is not None:
                 continue
-            literals = [v.value for v in column.string.top_values]
+            literals = [v.value for v in string_values] + [str(v.value) for v in numeric_values]
             counts = {
                 r["v"]: r["count"]
                 for r in values.selectExpr("CAST(v AS STRING) AS v")
@@ -747,7 +757,9 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             }
             for index, literal in enumerate(literals):
                 if counts.get(literal, 0) >= k:
-                    safe[f"{prefixes[id(column)]}.string.top_values[{index}].value"] = literal.lower()
+                    block = "string" if index < len(string_values) else "numeric"
+                    block_index = index if block == "string" else index - len(string_values)
+                    safe[f"{prefixes[id(column)]}.{block}.top_values[{block_index}].value"] = literal.lower()
     return safe
 
 
@@ -797,7 +809,9 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "TableProfile": frozenset(TableProfile.model_fields),
     "ColumnProfile": frozenset(ColumnProfile.model_fields),
     "DistinctCount": frozenset(DistinctCount.model_fields),
+    "RepetitionBucket": frozenset(RepetitionBucket.model_fields),
     "NumericStats": frozenset(NumericStats.model_fields),
+    "NumericValueFrequency": frozenset(NumericValueFrequency.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
     "TemporalStats": frozenset(TemporalStats.model_fields),
     "BooleanStats": frozenset(BooleanStats.model_fields),
@@ -1009,6 +1023,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".patterns": _OBJECT_FIELDS["Pattern"],
     ".top_values": _OBJECT_FIELDS["ValueFrequency"],
     ".quantiles": _OBJECT_FIELDS["Quantile"],
+    ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
@@ -1054,12 +1069,12 @@ _CONSTRAINT_FIELDS = {
 }
 
 
-_MODEL_CLASSES = (
+_MODEL_CLASSES: tuple[type[BaseModel], ...] = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
-    NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
-    KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
-    ConditioningBin, Semantic, SemanticEvidence, SubstitutionDomain,
+    RepetitionBucket, NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats,
+    Pattern, ValueFrequency, Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
+    ExpressionConstraint, Dependency, Relationship, FanOutStats, RelationshipConditioning, ConditioningCell,
+    ConditionedFanOutStats, ConditionedValue, ConditioningBin, Semantic, SemanticEvidence, SubstitutionDomain,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
     r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
@@ -1367,8 +1382,9 @@ class _PatternRisk:
         literals: Per-branch required literals of length at least `privacy.min_literal_len`, flattened.
         json_path: Path of the pattern's `regex` field in the serialized profile JSON.
         budget_exceeded: Whether branch expansion or a length-cap probe exhausted the shared work budget.
-        not_generalized: Whether a sensitive-column pattern failed the literal-free structural rule.
+        not_generalized: Whether a sensitive-column pattern failed the structural generalization rule.
         not_in_dialect: Whether the raw source failed the allowlisted portable dialect check.
+        k_safe_domain: Verified literal domain suffix after `@` on a direct-identifier column, else `None`.
     """
 
     compiled: re.Pattern[str]
@@ -1380,19 +1396,28 @@ class _PatternRisk:
     budget_exceeded: bool = False
     not_generalized: bool = False
     not_in_dialect: bool = False
+    k_safe_domain: str | None = None
 
 
 _NEVER = re.compile(r"(?!)")
 
 
 def _pattern_risks(
-    profile: Profile, config: MetricsConfig, sensitive: set[tuple[str, str]]
+    profile: Profile,
+    config: MetricsConfig,
+    sensitive: set[tuple[str, str]],
+    *,
+    real: Mapping[str, DataFrame] | None = None,
+    direct_identifiers: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str, int], _PatternRisk]:
     """Returns the risk of every profile regex, keyed by table, column path, and pattern index."""
     limits = config.privacy
+    k = profile.privacy.min_value_count
+    direct_identifiers = direct_identifiers or set()
     risks = {}
     dump = profile.model_dump(mode="json")
     json_paths = _pattern_paths_from_dump(dump)
+    domain_counts: dict[tuple[str, str, str], int] = {}
     for table in profile.tables:
         for path, column in _profile_paths(table.columns, ""):
             stats_ = column.string
@@ -1412,7 +1437,20 @@ def _pattern_risks(
                     )
                     continue
                 on_sensitive = (table.name, path) in sensitive
-                not_generalized = on_sensitive and not regex.is_generalized(source)
+                not_generalized = False
+                k_safe_domain: str | None = None
+                if on_sensitive and not regex.is_generalized(source):
+                    domain = regex.k_safe_domain_suffix(source)
+                    allowed = (
+                        domain is not None
+                        and (table.name, path) in direct_identifiers
+                        and real is not None
+                        and table.name in real
+                        and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                    )
+                    not_generalized = not allowed
+                    if allowed:
+                        k_safe_domain = domain
                 budget_exceeded = False
                 branches: tuple[str, ...]
                 if on_sensitive:
@@ -1435,7 +1473,7 @@ def _pattern_risks(
                     f
                     for branch in branches
                     for f in regex.required_literals(branch)
-                    if len(f) >= limits.min_literal_len
+                    if len(f) >= limits.min_literal_len and not _domain_factor(f, k_safe_domain)
                 )
                 branch_compiled = tuple(re.compile(branch) for branch in branches)
                 risks[(table.name, path, i)] = _PatternRisk(
@@ -1445,10 +1483,40 @@ def _pattern_risks(
                     branch_compiled,
                     literals,
                     json_path,
-                    budget_exceeded,
-                    not_generalized,
+                    budget_exceeded=budget_exceeded,
+                    not_generalized=not_generalized,
+                    k_safe_domain=k_safe_domain,
                 )
     return risks
+
+
+def _domain_row_count(
+    frame: DataFrame,
+    table: str,
+    path: str,
+    domain: str,
+    cache: dict[tuple[str, str, str], int],
+) -> int:
+    """Returns how many rows of `path` equal `local@domain` with exactly one `@` (case-sensitive domain)."""
+    key = (table, path, domain)
+    if key not in cache:
+        expr = ".".join(identifier(part) for part in path.split("."))
+        cache[key] = (
+            frame.selectExpr(f"CAST({expr} AS STRING) AS v")
+            .where(F.col("v").isNotNull())
+            .where(F.size(F.split(F.col("v"), "@")) == 2)
+            .where(F.element_at(F.split(F.col("v"), "@"), 2) == F.lit(domain))
+            .count()
+        )
+    return cache[key]
+
+
+def _domain_factor(factor: str, domain: str | None) -> bool:
+    """True when `factor` is only the verified domain (or `@domain`), so it is not a value leak by itself."""
+    if domain is None:
+        return False
+    literal = factor.replace("\\", "")
+    return literal in (domain, f"@{domain}")
 
 
 def _pattern_paths_from_dump(dump: object) -> dict[tuple[str, str, int], str]:
@@ -1584,6 +1652,15 @@ def _build_candidate_set(
     texts.append(_TextCandidate(_decode_profile_text(joined).casefold().replace("\\", ""), "$"))
     exacts: list[_TextCandidate] = []
     factors: list[_TextCandidate] = []
+    for table_index, table in enumerate(profile.tables):
+        prefix = f"$.tables[{table_index}].columns"
+        for column_path, column in _indexed_columns(table.columns, prefix):
+            for index, item in enumerate(column.numeric.top_values or [] if column.numeric else []):
+                candidate = _TextCandidate(
+                    str(item.value).casefold(), f"{column_path}.numeric.top_values[{index}].value"
+                )
+                exacts.append(candidate)
+                texts.append(candidate)
     budget_exceeded = False
     for risk in risks.values():
         if risk.not_in_dialect or not risk.json_path:
@@ -1959,6 +2036,7 @@ def _k_violations(
         for path, values, column in _literal_columns(df, table.columns):
             if column.string and column.string.top_values:
                 listed.append((f"{path} top_values", values, [v.value for v in column.string.top_values]))
+            _audit_numeric_top_values(table.name, path, values, column, profile, sensitive, listed, violations)
             if (table.name, path) in sensitive:
                 continue
             budget_hits += _pattern_k_sources(
@@ -2000,6 +2078,31 @@ def _k_violations(
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
     return violations
+
+
+def _audit_numeric_top_values(
+    table: str,
+    path: str,
+    values: DataFrame,
+    column: ColumnProfile,
+    profile: Profile,
+    sensitive: set[tuple[str, str]],
+    listed: list[tuple[str, DataFrame, list[str]]],
+    violations: dict[str, float],
+) -> None:
+    if not column.numeric or not column.numeric.top_values:
+        return
+    literals = [str(value.value) for value in column.numeric.top_values]
+    listed.append((f"{path} numeric top_values", values, literals))
+    if (table, path) in sensitive:
+        violations[f"{table}.{path} sensitive numeric top_values"] = float(len(literals))
+    if profile.privacy.extremes != ValueTreatment.SUPPRESSED:
+        return
+    extrema = values.agg(F.min("v").alias("min"), F.max("v").alias("max")).first()
+    suppressed = {str(extrema["min"]), str(extrema["max"])} if extrema is not None else set()
+    exposed = sum(literal in suppressed for literal in literals)
+    if exposed:
+        violations[f"{table}.{path} suppressed numeric extremes"] = float(exposed)
 
 
 def _parents_in_conditioning_cell(

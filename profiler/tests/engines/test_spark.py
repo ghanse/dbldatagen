@@ -4,6 +4,7 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from itertools import pairwise
 
 import jsonschema
 import pytest
@@ -21,6 +22,8 @@ from dbldatagen_profiler.model import (
     Sensitivity,
     TableProfile,
     ValueTreatment,
+    dump_profile,
+    load_profile,
     profile_json_schema,
 )
 from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
@@ -706,20 +709,97 @@ FULL_GRID = [0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0]
 @pytest.mark.parametrize(
     ("rows", "grid"),
     [
-        (60, CORE_GRID),
+        (60, [0.0, 0.25, 0.5, 0.75, 1.0]),
         (199, CORE_GRID),
         (200, [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0]),
         (999, [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 1.0]),
         (1000, FULL_GRID),
     ],
 )
-def test_tail_quantiles_need_k_rows_beyond_them(spark: SparkSession, rows: int, grid: list[float]) -> None:
-    frame = spark.range(rows).selectExpr("id * 1.5 AS number", "date_add(DATE '2026-01-01', CAST(id AS INT)) AS day")
-    columns = profile_dataframe("quantiles", frame).tables[0].columns
+def test_temporal_tail_quantiles_need_k_rows_beyond_them(spark: SparkSession, rows: int, grid: list[float]) -> None:
+    frame = spark.range(rows).selectExpr("date_add(DATE '2026-01-01', CAST(id AS INT)) AS day")
+    column = profile_dataframe("quantiles", frame).tables[0].columns[0]
 
-    assert columns[0].numeric is not None and columns[1].temporal is not None
-    assert [item.q for item in columns[0].numeric.quantiles or []] == grid
-    assert [item.q for item in columns[1].temporal.quantiles or []] == grid
+    assert column.temporal is not None
+    assert [item.q for item in column.temporal.quantiles or []] == grid
+
+
+@pytest.mark.parametrize(
+    ("rows", "steps"),
+    [
+        (60, [0, 17, 34, 51, 68, 100]),
+        (150, [*range(0, 92, 7), 100]),
+        (200, [*range(0, 100, 5), 100]),
+        (999, [*range(0, 100, 2), 100]),
+        (1000, list(range(101))),
+    ],
+)
+def test_numeric_quantiles_are_dense_with_k_rows_per_interval(spark: SparkSession, rows: int, steps: list[int]) -> None:
+    frame = spark.range(rows).selectExpr("id * 1.5 AS number")
+    stats = profile_dataframe("quantiles", frame).tables[0].columns[0].numeric
+
+    assert stats is not None
+    grid = [item.q for item in stats.quantiles or []]
+    assert grid == [step / 100 for step in steps]
+    assert all(rows * (right - left) >= 10 - 1e-9 for left, right in pairwise(grid))
+
+
+@pytest.mark.parametrize("extremes", [ValueTreatment.EXACT, ValueTreatment.SUPPRESSED])
+@pytest.mark.parametrize("rows", [60, 61, 73, 99, 100, 150, 199, 333, 999, 1000])
+def test_producer_quantiles_always_pass_strict_validation(
+    spark: SparkSession, rows: int, extremes: ValueTreatment
+) -> None:
+    frame = spark.range(rows).selectExpr(
+        "id * 1.5 AS number", "id * 7 AS wide_long", "date_add(DATE '2026-01-01', CAST(id AS INT)) AS day"
+    )
+    profile = profile_dataframe("quantiles", frame, privacy=PrivacyPolicy(extremes=extremes))
+
+    load_profile(dump_profile(profile), strict=True)
+
+
+def test_dense_int64_quantiles_are_exact_integers(spark: SparkSession) -> None:
+    frame = spark.range(1000).selectExpr(f"{2**62} + id * id AS big")
+    stats = profile_dataframe("quantiles", frame).tables[0].columns[0].numeric
+
+    assert stats is not None and stats.histogram is None and stats.quantiles is not None
+    assert [item.q for item in stats.quantiles] == [step / 100 for step in range(101)]
+    values = [int(str(item.value)) for item in stats.quantiles]
+    assert all(isinstance(item.value, str) for item in stats.quantiles)
+    assert values == sorted(values)
+    assert values[0] == 2**62
+    assert abs(values[-1] - (2**62 + 999 * 999)) <= 2**10
+
+
+@pytest.mark.parametrize(("numeric_columns", "steps"), [(50, list(range(101))), (51, list(range(0, 101, 5)))])
+def test_wide_tables_cap_the_numeric_quantile_grid(spark: SparkSession, numeric_columns: int, steps: list[int]) -> None:
+    frame = spark.range(1000).selectExpr(*(f"id * {i + 1}.5 AS x{i}" for i in range(numeric_columns)), "'a' AS s")
+    columns = profile_dataframe("wide", frame).tables[0].columns
+
+    assert all(column.numeric is not None for column in columns[:-1])
+    assert {tuple(item.q for item in column.numeric.quantiles or []) for column in columns[:-1] if column.numeric} == {
+        tuple(step / 100 for step in steps)
+    }
+
+
+def test_dense_numeric_quantiles_follow_a_bimodal_mixture(spark: SparkSession) -> None:
+    frame = spark.range(1000).selectExpr(
+        "IF(id % 2 = 0, CAST(id AS DOUBLE) / 1000, 100 + CAST(id AS DOUBLE) / 1000) AS x"
+    )
+    stats = profile_dataframe("quantiles", frame).tables[0].columns[0].numeric
+
+    assert stats is not None and stats.quantiles is not None
+    values = {item.q: float(item.value) for item in stats.quantiles}
+    assert values[0.49] < 1 and values[0.51] > 100
+
+
+def test_suppressed_extremes_drop_dense_quantile_ends(spark: SparkSession) -> None:
+    policy = PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED)
+    stats = profile_dataframe("private", spark.range(1000).selectExpr("id * 1.5 AS x"), privacy=policy).tables[0]
+    numeric = stats.columns[0].numeric
+
+    assert numeric is not None and numeric.quantiles is not None
+    assert [item.q for item in numeric.quantiles] == [step / 100 for step in range(1, 100)]
+    assert all(item.value not in (0.0, 1498.5) for item in numeric.quantiles)
 
 
 def test_low_cardinality_integers_get_k_anonymous_histogram(spark: SparkSession) -> None:
@@ -883,9 +963,8 @@ def test_lossless_decimal_quantiles(spark: SparkSession) -> None:
 
     assert stats is not None
     quantiles = stats.quantiles or []
-    assert [type(item.value) for item in quantiles] == [str] * 7
+    assert [item.q for item in quantiles] == [0.0, 0.17, 0.34, 0.51, 0.68, 1.0]
     assert [item.value for item in quantiles] == [
-        "1.250000000000000000",
         "1.250000000000000000",
         "1.250000000000000000",
         "1.250000000000000000",
@@ -909,14 +988,14 @@ def test_decimal_quantile_interiors_never_round_trip_through_float(spark: SparkS
     stats = profile_dataframe("lossless", frame).tables[0].columns[0].numeric
 
     assert stats is not None
-    assert [item.value for item in stats.quantiles or []] == [
-        "1.0000000000",
-        "1.0000000000",
-        "2.0000000001",
-        "4.0000000001",
-        "6.0000000001",
-        "9.0000000000",
-        "9.0000000000",
+    assert [(item.q, item.value) for item in stats.quantiles or []] == [
+        (0.0, "1.0000000000"),
+        (0.15, "2.0000000001"),
+        (0.3, "3.0000000001"),
+        (0.45, "4.0000000001"),
+        (0.6, "5.0000000001"),
+        (0.75, "6.0000000001"),
+        (1.0, "9.0000000000"),
     ]
 
 
@@ -927,11 +1006,11 @@ def test_non_decimal_quantile_result_omits_all_decimal_quantiles() -> None:
         "c0_non_null": 60,
         "c0_min": low,
         "c0_max": high,
-        "c0_quantiles": [low, low, low, low, 3.0000000001, Decimal("5.0000000000"), high, high, high, high, high],
+        "c0_quantiles": [low] * 51 + [3.0000000001] + [high] * 49,
     }
 
     assert _numeric_stats(T.DecimalType(38, 10), values, "c0", PrivacyPolicy()).quantiles is None
-    values["c0_quantiles"] = [low, low, low, low, Decimal("3.000000001"), low, high, high, high, high, high]
+    values["c0_quantiles"] = [low] * 51 + [Decimal("3.000000001")] + [high] * 49
     assert _numeric_stats(T.DecimalType(38, 10), values, "c0", PrivacyPolicy()).quantiles is None
 
 
@@ -942,7 +1021,7 @@ def test_non_integral_quantile_result_omits_all_int64_quantiles() -> None:
         "c0_non_null": 60,
         "c0_min": low,
         "c0_max": high,
-        "c0_quantiles": [low, low, low, low, float(low + 25), low + 50, high, high, high, high, high],
+        "c0_quantiles": [low] * 34 + [float(low + 25)] + [high] * 66,
     }
 
     assert _numeric_stats(T.LongType(), values, "c0", PrivacyPolicy()).quantiles is None

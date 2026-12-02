@@ -45,7 +45,7 @@ from dbldatagen_profiler.model import (
     ValueTreatment,
     canonicalize_iso_fraction,
 )
-from dbldatagen_profiler.model.profile import QUANTILE_INTERVALS
+from dbldatagen_profiler.model.profile import QUANTILE_INTERVALS, interval_holds_k
 from dbldatagen_profiler.pii.detect import analyze_table
 from dbldatagen_profiler.pii.policy import PiiAction, PiiPolicy
 
@@ -73,7 +73,14 @@ _INTEGER_BITS: dict[type[T.DataType], int] = {T.ByteType: 7, T.ShortType: 15, T.
 # making each aggregate sketch unnecessarily large. Spark documents accuracy as an
 # inverse relative-error bound; 10,000 therefore targets 1e-4 rank error.
 _QUANTILE_GRID = (0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1.0)
-_TAIL_QUANTILES = frozenset({0.01, 0.05, 0.95, 0.99})
+# Numeric columns get a denser grid so piecewise-linear reconstruction keeps mixture modes,
+# heavy tails, and wide ranges. Both grids are thinned per column to k rows per interval.
+_NUMERIC_QUANTILE_STEPS = 100
+_NUMERIC_QUANTILE_GRID = tuple(step / _NUMERIC_QUANTILE_STEPS for step in range(_NUMERIC_QUANTILE_STEPS + 1))
+# Tables with more numeric columns than this keep at most every fifth dense knot (a 1/20 grid),
+# which bounds profile growth on wide tables to about 1.6x the 11-point grid.
+_DENSE_QUANTILE_MAX_COLUMNS = 50
+_WIDE_TABLE_QUANTILE_WIDTH = 0.05
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
 _MAX_TOP_VALUES = 32
@@ -266,6 +273,8 @@ def _profile_table(
         )
     )
     row_count = int(values["__row_count"])
+    numeric_columns = sum(isinstance(field.dataType, _NUMERIC_TYPES) for field in df.schema.fields)
+    quantile_width = _WIDE_TABLE_QUANTILE_WIDTH if numeric_columns > _DENSE_QUANTILE_MAX_COLUMNS else 0.0
     columns = [
         _column_from_aggregate(
             field,
@@ -275,6 +284,7 @@ def _profile_table(
             privacy,
             nested=False,
             df=df,
+            quantile_width=quantile_width,
             emit_string_values=emit_string_values,
         )
         for index, field in enumerate(df.schema.fields)
@@ -865,7 +875,7 @@ def _order_sensitive_expressions(
         return [column], [
             F.avg(approximate).alias(f"{prefix}_mean"),
             F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
-            F.percentile_approx(column, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
+            F.percentile_approx(column, list(_NUMERIC_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
         ]
     if isinstance(data_type, _string_types()):
         length = F.length(column)
@@ -894,6 +904,7 @@ def _column_from_aggregate(
     nested: bool,
     df: DataFrame,
     emit_string_values: bool,
+    quantile_width: float = 0.0,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -911,7 +922,7 @@ def _column_from_aggregate(
     if isinstance(field.dataType, T.DecimalType):
         attributes.update(precision=field.dataType.precision, scale=field.dataType.scale)
     if isinstance(field.dataType, _NUMERIC_TYPES):
-        attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy)
+        attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy, quantile_width)
     elif isinstance(field.dataType, _string_types()):
         attributes["string"] = StringStats(
             length=_length_stats(values, prefix, include_stddev=False),
@@ -1184,11 +1195,17 @@ def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[V
 
 
 def _numeric_stats(
-    data_type: T.DataType, values: Mapping[str, Any], prefix: str, privacy: PrivacyPolicy
+    data_type: T.DataType,
+    values: Mapping[str, Any],
+    prefix: str,
+    privacy: PrivacyPolicy,
+    quantile_width: float = 0.0,
 ) -> NumericStats:
     include_extremes = privacy.extremes != ValueTreatment.SUPPRESSED
     histogram = _histogram(values.get(f"{prefix}_value_counts"), data_type, privacy)
-    raw_quantiles = None if histogram else _supported_quantiles(values, prefix, privacy)
+    raw_quantiles = (
+        None if histogram else _supported_quantiles(values, prefix, privacy, _NUMERIC_QUANTILE_GRID, quantile_width)
+    )
     if not _exact_quantile_types(raw_quantiles, data_type):
         raw_quantiles = None
     return NumericStats(
@@ -1243,20 +1260,31 @@ def _histogram(counts: list[tuple[int, int]] | None, data_type: T.DataType, priv
 
 
 def _supported_quantiles(
-    values: Mapping[str, Any], prefix: str, privacy: PrivacyPolicy
+    values: Mapping[str, Any],
+    prefix: str,
+    privacy: PrivacyPolicy,
+    grid: tuple[float, ...],
+    min_width: float = 0.0,
 ) -> list[tuple[float, Any]] | None:
-    """Returns (q, value) pairs with enough non-null support.
+    """Returns (q, value) pairs of `grid` thinned so every interval covers `min_value_count` non-null rows.
 
-    The core grid needs `min_value_count` rows per core interval; a tail point `q` also needs
-    `min_value_count` rows between it and the nearer extreme.
+    An interior point is kept when the interval from the last kept point and the interval to q=1 both cover k rows
+    and are at least `min_width` wide, so dropping q=0 or q=1 later (suppressed extremes) still leaves k rows beyond
+    every remaining point.
     """
     raw = values.get(f"{prefix}_quantiles")
     support = values.get(f"{prefix}_non_null")
     k = privacy.min_value_count
     if not isinstance(raw, list) or not isinstance(support, int) or support < k * QUANTILE_INTERVALS:
         return None
-    pairs = zip(_QUANTILE_GRID, raw, strict=True)
-    return [(q, value) for q, value in pairs if q not in _TAIL_QUANTILES or support * min(q, 1 - q) >= k]
+    kept: list[tuple[float, Any]] = []
+    last = 0.0
+    for q, value in zip(grid, raw, strict=True):
+        width = min(q - last, 1.0 - q)
+        if q in (0.0, 1.0) or (interval_holds_k(width, support, k) and width >= min_width - 1e-9):
+            kept.append((q, value))
+            last = q
+    return kept
 
 
 def _exact_quantile_types(pairs: list[tuple[float, Any]] | None, data_type: T.DataType) -> bool:
@@ -1319,7 +1347,7 @@ def _temporal_stats(
     data_type: T.DataType, values: Mapping[str, Any], prefix: str, privacy: PrivacyPolicy
 ) -> TemporalStats:
     include_extremes = privacy.extremes != ValueTreatment.SUPPRESSED
-    raw_quantiles = _supported_quantiles(values, prefix, privacy)
+    raw_quantiles = _supported_quantiles(values, prefix, privacy, _QUANTILE_GRID)
     minimum = _encode_temporal(values.get(f"{prefix}_min"), data_type)
     maximum = _encode_temporal(values.get(f"{prefix}_max"), data_type)
     return TemporalStats(

@@ -515,3 +515,59 @@ def test_decimal_literals_fit_precision_and_scale(
     for value in invalid:
         with pytest.raises(ValidationError):
             ColumnProfile.model_validate(column(**extra, numeric={"min": value}))
+
+
+def test_repetition_accepts_contiguous_value_free_buckets() -> None:
+    parsed = ColumnProfile.model_validate(
+        column(
+            distinct_count={"value": 20, "exact": True},
+            repetition=[
+                {"min": 1, "max": 1, "distinct_count": 10},
+                {"min": 2, "max": 4, "distinct_count": 10},
+            ],
+        )
+    )
+    assert parsed.repetition is not None
+    assert sum(bucket.distinct_count for bucket in parsed.repetition) == 20
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"logical_type": "float64", "source_type": "double"},
+        {"repetition": [{"min": 0, "max": 1, "distinct_count": 10}]},
+        {"repetition": [{"min": 2, "max": 1, "distinct_count": 10}]},
+        {"repetition": [{"min": 2, "max": 3, "distinct_count": 10}]},
+        {
+            "repetition": [
+                {"min": 1, "max": 1, "distinct_count": 10},
+                {"min": 3, "max": 4, "distinct_count": 10},
+            ]
+        },
+        {
+            "repetition": [
+                {"min": 1, "distinct_count": 10},
+                {"min": 2, "max": 4, "distinct_count": 10},
+            ]
+        },
+        {
+            "distinct_count": {"value": 19, "exact": True},
+            "repetition": [{"min": 1, "max": 2, "distinct_count": 20}],
+        },
+    ],
+)
+def test_repetition_rejects_invalid_shapes(overrides: dict[str, object]) -> None:
+    values: dict[str, object] = {"repetition": [{"min": 1, "max": 2, "distinct_count": 10}]}
+    values.update(overrides)
+    with pytest.raises(ValidationError, match=r"repetition|Repetition"):
+        ColumnProfile.model_validate(column(**values))
+
+
+def test_repetition_enforces_privacy_and_row_mass(minimal_profile: dict[str, Any]) -> None:
+    target = minimal_profile["tables"][0]["columns"][0]
+    target["repetition"] = [{"min": 1, "max": 1, "distinct_count": 2}]
+    with pytest.raises(ValidationError, match="at least 10 distinct"):
+        load_profile(minimal_profile)
+    target["repetition"] = [{"min": 1, "max": 1, "distinct_count": 10}]
+    with pytest.raises(ValidationError, match="cannot cover 2 non-null"):
+        load_profile(minimal_profile)

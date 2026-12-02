@@ -241,12 +241,284 @@ def _generate_scalar(
     else:
         values = [None] * count
         report.add(path, "unmet", "logical_type")
-    if kind == LogicalType.STRING and column.string and column.string.top_values:
+    if column.repetition is not None:
+        return _apply_repetition(column, values, count, rng, report, path)
+    if (kind == LogicalType.STRING and column.string and column.string.top_values) or (
+        column.numeric and column.numeric.top_values
+    ):
         return values
     return _apply_pool(column, values, rng, report, path, uniforms)
 
 
-def _ordered_values(  # noqa: PLR0912, PLR0915
+def _apply_repetition(
+    column: ColumnProfile,
+    values: list[Any],
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[Any]:
+    """Assigns anonymous generated values to rows with the declared frequency-of-frequencies."""
+    buckets = column.repetition or []
+    if not buckets or not count:
+        return values
+    declared_sizes = [bucket.distinct_count for bucket in buckets]
+    declared_low = sum(bucket.min * size for bucket, size in zip(buckets, declared_sizes, strict=True))
+    declared_high = sum(
+        (bucket.max if bucket.max is not None else count) * size
+        for bucket, size in zip(buckets, declared_sizes, strict=True)
+    )
+    if declared_low <= count <= declared_high:
+        bucket_sizes = declared_sizes
+    else:
+        representative = sum(
+            (bucket.min if bucket.max is None else (bucket.min + bucket.max) / 2) * bucket.distinct_count
+            for bucket in buckets
+        )
+        scale = count / max(representative, 1)
+        bucket_sizes = [max(1, round(bucket.distinct_count * scale)) for bucket in buckets]
+    minimums = np.repeat([bucket.min for bucket in buckets], bucket_sizes).astype(int)
+    maximums = np.repeat([bucket.max if bucket.max is not None else count for bucket in buckets], bucket_sizes).astype(
+        int
+    )
+    while int(minimums.sum()) > count and len(minimums) > 1:
+        index = int(np.argmax(minimums))
+        minimums, maximums = np.delete(minimums, index), np.delete(maximums, index)
+    if int(minimums.sum()) > count:
+        minimums[0] = count
+        maximums[0] = max(count, maximums[0])
+    while int(maximums.sum()) < count:
+        minimums = np.append(minimums, buckets[-1].min)
+        maximums = np.append(maximums, buckets[-1].max if buckets[-1].max is not None else count)
+    counts = minimums.copy()
+    _adjust_variable_counts(counts, count, minimums, maximums, rng)
+    pool: list[Any] = []
+    for index in range(len(counts)):
+        candidate = values[index % len(values)]
+        if candidate in pool:
+            candidate = _unique_value(candidate, index, column, pool)
+            while candidate in pool:
+                candidate = _unique_value(candidate, index + len(pool), column, pool)
+        pool.append(candidate)
+    result = [value for value, repeats in zip(pool, counts, strict=True) for _ in range(int(repeats))]
+    rng.shuffle(result)
+    report.add(path, "used", "repetition")
+    if column.distinct_count is not None:
+        report.add(path, "used", "distinct_count")
+    return result
+
+
+def _ordered_values(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray | None,
+) -> list[Any]:
+    top_values = column.numeric.top_values if column.numeric and column.numeric.top_values else []
+    if not top_values:
+        return _ordered_distribution(column, count, rng, report, path, uniforms)
+
+    full_coverage = math.isclose(sum(item.frequency for item in top_values), 1.0, rel_tol=0.0, abs_tol=1e-9)
+    atom_counts = (
+        _largest_remainder_counts(top_values, count)
+        if full_coverage
+        else [round(count * item.frequency) for item in top_values]
+    )
+    atoms = [
+        _literal(item.value, column)
+        for item, item_count in zip(top_values, atom_counts, strict=True)
+        for _index in range(item_count)
+    ][:count]
+    report.add(path, "used", "numeric.top_values")
+
+    remaining = count - len(atoms)
+    remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
+    atom_set = set(atoms)
+    residual = _ordered_residual(column, remaining, rng, report, path, remaining_uniforms, top_values)
+    if len(residual) < remaining:
+        atom_counts = _largest_remainder_counts(top_values, count)
+        atoms = [
+            _literal(item.value, column)
+            for item, item_count in zip(top_values, atom_counts, strict=True)
+            for _index in range(item_count)
+        ]
+        residual = []
+        atom_set = set(atoms)
+    if column.distinct_count and residual:
+        target = max(1, min(len(residual), column.distinct_count.value - len(atom_set)))
+        unique = sorted(set(residual))
+        if len(unique) > target:
+            positions = np.linspace(0, len(unique) - 1, target, dtype=int)
+            pool = [unique[index] for index in positions]
+            residual = [*pool, *[pool[int(index)] for index in rng.integers(0, len(pool), len(residual) - target)]]
+        report.add(path, "used", "distinct_count")
+    result = [*atoms, *residual]
+    rng.shuffle(result)
+    return result
+
+
+def _largest_remainder_counts(top_values: list[Any], count: int) -> list[int]:
+    """Allocates every slot by quota, breaking equal remainders in profile order."""
+    total = sum(item.frequency for item in top_values)
+    quotas = [count * item.frequency / total for item in top_values]
+    counts = [math.floor(quota) for quota in quotas]
+    order = sorted(range(len(quotas)), key=lambda index: (-(quotas[index] - counts[index]), index))
+    for index in order[: count - sum(counts)]:
+        counts[index] += 1
+    return counts
+
+
+def _ordered_residual(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray | None,
+    top_values: list[Any],
+) -> list[Any]:
+    """Draws the distribution conditional on values not being published atoms."""
+    if not count:
+        return []
+    u = _open_unit(rng.random(count) if uniforms is None else uniforms)
+    stats = column.numeric
+    if stats and stats.histogram:
+        return _histogram_residual(column, count, rng, report, path, u, top_values)
+    if stats and stats.quantiles:
+        intervals = _atom_cdf_intervals(column, stats.quantiles, top_values)
+        return _ordered_distribution(column, count, rng, report, path, _complement_uniforms(u, intervals))
+    return _ordered_distribution(column, count, rng, report, path, uniforms)
+
+
+def _histogram_residual(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray,
+    top_values: list[Any],
+) -> list[Any]:
+    histogram = column.numeric.histogram
+    weights = np.asarray(histogram.counts, dtype=float).copy()
+    total = float(weights.sum())
+    edges = [_exact_number(value, column) for value in histogram.edges]
+    exact_atoms = {_exact_number(value.value, column) for value in top_values}
+    for item in top_values:
+        atom = _exact_number(item.value, column)
+        index = _containing_bin(atom, edges)
+        if index is not None:
+            weights[index] = max(0.0, weights[index] - item.frequency * total)
+    active = np.flatnonzero(weights > 0)
+    if not len(active):
+        return []
+    probabilities = weights[active] / weights[active].sum()
+    selected = active[np.minimum(np.searchsorted(np.cumsum(probabilities), uniforms, side="right"), len(active) - 1)]
+    within = _open_unit(rng.random(count))
+    report.add(path, "used", "numeric.histogram")
+    for field in ("quantiles", "min", "max", "mean", "stddev"):
+        if getattr(column.numeric, field) is not None:
+            report.add(path, "ignored", f"numeric.{field}")
+    if column.logical_type in _INTEGER_TYPES | {LogicalType.DECIMAL}:
+        return [
+            _exact_between_excluding(
+                edges[index],
+                edges[index + 1],
+                float(value),
+                column,
+                exact_atoms,
+                closed=index == len(histogram.counts) - 1,
+            )
+            for index, value in zip(selected, within, strict=True)
+        ]
+    low = np.asarray([float(edges[index]) for index in selected])
+    high = np.asarray([float(edges[index + 1]) for index in selected])
+    raw = _open_interval_between(low, high, within)
+    return [_convert_ordered(value, column) for value in raw]
+
+
+def _containing_bin(value: Decimal, edges: list[Decimal]) -> int | None:
+    for index, (low, high) in enumerate(pairwise(edges)):
+        if low <= value < high or (index == len(edges) - 2 and value == high):
+            return index
+    return None
+
+
+def _atom_cdf_intervals(
+    column: ColumnProfile, quantiles: list[Any], top_values: list[Any]
+) -> list[tuple[float, float]]:
+    ordered = sorted(quantiles, key=lambda item: item.q)
+    intervals: list[tuple[float, float]] = []
+    for item in sorted(top_values, key=lambda entry: _exact_number(entry.value, column)):
+        atom = _exact_number(item.value, column)
+        matches = [point.q for point in ordered if _exact_number(point.value, column) == atom]
+        center = (min(matches) + max(matches)) / 2 if matches else _quantile_position(atom, ordered, column)
+        half = item.frequency / 2
+        intervals.append((max(0.0, center - half), min(1.0, center + half)))
+        if column.logical_type in _INTEGER_TYPES | {LogicalType.DECIMAL}:
+            intervals.extend(_exact_atom_cdf_intervals(atom, ordered, column))
+    return _merge_intervals(intervals)
+
+
+def _quantile_position(value: Decimal, quantiles: list[Any], column: ColumnProfile) -> float:
+    for left, right in pairwise(quantiles):
+        low, high = _exact_number(left.value, column), _exact_number(right.value, column)
+        if low <= value <= high and high != low:
+            return float(left.q) + float((value - low) / (high - low)) * (float(right.q) - float(left.q))
+    return float(min(quantiles, key=lambda point: abs(_exact_number(point.value, column) - value)).q)
+
+
+def _exact_atom_cdf_intervals(atom: Decimal, quantiles: list[Any], column: ColumnProfile) -> list[tuple[float, float]]:
+    quantum = Decimal(1) if column.logical_type in _INTEGER_TYPES else Decimal(1).scaleb(-(column.scale or 0))
+    lower, upper = atom - quantum / 2, atom + quantum / 2
+    result: list[tuple[float, float]] = []
+    for left, right in pairwise(quantiles):
+        low, high = _exact_number(left.value, column), _exact_number(right.value, column)
+        if low == high:
+            if low == atom:
+                result.append((left.q, right.q))
+            continue
+        start = max(0.0, min(1.0, float((lower - low) / (high - low))))
+        end = max(0.0, min(1.0, float((upper - low) / (high - low))))
+        if end > start:
+            width = right.q - left.q
+            result.append((left.q + start * width, left.q + end * width))
+    return result
+
+
+def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for low, high in sorted(intervals):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(high, merged[-1][1]))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def _complement_uniforms(uniforms: np.ndarray, removed: list[tuple[float, float]]) -> np.ndarray:
+    kept: list[tuple[float, float]] = []
+    cursor = 0.0
+    for low, high in removed:
+        if low > cursor:
+            kept.append((cursor, low))
+        cursor = max(cursor, high)
+    if cursor < 1.0:
+        kept.append((cursor, 1.0))
+    if not kept:
+        return np.asarray([], dtype=float)
+    widths = np.asarray([high - low for low, high in kept])
+    scaled = uniforms * widths.sum()
+    cumulative = np.cumsum(widths)
+    indexes = np.minimum(np.searchsorted(cumulative, scaled, side="right"), len(kept) - 1)
+    previous = np.where(indexes == 0, 0.0, cumulative[indexes - 1])
+    result: np.ndarray = np.asarray([kept[index][0] for index in indexes]) + scaled - previous
+    return result
+
+
+def _ordered_distribution(  # noqa: PLR0912, PLR0915
     column: ColumnProfile,
     count: int,
     rng: np.random.Generator,
@@ -412,6 +684,32 @@ def _exact_between(
     width = upper - lower + int(closed)
     units = lower if width <= 0 else lower + min(width - 1, int(uniform * width))
     return _convert_exact(Decimal(units) * quantum, column)
+
+
+def _exact_between_excluding(
+    low: Decimal,
+    high: Decimal,
+    uniform: float,
+    column: ColumnProfile,
+    excluded: set[Decimal],
+    *,
+    closed: bool,
+) -> Any:  # noqa: ANN401
+    quantum = Decimal(1) if column.logical_type in _INTEGER_TYPES else Decimal(1).scaleb(-(column.scale or 0))
+    lower, upper = int(low / quantum), int(high / quantum)
+    width = upper - lower + int(closed)
+    omitted = sorted(
+        {int(value / quantum) - lower for value in excluded if low <= value < high or (closed and value == high)}
+    )
+    available = width - len(omitted)
+    if available <= 0:
+        raise ValueError("numeric.top_values remove all values from a non-empty residual histogram bin")
+    rank = min(available - 1, int(uniform * available))
+    unit = rank
+    for offset in omitted:
+        if offset <= unit:
+            unit += 1
+    return _convert_exact(Decimal(lower + unit) * quantum, column)
 
 
 def _convert_exact(value: Decimal, column: ColumnProfile) -> int | Decimal:

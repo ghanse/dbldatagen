@@ -15,8 +15,8 @@ def with_extras(profile: dict[str, Any], version: str) -> dict[str, Any]:
     return profile
 
 
-def test_spec_version_is_0_5_0() -> None:
-    assert SPEC_VERSION == "0.5.0"
+def test_spec_version_is_0_7_0() -> None:
+    assert SPEC_VERSION == "0.7.0"
 
 
 def test_0_2_profile_with_semantic_evidence_still_loads(minimal_profile: dict[str, Any]) -> None:
