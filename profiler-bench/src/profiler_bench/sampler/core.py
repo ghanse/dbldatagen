@@ -260,16 +260,32 @@ def _ordered_values(
     if not top_values:
         return _ordered_distribution(column, count, rng, report, path, uniforms)
 
-    atoms: list[Any] = []
-    for item in top_values:
-        item_count = min(count - len(atoms), round(count * item.frequency))
-        atoms.extend([_literal(item.value, column)] * item_count)
+    full_coverage = math.isclose(sum(item.frequency for item in top_values), 1.0, rel_tol=0.0, abs_tol=1e-9)
+    atom_counts = (
+        _largest_remainder_counts(top_values, count)
+        if full_coverage
+        else [round(count * item.frequency) for item in top_values]
+    )
+    atoms = [
+        _literal(item.value, column)
+        for item, item_count in zip(top_values, atom_counts, strict=True)
+        for _index in range(item_count)
+    ][:count]
     report.add(path, "used", "numeric.top_values")
 
     remaining = count - len(atoms)
     remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
     atom_set = set(atoms)
     residual = _ordered_residual(column, remaining, rng, report, path, remaining_uniforms, top_values)
+    if len(residual) < remaining:
+        atom_counts = _largest_remainder_counts(top_values, count)
+        atoms = [
+            _literal(item.value, column)
+            for item, item_count in zip(top_values, atom_counts, strict=True)
+            for _index in range(item_count)
+        ]
+        residual = []
+        atom_set = set(atoms)
     if column.distinct_count and residual:
         target = max(1, min(len(residual), column.distinct_count.value - len(atom_set)))
         unique = sorted(set(residual))
@@ -281,6 +297,17 @@ def _ordered_values(
     result = [*atoms, *residual]
     rng.shuffle(result)
     return result
+
+
+def _largest_remainder_counts(top_values: list[Any], count: int) -> list[int]:
+    """Allocates every slot by quota, breaking equal remainders in profile order."""
+    total = sum(item.frequency for item in top_values)
+    quotas = [count * item.frequency / total for item in top_values]
+    counts = [math.floor(quota) for quota in quotas]
+    order = sorted(range(len(quotas)), key=lambda index: (-(quotas[index] - counts[index]), index))
+    for index in order[: count - sum(counts)]:
+        counts[index] += 1
+    return counts
 
 
 def _ordered_residual(
@@ -420,6 +447,8 @@ def _complement_uniforms(uniforms: np.ndarray, removed: list[tuple[float, float]
         cursor = max(cursor, high)
     if cursor < 1.0:
         kept.append((cursor, 1.0))
+    if not kept:
+        return np.asarray([], dtype=float)
     widths = np.asarray([high - low for low, high in kept])
     scaled = uniforms * widths.sum()
     cumulative = np.cumsum(widths)

@@ -116,6 +116,73 @@ def test_numeric_top_values_draw_exact_seeded_atoms(
     assert "numeric.top_values" in first.report.columns["t.x"].used
 
 
+@pytest.mark.parametrize("row_count", [101, 999, 1_001, 5_003])
+def test_full_coverage_numeric_atoms_allocate_every_row(spark: SparkSession, row_count: int) -> None:
+    stats = NumericStats(
+        quantiles=[Quantile(q=0, value=0), Quantile(q=1, value=4)],
+        top_values=[NumericValueFrequency(value=value, frequency=0.2) for value in range(5)],
+    )
+    request = profile(
+        TableProfile(name="t", row_count=row_count, columns=[column("x", LogicalType.INT32, numeric=stats)])
+    )
+
+    values = [row.x for row in sample(request, spark, seed=73).tables["t"].collect()]
+
+    assert len(values) == row_count
+    assert all(abs(values.count(value) - row_count * 0.2) <= 1 for value in range(5))
+
+
+def test_full_coverage_histogram_atoms_allocate_rounding_remainder(spark: SparkSession) -> None:
+    row_count = 1_001
+    stats = NumericStats(
+        histogram=Histogram(edges=[0, 1, 2, 3, 4, 4], counts=[200, 200, 200, 200, 201]),
+        top_values=[NumericValueFrequency(value=value, frequency=0.2) for value in range(5)],
+    )
+    request = profile(
+        TableProfile(name="t", row_count=row_count, columns=[column("x", LogicalType.INT32, numeric=stats)])
+    )
+
+    values = [row.x for row in sample(request, spark, seed=79).tables["t"].collect()]
+
+    assert len(values) == row_count
+    assert sorted(values.count(value) for value in range(5)) == [200, 200, 200, 200, 201]
+
+
+def test_partial_coverage_numeric_atom_rounding_is_unchanged(spark: SparkSession) -> None:
+    row_count = 1_001
+    stats = NumericStats(
+        quantiles=[Quantile(q=0, value=0), Quantile(q=1, value=10)],
+        top_values=[NumericValueFrequency(value=5, frequency=0.2)],
+    )
+    request = profile(
+        TableProfile(name="t", row_count=row_count, columns=[column("x", LogicalType.INT32, numeric=stats)])
+    )
+
+    values = [row.x for row in sample(request, spark, seed=83).tables["t"].collect()]
+
+    assert len(values) == row_count
+    assert values.count(5) == round(row_count * 0.2)
+
+
+def test_empty_residual_support_assigns_leftovers_to_atoms(spark: SparkSession) -> None:
+    row_count = 101
+    stats = NumericStats(
+        quantiles=[Quantile(q=0, value=0), Quantile(q=0.5, value=1), Quantile(q=1, value=1)],
+        top_values=[
+            NumericValueFrequency(value=0, frequency=0.4),
+            NumericValueFrequency(value=1, frequency=0.4),
+        ],
+    )
+    request = profile(
+        TableProfile(name="t", row_count=row_count, columns=[column("x", LogicalType.INT32, numeric=stats)])
+    )
+
+    values = [row.x for row in sample(request, spark, seed=89).tables["t"].collect()]
+
+    assert len(values) == row_count
+    assert sorted((values.count(0), values.count(1))) == [50, 51]
+
+
 def test_numeric_top_values_preserve_residual_distinct_count(spark: SparkSession) -> None:
     stats = NumericStats(
         quantiles=[
