@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import combinations
 from math import isfinite, sqrt
-from typing import Any
+from typing import Any, cast
 
 import pyspark
 from pyspark.sql import Column, DataFrame, SparkSession
@@ -38,6 +38,7 @@ from dbldatagen_profiler.model import (
     Relationship,
     Semantic,
     StringStats,
+    SubstitutionDomain,
     TableProfile,
     TemporalStats,
     ValueFrequency,
@@ -162,8 +163,38 @@ def profile_tables(
             privacy=policy,
             tables=published,
             relationships=relationships or None,
+            substitution_domains=_relationship_domains(relationships) or None,
         )
         return Profile.model_validate(result.model_dump(), context={"strict": True})
+
+
+def _relationship_domains(relationships: list[Relationship]) -> list[SubstitutionDomain]:
+    """Returns canonical transitive substitution domains for discovered foreign keys."""
+    parent: dict[str, str] = {}
+
+    def find(item: str) -> str:
+        parent.setdefault(item, item)
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    def union(left: str, right: str) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            first, second = sorted((left_root, right_root))
+            parent[second] = first
+
+    for relationship in relationships:
+        for child, parent_column in zip(relationship.child_columns, relationship.parent_columns, strict=True):
+            union(f"{relationship.child_table}.{child}", f"{relationship.parent_table}.{parent_column}")
+    groups: dict[str, list[str]] = {}
+    for reference in parent:
+        groups.setdefault(find(reference), []).append(reference)
+    return [
+        SubstitutionDomain(name=members[0], columns=members)
+        for members in sorted((sorted(members) for members in groups.values()), key=lambda members: members[0])
+    ]
 
 
 def profile_dataframe(
@@ -1205,7 +1236,7 @@ def _histogram(counts: list[tuple[int, int]] | None, data_type: T.DataType, priv
         if edges[0] < -bound or edges[-1] >= bound:
             return None
     return Histogram(
-        edges=[_encode_numeric(edge, data_type) for edge in edges],
+        edges=cast("list[int | float | str]", [_encode_numeric(edge, data_type) for edge in edges]),
         counts=[count for _, _, count in bins],
         generalized_outer_edges=suppressed,
     )

@@ -46,6 +46,26 @@ def test_minimal_profile_omits_unset_blocks(minimal_profile: dict[str, Any]) -> 
     assert dumped["tables"][0]["columns"][0] == minimal_profile["tables"][0]["columns"][0]
 
 
+def test_substitution_domains_are_canonical_and_reference_profile_paths(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["substitution_domains"] = [
+        {"name": "customer", "columns": ["t.id"], "serialization_version": "v1"}
+    ]
+    profile = load_profile(minimal_profile, strict=True)
+    assert profile.substitution_domains is not None
+    assert profile.substitution_domains[0].model_dump(mode="json") == minimal_profile["substitution_domains"][0]
+
+    minimal_profile["substitution_domains"][0]["columns"] = ["t.missing"]
+    with pytest.raises(ValidationError, match="unknown columns"):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_substitution_domain_columns_must_be_sorted(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["tables"][0]["columns"].append(column(name="a"))
+    minimal_profile["substitution_domains"] = [{"name": "customer", "columns": ["t.id", "t.a"]}]
+    with pytest.raises(ValidationError, match="unique and sorted"):
+        load_profile(minimal_profile, strict=True)
+
+
 def test_quantile_values_keep_their_json_type() -> None:
     stats = {"quantiles": [{"q": 0.5, "value": 4}, {"q": 0.9, "value": 4.5}]}
     parsed = ColumnProfile.model_validate(column(logical_type="float64", source_type="double", numeric=stats))

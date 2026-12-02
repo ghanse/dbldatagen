@@ -9,11 +9,12 @@ import ipaddress
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pandas as pd
 from pyspark.broadcast import Broadcast
@@ -40,6 +41,7 @@ from dbldatagen_profiler.pii.policy import (
 
 
 MAX_NESTED_BROADCAST_VALUES = 100_000
+HMAC_INPUT_VERSION = "v1"
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,9 @@ class SubstitutionOptions:
     date_shift_days: int = 30
     generalize: dict[str, str] = field(default_factory=dict)
     surrogate_bits: int = 256
+    normalization: Literal["exact", "nfc_casefold_whitespace"] = "exact"
+    normalization_collisions: Literal["fail", "report"] = "fail"
+    hmac_input_version: Literal["v1"] = "v1"
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,12 @@ def substitute(  # noqa: PLR0912, PLR0915
         raise ValueError("date_shift_days must not be negative")
     if not 1 <= opts.surrogate_bits <= 256:
         raise ValueError("surrogate_bits must be in [1, 256]")
+    if opts.normalization not in {"exact", "nfc_casefold_whitespace"}:
+        raise ValueError("normalization must be 'exact' or 'nfc_casefold_whitespace'")
+    if opts.normalization_collisions not in {"fail", "report"}:
+        raise ValueError("normalization_collisions must be 'fail' or 'report'")
+    if opts.hmac_input_version != HMAC_INPUT_VERSION:
+        raise ValueError(f"unsupported HMAC input version {opts.hmac_input_version!r}")
     profiles = {table.name: table for table in profile.tables}
     missing = sorted(set(tables) - set(profiles))
     if missing:
@@ -95,6 +106,7 @@ def substitute(  # noqa: PLR0912, PLR0915
     mappings: dict[str, DataFrame] = {}
     nested_mappings: dict[str, Broadcast[dict[str, object]]] = {}
     collision_counts: dict[str, int] = {}
+    normalization_collision_counts: dict[str, int] = {}
     nested_domains = {
         domains[f"{table}.{path}"]
         for table, path, column in _profile_columns(profile)
@@ -108,8 +120,9 @@ def substitute(  # noqa: PLR0912, PLR0915
         if semantic.pii_class in {PiiClass.FREE_TEXT_PII, PiiClass.DATE_OF_BIRTH}:
             continue
         members = [reference for reference, member_domain in domains.items() if member_domain == domain]
-        mapping, collisions = _build_mapping(tables, members, semantic, domain, key, opts)
+        mapping, collisions, normalization_collisions = _build_mapping(tables, members, semantic, domain, key, opts)
         mappings[domain], collision_counts[domain] = mapping, collisions
+        normalization_collision_counts[domain] = normalization_collisions
         if domain in nested_domains:
             rows = mapping.limit(MAX_NESTED_BROADCAST_VALUES + 1).collect()
             if len(rows) > MAX_NESTED_BROADCAST_VALUES:
@@ -297,6 +310,10 @@ def substitute(  # noqa: PLR0912, PLR0915
                     }
                 )
         output[table_name] = result.drop(*entity_keys.values(), *row_entity)
+    for report in reports:
+        report["normalization"] = opts.normalization
+        report["normalization_collisions"] = normalization_collision_counts.get(report["domain"], 0)
+        report["hmac_input_version"] = opts.hmac_input_version
     return SubstitutionResult(tables=output, report={"columns": reports})
 
 
@@ -440,7 +457,7 @@ def _build_mapping(
     domain: str,
     key: bytes,
     options: SubstitutionOptions,
-) -> tuple[DataFrame, int]:
+) -> tuple[DataFrame, int, int]:
     generic = _is_generic_semantic(semantic)
     data_types = [
         _leaf_data_type(tables[reference.split(".", maxsplit=1)[0]], reference.split(".", maxsplit=1)[1])
@@ -458,6 +475,43 @@ def _build_mapping(
         values = selected if values is None else values.union(selected)
     if values is None:
         raise ValueError(f"domain {domain!r} has no columns")
+    if options.normalization != "exact":
+        if generic and not isinstance(data_type, T.StringType):
+            raise ValueError("normalization is supported only for string substitution domains")
+        normalize = F.udf(lambda value: _normalize_value(value, options.normalization), T.StringType())
+        originals = values.distinct()
+        expanded = originals.withColumn("normalized", normalize(F.col("original").cast("string")))
+        collisions = expanded.groupBy("normalized").count().where(F.col("count") > 1)
+        collision_row = collisions.agg(F.coalesce(F.sum(F.col("count") - 1), F.lit(0)).alias("count")).first()
+        assert collision_row is not None
+        collision_count = int(collision_row["count"])
+        if collision_count and options.normalization_collisions == "fail":
+            raise ValueError(
+                f"normalization would merge {collision_count} distinct values in substitution domain {domain!r}"
+            )
+        normalized = expanded.select(F.col("normalized").alias("original")).distinct()
+        normalized_mapping, rehashed = _build_exact_mapping(
+            normalized, originals, semantic, data_type, domain, key, options, members
+        )
+        mapping = expanded.join(
+            normalized_mapping.select(F.col("original").alias("normalized"), "surrogate"), "normalized"
+        ).select("original", "surrogate")
+        return mapping, rehashed, collision_count
+    mapping, rehashed = _build_exact_mapping(values, values, semantic, data_type, domain, key, options, members)
+    return mapping, rehashed, 0
+
+
+def _build_exact_mapping(
+    values: DataFrame,
+    forbidden: DataFrame,
+    semantic: Semantic,
+    data_type: T.DataType,
+    domain: str,
+    key: bytes,
+    options: SubstitutionOptions,
+    members: list[str],
+) -> tuple[DataFrame, int]:
+    generic = _is_generic_semantic(semantic)
     mapping = values.distinct().withColumn("counter", F.lit(0))
     if generic:
         _validate_generic_values(mapping, data_type, members[0])
@@ -469,15 +523,16 @@ def _build_mapping(
     )
     candidate = mapping.withColumn("surrogate", make("original", "counter"))
     duplicates = candidate.groupBy("surrogate").count().where(F.col("count") > 1).select("surrogate")
-    originals = values.select(F.col("original").alias("existing_original")).distinct()
+    originals = forbidden.select(F.col("original").alias("existing_original")).distinct()
     survivors = candidate.join(originals, F.col("surrogate") == F.col("existing_original"), "inner").select("surrogate")
     if duplicates.union(survivors).limit(1).count() == 0:
         return candidate.select("original", "surrogate"), 0
-    return _resolve_collisions(values, semantic, data_type, domain, key, options, members[0])
+    return _resolve_collisions(values, forbidden, semantic, data_type, domain, key, options, members[0])
 
 
 def _resolve_collisions(
     values: DataFrame,
+    forbidden: DataFrame,
     semantic: Semantic,
     data_type: T.DataType,
     domain: str,
@@ -495,7 +550,9 @@ def _resolve_collisions(
     duplicate_surrogates = initial.groupBy("surrogate").count().where(F.col("count") > 1).select("surrogate")
     duplicate_originals = initial.join(duplicate_surrogates, "surrogate", "inner").select("original")
     survivor_originals = initial.join(
-        originals.select(F.col("original").alias("existing")), F.col("surrogate") == F.col("existing"), "inner"
+        forbidden.select(F.col("original").alias("existing")).distinct(),
+        F.col("surrogate") == F.col("existing"),
+        "inner",
     ).select("original")
     rehash = duplicate_originals.union(survivor_originals).distinct().localCheckpoint(eager=True)
     collisions = rehash.count()
@@ -507,7 +564,7 @@ def _resolve_collisions(
             return assigned, collisions
         proposals = unresolved.withColumn("surrogate", make("original", "counter"))
         proposals = proposals.join(
-            originals.select(F.col("original").alias("existing")),
+            forbidden.select(F.col("original").alias("existing")).distinct(),
             F.col("surrogate") == F.col("existing"),
             "left_anti",
         ).join(assigned.select("surrogate"), "surrogate", "left_anti")
@@ -636,6 +693,7 @@ def _mapping_surrogate(
     options: SubstitutionOptions,
     counter: int,
 ) -> str:
+    value = _normalize_value(value, options.normalization)
     digest = _digest(key, domain, value, options.surrogate_bits, counter)
     if kind == PiiClass.DATE_OF_BIRTH:
         original = date.fromisoformat(value)
@@ -656,7 +714,7 @@ def _mapping_value(  # noqa: PLR0911, PLR0912
     options: SubstitutionOptions,
     counter: int,
 ) -> object:
-    text = str(value)
+    text = _normalize_value(str(value), options.normalization)
     if not _is_generic_semantic(semantic):
         return _mapping_surrogate(semantic.pii_class, text, domain, key, options, counter)
     digest = _digest(key, domain, text, options.surrogate_bits, counter)
@@ -701,7 +759,7 @@ def _mapping_value(  # noqa: PLR0911, PLR0912
     raise ValueError(f"generic substitute is not supported for Spark type {data_type.simpleString()!r}")
 
 
-def _domains(profile: Profile, options: SubstitutionOptions) -> dict[str, str]:
+def _domains(profile: Profile, options: SubstitutionOptions) -> dict[str, str]:  # noqa: PLR0912
     references = {f"{table}.{path}" for table, path, _ in _profile_columns(profile)}
     parent = {reference: reference for reference in references}
 
@@ -721,6 +779,14 @@ def _domains(profile: Profile, options: SubstitutionOptions) -> dict[str, str]:
         for child, parent_column in zip(relationship.child_columns, relationship.parent_columns, strict=True):
             union(f"{relationship.child_table}.{child}", f"{relationship.parent_table}.{parent_column}")
     explicit: dict[str, str] = {}
+    for profile_domain in profile.substitution_domains or []:
+        if profile_domain.serialization_version != options.hmac_input_version:
+            raise ValueError(
+                f"substitution domain {profile_domain.name!r} requires HMAC input "
+                f"{profile_domain.serialization_version!r}"
+            )
+        for reference in profile_domain.columns:
+            explicit[reference] = profile_domain.name
     for name, value in options.domains.items():
         if isinstance(value, str):
             explicit[name] = value
@@ -728,10 +794,10 @@ def _domains(profile: Profile, options: SubstitutionOptions) -> dict[str, str]:
             for reference in value:
                 explicit[reference] = name
     groups: dict[str, list[str]] = {}
-    for reference, domain in explicit.items():
+    for reference, domain_label in explicit.items():
         if reference not in references:
             raise ValueError(f"unknown domain column {reference!r}")
-        groups.setdefault(domain, []).append(reference)
+        groups.setdefault(domain_label, []).append(reference)
     for members in groups.values():
         for member in members[1:]:
             union(members[0], member)
@@ -911,8 +977,23 @@ def _coerce_nested_value(value: object, data_type: T.DataType) -> object:
     return value
 
 
+def _normalize_value(value: str, policy: str) -> str:
+    """Returns the exact value or its documented Unicode/case/whitespace equivalence key."""
+    if policy == "exact":
+        return value
+    normalized = unicodedata.normalize("NFC", value).casefold().strip()
+    return " ".join(normalized.split())
+
+
+def _canonical_hmac_input(domain: str, value: str, counter: int, version: str = HMAC_INPUT_VERSION) -> bytes:
+    """Serializes HMAC input using the stable v1 UTF-8/unit-separator contract."""
+    if version != HMAC_INPUT_VERSION:
+        raise ValueError(f"unsupported HMAC input version {version!r}")
+    return f"{domain}\u001f{value}\u001f{counter}".encode()
+
+
 def _digest(key: bytes, domain: str, value: str, bits: int = 256, counter: int = 0) -> bytes:
-    message = f"{domain}\u001f{value}\u001f{counter}".encode()
+    message = _canonical_hmac_input(domain, value, counter)
     digest = bytearray(hmac.new(key, message, hashlib.sha256).digest())
     size = (bits + 7) // 8
     digest = digest[:size]

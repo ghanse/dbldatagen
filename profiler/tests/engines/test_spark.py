@@ -42,8 +42,7 @@ def _wide_varied_frame(spark: SparkSession) -> DataFrame:
                 f"+ id * 10000000000000000 + {index})::DECIMAL(38,10) AS decimal{index}_id",
                 f"IF({null}, NULL, ({index + 1}) * 1e9 + SIN(id + {index}) * 1e9 + id / 7.0)::DOUBLE "
                 f"AS double{index}_id",
-                f"IF({null}, NULL, DATE_ADD(DATE '2000-01-01', CAST((id + {index}) % 365 AS INT))) "
-                f"AS date{index}_id",
+                f"IF({null}, NULL, DATE_ADD(DATE '2000-01-01', CAST((id + {index}) % 365 AS INT))) AS date{index}_id",
                 f"IF({null}, NULL, TIMESTAMP_MICROS(946684800000000 + (id + {index}) * 1000001)) "
                 f"AS timestamp{index}_id",
                 f"IF({null}, NULL, CONCAT('s', (id + {index}) % 17, "
@@ -1062,6 +1061,18 @@ def test_discovers_only_exact_keys_and_relationships_without_key_literals(spark:
     }
     assert all(relationship.coverage == 1.0 for relationship in profile.relationships or [])
     assert all(relationship.fan_out is not None for relationship in profile.relationships or [])
+    assert [domain.model_dump(mode="json") for domain in profile.substitution_domains or []] == [
+        {
+            "name": "customers.customer_id",
+            "columns": ["customers.customer_id", "orders.customer_id"],
+            "serialization_version": "v1",
+        },
+        {
+            "name": "order_items.order_id",
+            "columns": ["order_items.order_id", "orders.order_id"],
+            "serialization_version": "v1",
+        },
+    ]
 
     for table_name, column_name in (("customers", "customer_id"), ("orders", "order_id")):
         column = next(column for column in tables[table_name].columns if column.name == column_name)

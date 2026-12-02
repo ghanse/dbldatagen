@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.4.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.5.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -1502,6 +1502,36 @@
       "title": "StringStats",
       "type": "object"
     },
+    "SubstitutionDomain": {
+      "description": "Canonical group of fully-qualified paths that share keyed PII surrogates.\n\n``serialization_version`` identifies the canonical HMAC-input encoding. Domain\nnames and paths are part of the mapping contract and therefore must be stable.",
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "columns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Columns",
+          "type": "array"
+        },
+        "serialization_version": {
+          "const": "v1",
+          "default": "v1",
+          "title": "Serialization Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "columns"
+      ],
+      "title": "SubstitutionDomain",
+      "type": "object"
+    },
     "TableProfile": {
       "description": "Profile of a single table.\n\nAttributes:\n    name: Table name, unique within the profile.\n    row_count: Number of rows profiled.\n    columns: Top-level column profiles, in schema order; at least one.\n    primary_key: Optional best primary key candidate.\n    unique_keys: Optional other unique key candidates.\n    check_constraints: Optional row-level constraints found in the data.\n    dependencies: Optional pairwise dependence measures between columns.",
       "properties": {
@@ -1703,7 +1733,7 @@
       "type": "string"
     }
   },
-  "description": "Profile of one or more tables and the relationships between them.\n\nAttributes:\n    spec_version: Version of this spec that the profile follows, as \"major.minor.patch\". The major version must\n        match the reader's.\n    created_at: Time the profile was created, with a UTC offset.\n    engine: Engine that produced the profile.\n    privacy: Privacy policy the producer applied (default: the `PrivacyPolicy` defaults).\n    source: Optional metadata about the profiled source.\n    tables: Table profiles.\n    relationships: Optional foreign key relationships between tables.",
+  "description": "Profile of one or more tables and the relationships between them.\n\nAttributes:\n    spec_version: Version of this spec that the profile follows, as \"major.minor.patch\". The major version must\n        match the reader's.\n    created_at: Time the profile was created, with a UTC offset.\n    engine: Engine that produced the profile.\n    privacy: Privacy policy the producer applied (default: the `PrivacyPolicy` defaults).\n    source: Optional metadata about the profiled source.\n    tables: Table profiles.\n    relationships: Optional foreign key relationships between tables.\n    substitution_domains: Canonical path groups that share keyed PII surrogates.",
   "properties": {
     "spec_version": {
       "pattern": "^0\\.\\d+\\.\\d+$",
@@ -1754,6 +1784,21 @@
       ],
       "default": null,
       "title": "Relationships"
+    },
+    "substitution_domains": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/SubstitutionDomain"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Substitution Domains"
     }
   },
   "required": [
