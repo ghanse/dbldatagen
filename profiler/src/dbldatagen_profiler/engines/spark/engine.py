@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -39,6 +39,7 @@ from dbldatagen_profiler.model import (
     QuasiIdentifierSet,
     Relationship,
     Semantic,
+    Sensitivity,
     StringStats,
     TableProfile,
     TemporalStats,
@@ -215,15 +216,14 @@ def _profile_table(
         and privacy.enumerations != ValueTreatment.SUPPRESSED
         and sum(isinstance(field.dataType, _string_types()) for field in fields) <= _MAX_LITERAL_STRING_COLUMNS
     )
-    string_targets = patterns.string_paths(df.schema)
-    fold_shapes = _fold_value_counts(df.sparkSession)
-    shape_aggregates: dict[int, list[Column]] = {}
-    if fold_shapes:
-        field_indexes = {field.name: index for index, field in enumerate(fields)}
-        for target, (path, expr) in enumerate(string_targets):
-            shape_aggregates.setdefault(field_indexes[path[0]], []).extend(
-                patterns.shape_aggregates(expr, target, privacy.min_value_count)
-            )
+    string_targets = [
+        (path, expr)
+        for path, expr in patterns.string_paths(df.schema)
+        if not _is_free_text(semantics.get(".".join(path)))
+    ]
+    count_shapes = (
+        patterns.sketch_shape_counts if _fold_value_counts(df.sparkSession) else patterns.collect_shape_counts
+    )
     values = _with_value_counts(
         df,
         [(f"c{index}", df[field.name], field.dataType) for index, field in enumerate(fields)],
@@ -231,7 +231,6 @@ def _profile_table(
             df,
             aggregate_columns_per_chunk,
             include_string_counts=include_string_counts,
-            extra=shape_aggregates,
         ),
         privacy,
         include_strings=emit_string_values,
@@ -275,6 +274,11 @@ def _profile_table(
         _protect_column(column, table=name, path=column.name, semantics=semantics, pii_policy=pii_policy)
         for column in columns
     ]
+    targets = [
+        (path, expr, levels)
+        for path, expr in string_targets
+        if (levels := patterns.levels_for(patterns.column_at(protected, path), row_count, privacy.min_value_count))
+    ]
     protected = _with_string_patterns(
         name,
         protected,
@@ -282,12 +286,8 @@ def _profile_table(
         privacy,
         semantics if analysis is not None else None,
         pii_policy,
-        string_targets,
-        (
-            values
-            if fold_shapes
-            else patterns.collect_shape_counts(df, [expr for _, expr in string_targets], k=privacy.min_value_count)
-        ),
+        [(path, expr) for path, expr, _ in targets],
+        count_shapes(df, [(expr, levels) for _, expr, levels in targets], privacy.min_value_count),
     )
     quasi = [
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
@@ -307,11 +307,8 @@ def _collect_column_aggregates(
     columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     *,
     include_string_counts: bool = False,
-    extra: Mapping[int, Sequence[Column]] | None = None,
 ) -> dict[str, Any]:
     """Collects bounded aggregate plans in schema order, rescanning ``df`` for each chunk.
-
-    ``extra`` adds aggregates by field index to the chunk holding that field, such as its string shape counts.
 
     The input is deliberately not cached: materializing every table adds memory and
     lifecycle overhead, while measured scans of the catalog's columnar inputs were faster.
@@ -333,11 +330,6 @@ def _collect_column_aggregates(
                 fold_value_counts=fold_value_counts,
                 include_string_counts=include_string_counts,
             )
-        ]
-        expressions += [
-            expression
-            for index in range(start, min(start + columns_per_chunk, len(fields)))
-            for expression in (extra or {}).get(index, ())
         ]
         values.update(_collect_aggregate(df, expressions))
     if not fields:
@@ -727,7 +719,7 @@ def _with_string_patterns(
     literal-free. Semantics and PII policy rules are keyed by dotted path, which is ambiguous when a field name
     contains a dot, so such columns are literal-free too. Columns known to be sensitive or covered by a PII policy rule
     get no short-code patterns below `patterns.MIN_LANGUAGE`, and columns covered by a PII policy rule get no literal
-    email domains.
+    email domains. Free-text columns are not in `targets`.
     """
     k = privacy.min_value_count
     found: dict[tuple[str, ...], list[Pattern]] = {}
@@ -750,6 +742,11 @@ def _with_string_patterns(
         if emitted:
             found[path] = emitted
     return patterns.with_patterns(columns, found)
+
+
+def _is_free_text(semantic: Semantic | None) -> bool:
+    """Returns whether a column is detected as free text, which gets no string patterns."""
+    return semantic is not None and semantic.sensitivity == Sensitivity.FREE_TEXT
 
 
 def _literal_free(reference: str, semantic: Semantic | None, pii_policy: PiiPolicy | None) -> bool:

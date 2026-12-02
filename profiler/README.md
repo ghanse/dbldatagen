@@ -67,17 +67,22 @@ lower case, and digits become `[A-Z]`, `[a-z]`, and `\d` with the shortest and l
 becomes `[A-Z]{3}-\d{4}`. A coarse signature that merges letters and digits (for example `[0-9a-f]{32}`) is used
 when it covers more rows. A shape is emitted only when it covers at least `min_value_count` rows and its shortest
 matches alone number at least max(`min_value_count`, 10^6) strings, so a pattern never singles out a value. Short
-codes are the exception: a pattern made only of `\d`, `[A-Z]`, and `[a-z]` runs (such as `\d{5}` or `[A-Z]{2}`) needs
-only `min_value_count` strings, except on columns detected as sensitive or covered by a PII policy rule. Such a small
-language is close to a list of values, so the values of these shapes are counted too (with the same 4096 bound), and
-a short code below 10^6 strings is emitted only when those counts are exact and every value occurs in at least
-`min_value_count` rows. Values
-longer than 256 characters or with more than 24 runs are left to the fallback.
+codes of at most 5 characters are the exception: a pattern made only of `\d`, `[A-Z]`, and `[a-z]` runs (such as
+`\d{5}` or `[A-Z]{3}`) needs more than 10^4 strings and at least `min_value_count`, except on columns detected as
+sensitive or covered by a PII policy rule. A language of 10^4 strings or fewer (`[A-Z]{2}`, `\d{4}`) can be listed in
+full, and a listed string may equal a sensitive value of another column, such as a two-letter comment, so such codes
+are not emitted. A short-code language is still close to a list of values, so the values of these shapes are counted
+too (with the same 4096 bound), and a short code below 10^6 strings is emitted only when those counts are exact and
+every value occurs in at least `min_value_count` rows. Values longer than 256 characters or with more than 24 runs are
+left to the fallback.
 
-Shape counts are folded into the table's column aggregate with `approx_top_k` (Spark 4.1 and later), so patterns add
-no Spark job; older Spark versions count shapes in one extra job per table. Either way at most 4096 distinct
-signatures (shape plus run lengths) are tracked per column and level, and a level whose counts are not exact emits
-no patterns.
+Shape counts take one sketch-only Spark job per table: `approx_top_k` on Spark 4.1 and later, an exact grouped count
+on older versions. The counts are not folded into the column aggregate, because Spark plans that aggregate's exact
+distinct counts with one group per distinct value, and every group would hold every sketch (measured at 80 s against
+1 s for 56 sketches on 100,000 rows). Free-text columns are not counted, nor are columns with fewer than
+`min_value_count` values or whose `top_values` cover every value; the short-code count is skipped when no value has at
+most 5 characters. At most 4096 distinct signatures are tracked per column and level, and a level whose counts are not
+exact emits no patterns.
 
 On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
 (their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no data
@@ -90,7 +95,7 @@ literals, classes, `\d`/`\w`/`\s` and their negations, `.`, and `{m}`/`{m,n}` qu
 on key and foreign-key columns whose top values are suppressed, patterns are dropped too.
 
 Email-like values (exactly one `@` and a domain of ASCII letters, digits, dots, and hyphens) also have their domain
-counted, in the same aggregate and with the same 4096 bound. Each exact domain shared by at least `min_value_count`
+counted, in the same job and with the same 4096 bound. Each exact domain shared by at least `min_value_count`
 rows gets its own pattern, with the local part as classes and the domain as a literal (`[a-z]{4,8}@example\.com`);
 rows with rarer domains keep the class-only domain shape. Domains are skipped on columns covered by a PII policy rule.
 

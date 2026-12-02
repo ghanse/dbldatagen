@@ -1,9 +1,11 @@
 """Tests for privacy-safe string patterns."""
 
 import re
+from collections.abc import Callable
 
 import pytest
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
@@ -113,7 +115,7 @@ def test_shapes_that_map_to_one_pattern_merge() -> None:
     ("shape", "regex"),
     [
         (Shape(FINE, "9", (5,), (5,), 100), r"\d{5}"),
-        (Shape(FINE, "A", (2,), (2,), 100), r"[A-Z]{2}"),
+        (Shape(FINE, "A", (3,), (3,), 100), r"[A-Z]{3}"),
         (Shape(FINE, "Aa", (1, 3), (1, 9), 100), r"[A-Z][a-z]{3,9}"),
     ],
 )
@@ -147,15 +149,23 @@ def test_small_languages_with_literals_or_separators_are_not_emitted(shape: Shap
 
 def test_short_codes_still_need_k_rows_and_k_strings() -> None:
     assert patterns_for([Shape(FINE, "9", (5,), (5,), 9)], 100, 10, literal_free=True) is None
-    assert patterns_for([Shape(FINE, "9", (1,), (1,), 100)], 100, 10, literal_free=True) is not None
-    assert patterns_for([Shape(FINE, "9", (1,), (1,), 100)], 100, 11, literal_free=True) is None
-    assert patterns.shape_key("7", FINE, 11) is None
+    zips = [Shape(FINE, "9", (5,), (5,), 2 * 10**5)]
+    assert patterns_for(zips, 2 * 10**5, 10**5, literal_free=True) is not None
+    assert patterns_for(zips, 2 * 10**5, 10**5 + 1, literal_free=True) is None
+    assert patterns.shape_key("12345", FINE, 10**5 + 1) is None
+
+
+@pytest.mark.parametrize("shape", [Shape(FINE, "A", (2,), (2,), 100), Shape(FINE, "9", (4,), (4,), 100)])
+def test_short_codes_that_can_be_listed_in_full_are_not_emitted(shape: Shape) -> None:
+    assert patterns_for([shape], 100, 10, literal_free=False) is None
+    assert patterns.shape_key("CA", FINE, 10) is None
+    assert patterns.shape_key("1234", FINE, 10) is None
 
 
 def test_short_code_keys_are_fine_only_and_skip_empty_values() -> None:
     assert patterns.shape_key("12345", FINE, 10) == "5;;9"
     assert patterns.shape_key("12345", COARSE, 10) is None
-    assert patterns.shape_key("CA", FINE, 10) == "2;;A"
+    assert patterns.shape_key("CAL", FINE, 10) == "3;;A"
     assert patterns.shape_key("12-34", FINE, 10) is None
     assert patterns.shape_key("", FINE, 10) is None
 
@@ -251,7 +261,7 @@ def test_patterns_are_literal_free_without_pii_detection(spark: SparkSession) ->
 
 @pytest.mark.spark
 def test_short_codes_get_patterns_except_on_policy_columns(spark: SparkSession) -> None:
-    states = [chr(65 + i // 26) + chr(65 + i % 26) for i in range(50)]
+    states = [chr(65 + i // 26) + chr(65 + i % 26) + "X" for i in range(50)]
     rows = [(f"{(i % 100) * 997 % 100000:05d}", states[i % 50]) for i in range(1000)]
     df = spark.createDataFrame(rows, "zip string, state string")
     privacy = PrivacyPolicy(min_value_count=10)
@@ -261,9 +271,30 @@ def test_short_codes_get_patterns_except_on_policy_columns(spark: SparkSession) 
     protected = profile_dataframe("t", df, privacy=privacy, detect_pii=False, pii_policy=policy)
 
     assert [p.regex for p in _strings(profile, "zip")] == [r"\d{5}"]
-    assert [p.regex for p in _strings(profile, "state")] == [r"[A-Z]{2}"]
+    assert [p.regex for p in _strings(profile, "state")] == [r"[A-Z]{3}"]
     assert _strings(protected, "zip") == []
-    assert [p.regex for p in _strings(protected, "state")] == [r"[A-Z]{2}"]
+    assert [p.regex for p in _strings(protected, "state")] == [r"[A-Z]{3}"]
+
+
+@pytest.mark.spark
+def test_free_text_and_two_letter_codes_get_no_patterns(spark: SparkSession) -> None:
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    rows = [
+        (
+            " ".join(words[(i + j) % 6] for j in range(3 + i % 4)) + f" note {i}",
+            chr(65 + i % 26) + chr(65 + i // 26 % 2),
+            "ok" if i % 50 == 0 else None,
+        )
+        for i in range(1000)
+    ]
+    df = spark.createDataFrame(rows, "comment string, state string, short string")
+
+    profile = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+    comment = next(c for c in profile.tables[0].columns if c.name == "comment")
+
+    assert comment.semantic is not None and comment.semantic.sensitivity.value == "free_text"
+    assert _strings(profile, "comment") == []
+    assert _strings(profile, "state") == []
 
 
 @pytest.mark.spark
@@ -308,7 +339,7 @@ def test_patterns_describe_only_values_outside_top_values(spark: SparkSession) -
 
 
 def test_inexact_or_unmatched_shape_counts_emit_no_shapes() -> None:
-    key = patterns.shape_key("ABC-1234", FINE, 10)
+    key = patterns._item("ABC-1234", FINE, 10)
     assert key is not None
     exact = {"s0_0": [{"item": key, "count": 40}], "s0_0_n": 40}
 
@@ -321,7 +352,7 @@ def test_inexact_or_unmatched_shape_counts_emit_no_shapes() -> None:
 def _short_code_counts(values: dict[str, int], keyed: int | None = None) -> dict[str, object]:
     fine: dict[str, int] = {}
     for value, count in values.items():
-        key = patterns.shape_key(value, FINE, 10)
+        key = patterns._item(value, FINE, 10)
         assert key is not None
         fine[key] = fine.get(key, 0) + count
     return {
@@ -336,7 +367,8 @@ def test_short_code_values_are_counted_only_below_the_language_threshold() -> No
     assert patterns.shape_key("12345", SHORT, 10) == "12345"
     assert patterns.shape_key("1234567", SHORT, 10) is None
     assert patterns.shape_key("12-34", SHORT, 10) is None
-    assert patterns.shape_key("7", SHORT, 11) is None
+    assert patterns.shape_key("1234", SHORT, 10) is None
+    assert patterns.shape_key("12345", SHORT, 10**5 + 1) is None
 
 
 def test_short_codes_are_kept_only_when_every_value_has_k_rows() -> None:
@@ -350,8 +382,8 @@ def test_short_codes_are_kept_only_when_every_value_has_k_rows() -> None:
 
 
 def test_rare_short_codes_leave_other_shapes_alone() -> None:
-    counts = _short_code_counts({"CA": 5, "NY": 50})
-    large = patterns.shape_key("Springfield", FINE, 10)
+    counts = _short_code_counts({"CAL": 5, "NYC": 50})
+    large = patterns._item("Springfield", FINE, 10)
     assert large is not None
     counts["s0_0"] = [*counts["s0_0"], {"item": large, "count": 40}]  # type: ignore[misc]
     counts["s0_0_n"] = 95
@@ -376,8 +408,8 @@ def _email_counts(values: dict[str, int]) -> dict[str, object]:
     coarse: dict[str, int] = {}
     domain: dict[str, int] = {}
     for value, count in values.items():
-        fine_key, domain_key = patterns.shape_key(value, FINE, 10), patterns.shape_key(value, DOMAIN, 10)
-        coarse_key = patterns.shape_key(value, COARSE, 10)
+        fine_key, domain_key = patterns._item(value, FINE, 10), patterns._item(value, DOMAIN, 10)
+        coarse_key = patterns._item(value, COARSE, 10)
         assert fine_key is not None and domain_key is not None and coarse_key is not None
         fine[fine_key] = fine.get(fine_key, 0) + count
         coarse[coarse_key] = coarse.get(coarse_key, 0) + count
@@ -470,6 +502,19 @@ def test_email_domains_are_literal_only_when_k_safe_and_not_policy_covered(spark
 
 
 @pytest.mark.spark
+def test_only_columns_that_can_get_patterns_are_counted(spark: SparkSession) -> None:
+    rows = [(f"ABC-{i:06d}", "red" if i % 2 else "blue", f"{i % 90000 + 10000:05d}", None) for i in range(200)]
+    df = spark.createDataFrame(rows, "sku string, color string, zip string, empty string")
+    profile = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+    columns = {c.name: c for c in profile.tables[0].columns}
+
+    assert patterns.levels_for(columns["sku"], 200, 10) == (FINE, COARSE, DOMAIN)
+    assert patterns.levels_for(columns["color"], 200, 10) == ()
+    assert patterns.levels_for(columns["zip"], 200, 10) == (FINE, COARSE, SHORT, DOMAIN)
+    assert patterns.levels_for(columns["empty"], 200, 10) == ()
+
+
+@pytest.mark.spark
 def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
     values = [
         "ABC-1234",
@@ -483,6 +528,10 @@ def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
         "a.b;c,d|1234567",
         "12345",
         "CA",
+        "CAL",
+        "1234",
+        "a" * 300,
+        "x-" * 30,
         "Ab1",
         "12-34",
         "first.last42@example.com",
@@ -495,7 +544,7 @@ def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
     keys = df.select(*(patterns._key(df["v"], level, 10).alias(f"l{level}") for level in levels)).collect()
 
     for value, row in zip(values, keys, strict=True):
-        assert [row[f"l{level}"] for level in levels] == [patterns.shape_key(value, level, 10) for level in levels]
+        assert [row[f"l{level}"] for level in levels] == [patterns._item(value, level, 10) for level in levels]
 
 
 @pytest.mark.spark
@@ -514,17 +563,20 @@ def test_folded_and_fallback_shape_counts_give_the_same_profile(
 
 
 @pytest.mark.spark
-def test_patterns_add_no_spark_jobs(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_patterns_add_one_spark_job(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
     df = spark.createDataFrame([(f"ABC-{i:06d}", f"{i:010d}") for i in range(100)], "sku string, ref string")
     tracker = spark.sparkContext.statusTracker()
 
-    def jobs(group: str) -> int:
+    def jobs(group: str, run: Callable[[], object]) -> int:
         spark.sparkContext.setJobGroup(group, group)
-        profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+        run()
         spark.sparkContext.setJobGroup("", "")
         return len(tracker.getJobIdsForGroup(group))
 
-    with_patterns = jobs("with-patterns")
-    monkeypatch.setattr(patterns, "shape_aggregates", lambda expr, index, k: [])
-    monkeypatch.setattr(patterns, "shapes_from_counts", lambda values, index, k, excluded=(): [])
-    assert jobs("without-patterns") == with_patterns
+    def profile() -> object:
+        return profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
+
+    one_aggregate = jobs("one-aggregate", lambda: df.agg(F.count(F.lit(1))).collect())
+    with_patterns = jobs("with-patterns", profile)
+    monkeypatch.setattr(patterns, "sketch_shape_counts", lambda df, targets, k: {})
+    assert jobs("without-patterns", profile) == with_patterns - one_aggregate
