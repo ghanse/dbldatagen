@@ -27,7 +27,8 @@ CATEGORIES = {
 UNBOUNDED_EXTRA = 8
 REPEATS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
 # Identifier shapes (email, phone, path, …) may keep these as literals; letters/digits still need classes.
-STRUCTURAL_PUNCT = frozenset({"@", ".", "-", "_", "/", ":", "+", " "})
+# Escaped forms (\\., \\+, \\(, \\), \\-) and single-char classes ([@], [ ]) parse to the same characters.
+STRUCTURAL_PUNCT = frozenset({"@", ".", "-", "_", "/", ":", "+", " ", "(", ")"})
 
 
 class UnsupportedRegex(ValueError):
@@ -644,7 +645,8 @@ def is_generalized(regex: str) -> bool:
     Groups and anchors are ignored. Single-character classes and case-only classes such as `[jJ]` count as literals.
     Literal letters or digits, literals outside `STRUCTURAL_PUNCT`, alternations, and back-references fail. Allowed
     atoms are character classes with at least two distinct case-folded members, `.`, `\\d` / `\\w` / `\\s` (and their
-    negations), any quantifier, and literal structural punctuation (`@ . - _ / : +` and space).
+    negations), any quantifier, and literal structural punctuation (`@ . - _ / : + ( )` and space), including the
+    escaped and single-character-class spellings the profiler emits (`\\.`, `\\+`, `\\(`, `\\)`, `\\-`, `[@]`, `[ ]`).
     """
     try:
         items = _parser.parse(regex)

@@ -383,11 +383,12 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
 5. **Structural generalization (sensitive columns).** Columns the manifest marks `direct_identifier`, `secret`, or
    `free_text` may only carry generalized patterns (spec 0.2.0). After dropping group syntax and anchors, and folding
    single-character and case-only classes such as `[jJ]` into literals, the pattern must not contain a literal letter
-   or digit, a literal outside the structural punctuation set `@ . - _ / : +` and space, an alternation, or a
+   or digit, a literal outside the structural punctuation set `@ . - _ / : + ( )` and space, an alternation, or a
    back-reference. Allowed atoms are character classes with at least two distinct case-folded members, `.`, `\d` /
-   `\w` / `\s`, and their negations, with any quantifier, plus those structural punctuation literals. A violation
-   fails both profile checks with reason `sensitive_pattern_not_generalized`. Identifier shapes such as
-   `[a-z]+@[a-z]+\.[a-z]+` or `\d{3} \d{3}-\d{4}` therefore pass; forms that embed values
+   `\w` / `\s`, and their negations, with any quantifier, plus those structural punctuation literals (including the
+   escaped and class spellings `\.`, `\+`, `\(`, `\)`, `\-`, `[@]`, `[ ]`). A violation fails both profile checks with
+   reason `sensitive_pattern_not_generalized`. Identifier shapes such as `[a-z]+@[a-z]+\.[a-z]+`,
+   `\d{3} \d{3}-\d{4}`, or `\(\d{3}\)[ ]\d{3}-\d{4}` therefore pass; forms that embed values
    (`john@[a-z]+\.com`, `[a-z]+@gmail\.com`, `\d{3}-555-\d{4}`) still fail. Value-leak scans against real data remain
    the backstop for any remaining leakage.
 6. **Per-branch size and required literals (other columns).** Alternations are expanded into branches (bounded by the
