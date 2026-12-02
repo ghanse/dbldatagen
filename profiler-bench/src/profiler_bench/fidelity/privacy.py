@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyspark
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -81,6 +81,7 @@ from dbldatagen_profiler.model import (
     RangeConstraint,
     Relationship,
     RelationshipConditioning,
+    RepetitionBucket,
     SamplingInfo,
     Semantic,
     SemanticEvidence,
@@ -184,7 +185,13 @@ def score_privacy(
         for path, category in sensitive_columns(table).items()
         if category in VALUE_LEAK_CATEGORIES
     }
-    risks = _pattern_risks(profile, config, sensitive)
+    direct_identifiers = {
+        (table.name, path)
+        for table in manifest.tables
+        for path, category in sensitive_columns(table).items()
+        if category == "direct_identifier"
+    }
+    risks = _pattern_risks(profile, config, sensitive, real=real, direct_identifiers=direct_identifiers)
     safe = _k_safe_top_values(profile, manifest, real)
     leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
     violations = _k_violations(profile, real, risks, seed, config, sensitive)
@@ -801,6 +808,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "TableProfile": frozenset(TableProfile.model_fields),
     "ColumnProfile": frozenset(ColumnProfile.model_fields),
     "DistinctCount": frozenset(DistinctCount.model_fields),
+    "RepetitionBucket": frozenset(RepetitionBucket.model_fields),
     "NumericStats": frozenset(NumericStats.model_fields),
     "NumericValueFrequency": frozenset(NumericValueFrequency.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
@@ -1013,6 +1021,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".patterns": _OBJECT_FIELDS["Pattern"],
     ".top_values": _OBJECT_FIELDS["ValueFrequency"],
     ".quantiles": _OBJECT_FIELDS["Quantile"],
+    ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
@@ -1057,13 +1066,12 @@ _CONSTRAINT_FIELDS = {
 }
 
 
-_MODEL_CLASSES = (
+_MODEL_CLASSES: tuple[type[BaseModel], ...] = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
-    NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency,
-    Quantile, Histogram,
-    KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
-    Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
-    ConditioningBin, Semantic, SemanticEvidence,
+    RepetitionBucket, NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats,
+    Pattern, ValueFrequency, Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
+    ExpressionConstraint, Dependency, Relationship, FanOutStats, RelationshipConditioning, ConditioningCell,
+    ConditionedFanOutStats, ConditionedValue, ConditioningBin, Semantic, SemanticEvidence,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
     r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
@@ -1315,8 +1323,9 @@ class _PatternRisk:
         literals: Per-branch required literals of length at least `privacy.min_literal_len`, flattened.
         json_path: Path of the pattern's `regex` field in the serialized profile JSON.
         budget_exceeded: Whether branch expansion or a length-cap probe exhausted the shared work budget.
-        not_generalized: Whether a sensitive-column pattern failed the literal-free structural rule.
+        not_generalized: Whether a sensitive-column pattern failed the structural generalization rule.
         not_in_dialect: Whether the raw source failed the allowlisted portable dialect check.
+        k_safe_domain: Verified literal domain suffix after `@` on a direct-identifier column, else `None`.
     """
 
     compiled: re.Pattern[str]
@@ -1328,19 +1337,28 @@ class _PatternRisk:
     budget_exceeded: bool = False
     not_generalized: bool = False
     not_in_dialect: bool = False
+    k_safe_domain: str | None = None
 
 
 _NEVER = re.compile(r"(?!)")
 
 
 def _pattern_risks(
-    profile: Profile, config: MetricsConfig, sensitive: set[tuple[str, str]]
+    profile: Profile,
+    config: MetricsConfig,
+    sensitive: set[tuple[str, str]],
+    *,
+    real: Mapping[str, DataFrame] | None = None,
+    direct_identifiers: set[tuple[str, str]] | None = None,
 ) -> dict[tuple[str, str, int], _PatternRisk]:
     """Returns the risk of every profile regex, keyed by table, column path, and pattern index."""
     limits = config.privacy
+    k = profile.privacy.min_value_count
+    direct_identifiers = direct_identifiers or set()
     risks = {}
     dump = profile.model_dump(mode="json")
     json_paths = _pattern_paths_from_dump(dump)
+    domain_counts: dict[tuple[str, str, str], int] = {}
     for table in profile.tables:
         for path, column in _profile_paths(table.columns, ""):
             stats_ = column.string
@@ -1360,7 +1378,20 @@ def _pattern_risks(
                     )
                     continue
                 on_sensitive = (table.name, path) in sensitive
-                not_generalized = on_sensitive and not regex.is_generalized(source)
+                not_generalized = False
+                k_safe_domain: str | None = None
+                if on_sensitive and not regex.is_generalized(source):
+                    domain = regex.k_safe_domain_suffix(source)
+                    allowed = (
+                        domain is not None
+                        and (table.name, path) in direct_identifiers
+                        and real is not None
+                        and table.name in real
+                        and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                    )
+                    not_generalized = not allowed
+                    if allowed:
+                        k_safe_domain = domain
                 budget_exceeded = False
                 branches: tuple[str, ...]
                 if on_sensitive:
@@ -1383,7 +1414,7 @@ def _pattern_risks(
                     f
                     for branch in branches
                     for f in regex.required_literals(branch)
-                    if len(f) >= limits.min_literal_len
+                    if len(f) >= limits.min_literal_len and not _domain_factor(f, k_safe_domain)
                 )
                 branch_compiled = tuple(re.compile(branch) for branch in branches)
                 risks[(table.name, path, i)] = _PatternRisk(
@@ -1393,10 +1424,40 @@ def _pattern_risks(
                     branch_compiled,
                     literals,
                     json_path,
-                    budget_exceeded,
-                    not_generalized,
+                    budget_exceeded=budget_exceeded,
+                    not_generalized=not_generalized,
+                    k_safe_domain=k_safe_domain,
                 )
     return risks
+
+
+def _domain_row_count(
+    frame: DataFrame,
+    table: str,
+    path: str,
+    domain: str,
+    cache: dict[tuple[str, str, str], int],
+) -> int:
+    """Returns how many rows of `path` equal `local@domain` with exactly one `@` (case-sensitive domain)."""
+    key = (table, path, domain)
+    if key not in cache:
+        expr = ".".join(identifier(part) for part in path.split("."))
+        cache[key] = (
+            frame.selectExpr(f"CAST({expr} AS STRING) AS v")
+            .where(F.col("v").isNotNull())
+            .where(F.size(F.split(F.col("v"), "@")) == 2)
+            .where(F.element_at(F.split(F.col("v"), "@"), 2) == F.lit(domain))
+            .count()
+        )
+    return cache[key]
+
+
+def _domain_factor(factor: str, domain: str | None) -> bool:
+    """True when `factor` is only the verified domain (or `@domain`), so it is not a value leak by itself."""
+    if domain is None:
+        return False
+    literal = factor.replace("\\", "")
+    return literal in (domain, f"@{domain}")
 
 
 def _pattern_paths_from_dump(dump: object) -> dict[tuple[str, str, int], str]:

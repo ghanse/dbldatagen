@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import sys
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -146,8 +148,11 @@ def test_lane_identity_records_actual_cluster() -> None:
 
 
 def test_catalog_version_uses_builtin_pyspark_without_distribution_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(registry, "version", lambda _package: (_ for _ in ()).throw(registry.PackageNotFoundError()))
-    monkeypatch.setattr(registry.importlib, "import_module", lambda _package: SimpleNamespace(__version__="4.1.0"))
+    def missing(_package: str) -> str:
+        raise PackageNotFoundError(_package)
+
+    monkeypatch.setattr(registry, "version", missing)
+    monkeypatch.setattr(importlib, "import_module", lambda _package: SimpleNamespace(__version__="4.1.0"))
 
     assert registry._package_version("pyspark") == "4.1.0"
 

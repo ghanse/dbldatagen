@@ -98,9 +98,7 @@ def _lane_job_ids() -> dict[int, set[int]]:
     jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
     for job in jobs:
         name = str((job.get("settings") or {}).get("name", ""))
-        match = re.search(
-            rf"dbldatagen-profiler-(?:benchmark|tests(?:-fast)?)-lane-([1-3])-{re.escape(TARGET)}$", name
-        )
+        match = re.search(rf"dbldatagen-profiler-(?:benchmark|tests(?:-fast)?)-lane-([1-3])-{re.escape(TARGET)}$", name)
         if match is not None:
             lanes[int(match.group(1))].add(int(job["job_id"]))
     return lanes
@@ -109,10 +107,13 @@ def _lane_job_ids() -> dict[int, set[int]]:
 def busy_lanes() -> set[int]:
     """Returns lanes with an active benchmark or test run."""
     jobs = _lane_job_ids()
-    payload = _run(
-        [CLI, "jobs", "list-runs", "--active-only", "--profile", PROFILE, "--output", "json"],
-        output=True,
-    ) or {}
+    payload = (
+        _run(
+            [CLI, "jobs", "list-runs", "--active-only", "--profile", PROFILE, "--output", "json"],
+            output=True,
+        )
+        or {}
+    )
     runs = payload.get("runs", []) if isinstance(payload, dict) else payload
     active_job_ids = {int(run["job_id"]) for run in runs if run.get("job_id") is not None}
     return {lane for lane, job_ids in jobs.items() if job_ids & active_job_ids}
