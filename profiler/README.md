@@ -148,7 +148,8 @@ A profile contains:
   Cramér's V, correlation ratio).
 - `columns`: each column has a `logical_type`, the `source_type` string, `nullable`, and `null_fraction`. Optional
   blocks add the distinct count, a cardinality bucket, and type-specific statistics: `numeric` (min, max, mean,
-  stddev, quantiles, histogram), `string` (lengths, regex patterns with coverage, top values), `temporal`, `boolean`,
+  stddev, quantiles, histogram, typed top values), `string` (lengths, regex patterns with coverage, top values),
+  `temporal`, `boolean`,
   and `collection_length` for arrays and maps. Struct, array, and map columns describe their nested fields in
   `children`.
 - `relationships`: foreign keys from child columns to parent columns, with coverage, confidence, and fan-out. Fan-out
@@ -266,6 +267,11 @@ The `privacy` block records the policy the producer applied:
   range bounds (for `extremes`), or `top_values` and enumeration constraints (for `enumerations`), must be absent.
 
 All raw-literal fields are optional, so a strict-privacy producer can leave them out.
+
+`numeric.top_values` describes frequent numeric atoms as typed `value`/`frequency` pairs. Int64 and decimal values
+use the same lossless strings as numeric quantiles. Values must be distinct, their frequencies sum to at most one,
+and every rounded frequency count must meet `min_value_count`; sensitive columns cannot carry numeric atoms. The
+reference sampler draws these atoms first and uses the other numeric distribution statistics for the remaining mass.
 
 PII detection is enabled during Spark profiling by default. Full-column validators require an 80% sampled match
 rate; free-text span detection requires 20%; account IDs require 90% sampled uniqueness. A column-name hint alone

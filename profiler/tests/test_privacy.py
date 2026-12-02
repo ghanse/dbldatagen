@@ -25,6 +25,54 @@ def top_values(*frequencies: float) -> dict[str, Any]:
     return {"top_values": [{"value": f"v{i}", "frequency": f} for i, f in enumerate(frequencies)]}
 
 
+def numeric_top_values(*entries: tuple[object, float]) -> dict[str, Any]:
+    return {"top_values": [{"value": value, "frequency": frequency} for value, frequency in entries]}
+
+
+def numeric_profile(minimal_profile: dict[str, Any], stats: dict[str, Any], **overrides: object) -> dict[str, Any]:
+    table = minimal_profile["tables"][0]
+    table["row_count"] = 1000
+    table["columns"].append(
+        {
+            "name": "n",
+            "logical_type": "int64",
+            "source_type": "long",
+            "nullable": False,
+            "null_fraction": 0.0,
+            "numeric": stats,
+            **overrides,
+        }
+    )
+    return minimal_profile
+
+
+def test_numeric_top_values_are_k_safe_distinct_and_bounded(minimal_profile: dict[str, Any]) -> None:
+    load_profile(numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(("1", 0.01), ("2", 0.9))))
+    for entries, message in [
+        ((("1", 0.009),), "fewer than 10"),
+        ((("1", 0.5), (1, 0.5)), "must be distinct"),
+        ((("1", 0.6), ("2", 0.5)), "sum to at most 1"),
+    ]:
+        with pytest.raises(ValidationError, match=message):
+            load_profile(numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(*entries)))
+
+
+def test_numeric_top_values_use_exact_types_and_reject_sensitive_columns(minimal_profile: dict[str, Any]) -> None:
+    invalid = numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values((2**63 - 1, 0.5)))
+    with pytest.raises(ValidationError, match="not valid int64 literals"):
+        load_profile(invalid)
+    sensitive = {
+        "pii_class": "account_id",
+        "sensitivity": "quasi_identifier",
+        "confidence": 1.0,
+        "evidence": [],
+    }
+    with pytest.raises(ValidationError, match="sensitive columns cannot carry numeric top_values"):
+        load_profile(
+            numeric_profile(copy.deepcopy(minimal_profile), numeric_top_values(("1", 0.5)), semantic=sensitive)
+        )
+
+
 def enumeration(min_value_count: int) -> dict[str, Any]:
     """Returns an enumeration constraint on column `s`."""
     return {

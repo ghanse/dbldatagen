@@ -72,6 +72,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Pattern,
     PiiClass,
     PrivacyPolicy,
@@ -733,9 +734,11 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             id(column): prefix for prefix, column in _indexed_columns(table.columns, f"$.tables[{table_index}].columns")
         }
         for path, values, column in _literal_columns(real[table.name], table.columns):
-            if not (column.string and column.string.top_values) or path in covered or column.semantic is not None:
+            string_values = column.string.top_values if column.string and column.string.top_values else []
+            numeric_values = column.numeric.top_values if column.numeric and column.numeric.top_values else []
+            if not (string_values or numeric_values) or path in covered or column.semantic is not None:
                 continue
-            literals = [v.value for v in column.string.top_values]
+            literals = [v.value for v in string_values] + [str(v.value) for v in numeric_values]
             counts = {
                 r["v"]: r["count"]
                 for r in values.selectExpr("CAST(v AS STRING) AS v")
@@ -746,7 +749,9 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
             }
             for index, literal in enumerate(literals):
                 if counts.get(literal, 0) >= k:
-                    safe[f"{prefixes[id(column)]}.string.top_values[{index}].value"] = literal.lower()
+                    block = "string" if index < len(string_values) else "numeric"
+                    block_index = index if block == "string" else index - len(string_values)
+                    safe[f"{prefixes[id(column)]}.{block}.top_values[{block_index}].value"] = literal.lower()
     return safe
 
 
@@ -797,6 +802,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "ColumnProfile": frozenset(ColumnProfile.model_fields),
     "DistinctCount": frozenset(DistinctCount.model_fields),
     "NumericStats": frozenset(NumericStats.model_fields),
+    "NumericValueFrequency": frozenset(NumericValueFrequency.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
     "TemporalStats": frozenset(TemporalStats.model_fields),
     "BooleanStats": frozenset(BooleanStats.model_fields),
@@ -1053,7 +1059,8 @@ _CONSTRAINT_FIELDS = {
 
 _MODEL_CLASSES = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
-    NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
+    NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency,
+    Quantile, Histogram,
     KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
     Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
     ConditioningBin, Semantic, SemanticEvidence,
@@ -1525,6 +1532,15 @@ def _build_candidate_set(
     texts.append(_TextCandidate(_decode_profile_text(joined).casefold().replace("\\", ""), "$"))
     exacts: list[_TextCandidate] = []
     factors: list[_TextCandidate] = []
+    for table_index, table in enumerate(profile.tables):
+        prefix = f"$.tables[{table_index}].columns"
+        for column_path, column in _indexed_columns(table.columns, prefix):
+            for index, item in enumerate(column.numeric.top_values or [] if column.numeric else []):
+                candidate = _TextCandidate(
+                    str(item.value).casefold(), f"{column_path}.numeric.top_values[{index}].value"
+                )
+                exacts.append(candidate)
+                texts.append(candidate)
     budget_exceeded = False
     for risk in risks.values():
         if risk.not_in_dialect or not risk.json_path:
@@ -1900,6 +1916,7 @@ def _k_violations(
         for path, values, column in _literal_columns(df, table.columns):
             if column.string and column.string.top_values:
                 listed.append((f"{path} top_values", values, [v.value for v in column.string.top_values]))
+            _audit_numeric_top_values(table.name, path, values, column, profile, sensitive, listed, violations)
             if (table.name, path) in sensitive:
                 continue
             budget_hits += _pattern_k_sources(
@@ -1941,6 +1958,31 @@ def _k_violations(
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
     return violations
+
+
+def _audit_numeric_top_values(
+    table: str,
+    path: str,
+    values: DataFrame,
+    column: ColumnProfile,
+    profile: Profile,
+    sensitive: set[tuple[str, str]],
+    listed: list[tuple[str, DataFrame, list[str]]],
+    violations: dict[str, float],
+) -> None:
+    if not column.numeric or not column.numeric.top_values:
+        return
+    literals = [str(value.value) for value in column.numeric.top_values]
+    listed.append((f"{path} numeric top_values", values, literals))
+    if (table, path) in sensitive:
+        violations[f"{table}.{path} sensitive numeric top_values"] = float(len(literals))
+    if profile.privacy.extremes != ValueTreatment.SUPPRESSED:
+        return
+    extrema = values.agg(F.min("v").alias("min"), F.max("v").alias("max")).first()
+    suppressed = {str(extrema["min"]), str(extrema["max"])} if extrema is not None else set()
+    exposed = sum(literal in suppressed for literal in literals)
+    if exposed:
+        violations[f"{table}.{path} suppressed numeric extremes"] = float(exposed)
 
 
 def _parents_in_conditioning_cell(

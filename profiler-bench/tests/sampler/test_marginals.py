@@ -15,6 +15,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Quantile,
     StringStats,
     TableProfile,
@@ -81,6 +82,38 @@ def test_numeric_marginal_paths_recover_statistics(
         assert np.quantile(values, [0.25, 0.5, 0.75]).tolist() == pytest.approx([5, 10, 15], abs=0.35)
     fields = result.report.columns["t.x"].used + result.report.columns["t.x"].approximated
     assert any(name in field for field in fields)
+
+
+@pytest.mark.parametrize(
+    ("kind", "values", "expected"),
+    [
+        (LogicalType.INT64, [("9223372036854775806", 0.3)], 9223372036854775806),
+        (LogicalType.DECIMAL, [("123456.7800", 0.2)], Decimal("123456.7800")),
+        (LogicalType.FLOAT64, [(3.25, 0.4)], 3.25),
+    ],
+)
+def test_numeric_top_values_draw_exact_seeded_atoms(
+    spark: SparkSession, kind: LogicalType, values: list[tuple[object, float]], expected: object
+) -> None:
+    kwargs = {"precision": 12, "scale": 4} if kind == LogicalType.DECIMAL else {}
+    bounds: tuple[object, object] = (0.0, 10.0)
+    if kind == LogicalType.INT64:
+        bounds = ("0", "10")
+    elif kind == LogicalType.DECIMAL:
+        bounds = ("0.0000", "10.0000")
+    stats = NumericStats(
+        quantiles=[Quantile(q=0, value=bounds[0]), Quantile(q=1, value=bounds[1])],
+        top_values=[NumericValueFrequency(value=value, frequency=frequency) for value, frequency in values],
+    )
+    request = profile(TableProfile(name="t", row_count=1_000, columns=[column("x", kind, numeric=stats, **kwargs)]))
+
+    first = sample(request, spark, seed=77)
+    second = sample(request, spark, seed=77)
+    rows = [row.x for row in first.tables["t"].collect()]
+
+    assert rows.count(expected) == round(1_000 * values[0][1])
+    assert first.tables["t"].collect() == second.tables["t"].collect()
+    assert "numeric.top_values" in first.report.columns["t.x"].used
 
 
 @pytest.mark.parametrize(

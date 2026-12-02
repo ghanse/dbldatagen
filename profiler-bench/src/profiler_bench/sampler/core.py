@@ -241,12 +241,50 @@ def _generate_scalar(
     else:
         values = [None] * count
         report.add(path, "unmet", "logical_type")
-    if kind == LogicalType.STRING and column.string and column.string.top_values:
+    if (kind == LogicalType.STRING and column.string and column.string.top_values) or (
+        column.numeric and column.numeric.top_values
+    ):
         return values
     return _apply_pool(column, values, rng, report, path, uniforms)
 
 
-def _ordered_values(  # noqa: PLR0912, PLR0915
+def _ordered_values(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray | None,
+) -> list[Any]:
+    top_values = column.numeric.top_values if column.numeric and column.numeric.top_values else []
+    if not top_values:
+        return _ordered_distribution(column, count, rng, report, path, uniforms)
+
+    atoms: list[Any] = []
+    for item in top_values:
+        item_count = min(count - len(atoms), round(count * item.frequency))
+        atoms.extend([_literal(item.value, column)] * item_count)
+    report.add(path, "used", "numeric.top_values")
+
+    remaining = count - len(atoms)
+    remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
+    residual = _ordered_distribution(column, remaining, rng, report, path, remaining_uniforms)
+    atom_set = set(atoms)
+    for _attempt in range(8):
+        collisions = [index for index, value in enumerate(residual) if value in atom_set]
+        if not collisions:
+            break
+        replacements = _ordered_distribution(column, len(collisions), rng, report, path, None)
+        for index, replacement in zip(collisions, replacements, strict=True):
+            residual[index] = replacement
+    if any(value in atom_set for value in residual):
+        report.add(path, "approximated", "numeric.top_values.residual_collision")
+    result = [*atoms, *residual]
+    rng.shuffle(result)
+    return result
+
+
+def _ordered_distribution(  # noqa: PLR0912, PLR0915
     column: ColumnProfile,
     count: int,
     rng: np.random.Generator,

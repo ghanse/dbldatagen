@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.4.0"
+SPEC_VERSION = "0.5.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -280,6 +280,13 @@ class Quantile(_SpecModel):
     value: Scalar
 
 
+class NumericValueFrequency(_SpecModel):
+    """Exact numeric value and its share of the non-null values."""
+
+    value: Scalar
+    frequency: Fraction
+
+
 class Histogram(_SpecModel):
     """Histogram over the non-null values of a numeric column.
 
@@ -320,6 +327,7 @@ class NumericStats(_SpecModel):
         stddev: Optional sample standard deviation, as an approximate JSON number.
         quantiles: Optional list of quantiles.
         histogram: Optional histogram.
+        top_values: Optional frequent numeric atoms. Values use the column's exact literal encoding.
     """
 
     min: Scalar | None = None
@@ -328,6 +336,16 @@ class NumericStats(_SpecModel):
     stddev: Annotated[float, Field(ge=0.0)] | None = None
     quantiles: list[Quantile] | None = None
     histogram: Histogram | None = None
+    top_values: list[NumericValueFrequency] | None = None
+
+    @model_validator(mode="after")
+    def _check_top_values(self) -> NumericStats:
+        values = [_to_decimal(entry.value) for entry in self.top_values or []]
+        if len(values) != len(set(values)):
+            raise ValueError("NumericStats.top_values values must be distinct")
+        if sum(entry.frequency for entry in self.top_values or []) > 1.0 + _ROW_TOLERANCE:
+            raise ValueError("NumericStats.top_values frequencies must sum to at most 1")
+        return self
 
 
 class LengthStats(_SpecModel):
@@ -563,7 +581,12 @@ class ColumnProfile(_SpecModel):
         stats = self.numeric or self.temporal
         if stats is None:
             return []
-        values = [stats.min, stats.max, *(q.value for q in stats.quantiles or [])]
+        values = [
+            stats.min,
+            stats.max,
+            *(q.value for q in stats.quantiles or []),
+            *((entry.value for entry in self.numeric.top_values or []) if self.numeric is not None else ()),
+        ]
         if self.numeric is not None and self.numeric.histogram is not None:
             values.extend(self.numeric.histogram.edges)
         return [value for value in values if value is not None]
@@ -1215,6 +1238,8 @@ def _check_column_privacy(
     """
     k = policy.min_value_count
     string = column.string or StringStats()
+    numeric_top_values = column.numeric.top_values if column.numeric else None
+    _check_numeric_top_values_privacy(column, numeric_top_values, policy)
     if column.semantic is not None and column.semantic.sensitivity in {
         Sensitivity.DIRECT_IDENTIFIER,
         Sensitivity.SECRET,
@@ -1229,10 +1254,10 @@ def _check_column_privacy(
     histogram = column.numeric.histogram if column.numeric else None
     if policy.extremes == ValueTreatment.SUPPRESSED and stats is not None:
         _check_suppressed_extremes(column.name, stats, histogram)
-    if string.top_values and policy.enumerations == ValueTreatment.SUPPRESSED:
+    if (string.top_values or numeric_top_values) and policy.enumerations == ValueTreatment.SUPPRESSED:
         raise ValueError(f"column {column.name!r}: top_values present but privacy.enumerations is suppressed")
     if value_count is None:
-        if string.top_values or string.patterns or histogram is not None:
+        if string.top_values or numeric_top_values or string.patterns or histogram is not None:
             raise ValueError(f"column {column.name!r}: nested patterns, top_values, or histogram require value_count")
         return
     non_null_rows = value_count * (1.0 - column.null_fraction)
@@ -1242,10 +1267,22 @@ def _check_column_privacy(
         _check_quantile_intervals(column.name, [quantile.q for quantile in stats.quantiles], non_null_rows, k)
     if histogram is not None:
         _check_histogram_privacy(column.name, histogram, non_null_rows, k)
-    rare = [entry.value for entry in string.top_values or [] if round(entry.frequency * non_null_rows) < k]
+    rare: list[Scalar] = [
+        entry.value for entry in string.top_values or [] if round(entry.frequency * non_null_rows) < k
+    ]
+    rare += [entry.value for entry in numeric_top_values or [] if round(entry.frequency * non_null_rows) < k]
     rare += [pattern.regex for pattern in string.patterns or [] if round(pattern.coverage * non_null_rows) < k]
     if rare:
         raise ValueError(f"column {column.name!r}: top_values or patterns cover fewer than {k} rows: {rare}")
+
+
+def _check_numeric_top_values_privacy(
+    column: ColumnProfile, top_values: list[NumericValueFrequency] | None, policy: PrivacyPolicy
+) -> None:
+    if column.semantic is not None and top_values:
+        raise ValueError(f"column {column.name!r}: sensitive columns cannot carry numeric top_values")
+    if top_values and policy.enumerations == ValueTreatment.SUPPRESSED:
+        raise ValueError(f"column {column.name!r}: top_values present but privacy.enumerations is suppressed")
 
 
 def _check_quantile_intervals(name: str, published: list[float], non_null_rows: float, k: int) -> None:
