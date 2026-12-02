@@ -715,7 +715,8 @@ def _with_string_patterns(
 
     Without PII detection (`semantics` is None) no column is known to be non-sensitive, so every pattern is
     literal-free. Semantics and PII policy rules are keyed by dotted path, which is ambiguous when a field name
-    contains a dot, so such columns are literal-free too.
+    contains a dot, so such columns are literal-free too. Columns known to be sensitive or covered by a PII policy rule
+    get no short-code patterns below `patterns.MIN_LANGUAGE`.
     """
     k = privacy.min_value_count
     found: dict[tuple[str, ...], list[Pattern]] = {}
@@ -724,13 +725,14 @@ def _with_string_patterns(
         excluded = patterns.top_value_counts(column, row_count)
         shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded)
         dotted = ".".join(path)
-        literal_free = (
-            semantics is None
-            or any("." in name for name in path)
-            or _literal_free(f"{table}.{dotted}", semantics.get(dotted), pii_policy)
-        )
+        protected = _literal_free(f"{table}.{dotted}", (semantics or {}).get(dotted), pii_policy)
+        literal_free = semantics is None or any("." in name for name in path) or protected
         emitted = patterns.patterns_for(
-            shapes, patterns.non_null_count(column, row_count), k, literal_free=literal_free
+            shapes,
+            patterns.non_null_count(column, row_count),
+            k,
+            literal_free=literal_free,
+            short_codes=not protected,
         )
         if emitted:
             found[path] = emitted

@@ -9,9 +9,10 @@ from pyspark.sql import types as T
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import patterns
 from dbldatagen_profiler.engines.spark.engine import profile_dataframe
-from dbldatagen_profiler.engines.spark.patterns import COARSE, FINE, MAX_PATTERNS, Shape, patterns_for
+from dbldatagen_profiler.engines.spark.patterns import COARSE, FINE, MAX_PATTERNS, SHORT, Shape, patterns_for
 from dbldatagen_profiler.model import Pattern, PrivacyPolicy, Profile, dump_profile
 from dbldatagen_profiler.model.profile import _is_generalized_pattern
+from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 
 pytestmark = pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -42,37 +43,55 @@ def test_literals_are_escaped_and_spaces_use_a_class() -> None:
     assert DIALECT.fullmatch(pattern.regex)
 
 
-def test_literal_free_patterns_carry_no_literal_characters() -> None:
+def test_literal_free_patterns_keep_only_structural_punctuation_literal() -> None:
     shapes = [
         Shape(FINE, "a.a9@a.a", (4, 1, 4, 2, 1, 4, 1, 3), (6, 1, 6, 2, 1, 7, 1, 4), 30),
         Shape(FINE, "a_a9@a.a", (4, 1, 4, 2, 1, 4, 1, 3), (6, 1, 6, 2, 1, 7, 1, 4), 30),
+        Shape(FINE, "a#a9!a", (4, 1, 4, 2, 1, 4), (6, 1, 6, 2, 1, 7), 30),
     ]
 
-    emitted = patterns_for(shapes, 60, 10, literal_free=True) or []
+    emitted = patterns_for(shapes, 90, 10, literal_free=True) or []
 
     assert [p.regex for p in emitted] == [
-        r"[a-z]{4,6}[^\w\s][a-z]{4,6}\d{2}[^\w\s][a-z]{4,7}[^\w\s][a-z]{3,4}",
-        r"[a-z]{4,6}\w[a-z]{4,6}\d{2}[^\w\s][a-z]{4,7}[^\w\s][a-z]{3,4}",
+        r"[a-z]{4,6}[^\w\s][a-z]{4,6}\d{2}[^\w\s][a-z]{4,7}",
+        r"[a-z]{4,6}\.[a-z]{4,6}\d{2}@[a-z]{4,7}\.[a-z]{3,4}",
+        r"[a-z]{4,6}_[a-z]{4,6}\d{2}@[a-z]{4,7}\.[a-z]{3,4}",
     ]
     assert all(_is_generalized_pattern(p.regex) and DIALECT.fullmatch(p.regex) for p in emitted)
 
 
-def test_literal_free_shapes_with_whitespace_are_skipped() -> None:
-    shapes = [Shape(FINE, "a a a", (5, 1, 5, 1, 5), (9, 1, 9, 1, 9), 50)]
+@pytest.mark.parametrize("token", sorted("@.-_/:+"))
+def test_each_structural_character_stays_literal_on_literal_free_columns(token: str) -> None:
+    (pattern,) = patterns_for([Shape(FINE, f"9{token}9", (4, 1, 4), (4, 1, 4), 50)], 50, 10, literal_free=True) or []
 
-    assert patterns_for(shapes, 50, 10, literal_free=True) is None
+    assert re.fullmatch(pattern.regex, f"1234{token}5678")
+    assert not re.fullmatch(pattern.regex, "1234#5678")
+    assert _is_generalized_pattern(pattern.regex)
+
+
+def test_literal_free_spaces_stay_literal_and_other_whitespace_becomes_a_class() -> None:
+    shapes = [
+        Shape(FINE, "9 9-9", (3, 1, 3, 1, 4), (3, 1, 3, 1, 4), 50),
+        Shape(FINE, "a\ta", (5, 1, 5), (5, 1, 5), 40),
+    ]
+
+    emitted = patterns_for(shapes, 90, 10, literal_free=True) or []
+
+    assert [p.regex for p in emitted] == [r"\d{3}[ ]\d{3}-\d{4}", r"[a-z]{5}\s[a-z]{5}"]
+    assert all(_is_generalized_pattern(p.regex) for p in emitted)
+    assert re.fullmatch(emitted[0].regex, "555 123-4567")
 
 
 def test_literal_free_adjacent_punctuation_joins_into_one_run() -> None:
-    shapes = [Shape(FINE, "9.-9", (6, 1, 1, 6), (6, 1, 1, 6), 50)]
+    shapes = [Shape(FINE, "9#!9", (6, 1, 1, 6), (6, 1, 1, 6), 50)]
 
     assert [p.regex for p in patterns_for(shapes, 50, 10, literal_free=True) or []] == [r"\d{6}[^\w\s]{2}\d{6}"]
 
 
 def test_shapes_that_map_to_one_pattern_merge() -> None:
     shapes = [
-        Shape(FINE, "9-9", (3, 1, 4), (3, 1, 4), 6),
-        Shape(FINE, "9.9", (3, 1, 5), (3, 1, 5), 6),
+        Shape(FINE, "9#9", (3, 1, 4), (3, 1, 4), 6),
+        Shape(FINE, "9!9", (3, 1, 5), (3, 1, 5), 6),
     ]
 
     (pattern,) = patterns_for(shapes, 12, 10, literal_free=True) or []
@@ -81,15 +100,54 @@ def test_shapes_that_map_to_one_pattern_merge() -> None:
 
 
 @pytest.mark.parametrize(
+    ("shape", "regex"),
+    [
+        (Shape(FINE, "9", (5,), (5,), 100), r"\d{5}"),
+        (Shape(FINE, "A", (2,), (2,), 100), r"[A-Z]{2}"),
+        (Shape(FINE, "Aa", (1, 3), (1, 9), 100), r"[A-Z][a-z]{3,9}"),
+    ],
+)
+@pytest.mark.parametrize("literal_free", [False, True])
+def test_short_codes_are_emitted_below_the_language_threshold(shape: Shape, regex: str, literal_free: bool) -> None:
+    assert patterns_for([shape], 100, 10, literal_free=literal_free) == [Pattern(regex=regex, coverage=1.0)]
+
+
+@pytest.mark.parametrize(
     "shape",
     [
         Shape(FINE, "9", (5,), (5,), 100),
         Shape(FINE, "A", (2,), (2,), 100),
-        Shape(FINE, "Aa", (1, 3), (1, 9), 100),
     ],
 )
-def test_small_languages_are_not_emitted(shape: Shape) -> None:
-    assert patterns_for([shape], 100, 10, literal_free=False) is None
+def test_short_codes_are_not_emitted_on_protected_columns(shape: Shape) -> None:
+    assert patterns_for([shape], 100, 10, literal_free=True, short_codes=False) is None
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        Shape(FINE, "9-9", (2, 1, 2), (2, 1, 2), 100),
+        Shape(FINE, "A 9", (2, 1, 3), (2, 1, 3), 100),
+    ],
+)
+@pytest.mark.parametrize("literal_free", [False, True])
+def test_small_languages_with_literals_or_separators_are_not_emitted(shape: Shape, literal_free: bool) -> None:
+    assert patterns_for([shape], 100, 10, literal_free=literal_free) is None
+
+
+def test_short_codes_still_need_k_rows_and_k_strings() -> None:
+    assert patterns_for([Shape(FINE, "9", (5,), (5,), 9)], 100, 10, literal_free=True) is None
+    assert patterns_for([Shape(FINE, "9", (1,), (1,), 100)], 100, 10, literal_free=True) is not None
+    assert patterns_for([Shape(FINE, "9", (1,), (1,), 100)], 100, 11, literal_free=True) is None
+    assert patterns.shape_key("7", FINE, 11) is None
+
+
+def test_short_code_keys_are_fine_only_and_skip_empty_values() -> None:
+    assert patterns.shape_key("12345", FINE, 10) == "5;;9"
+    assert patterns.shape_key("12345", COARSE, 10) is None
+    assert patterns.shape_key("CA", FINE, 10) == "2;;A"
+    assert patterns.shape_key("12-34", FINE, 10) is None
+    assert patterns.shape_key("", FINE, 10) is None
 
 
 def test_language_threshold_follows_k_when_k_is_larger() -> None:
@@ -150,7 +208,8 @@ def test_detected_identifiers_get_literal_free_patterns(spark: SparkSession) -> 
 
     assert emitted
     assert all(_is_generalized_pattern(p.regex) and DIALECT.fullmatch(p.regex) for p in emitted)
-    assert all("@" not in p.regex and "\\." not in p.regex for p in emitted)
+    assert any("@" in p.regex and "\\." in p.regex for p in emitted)
+    assert all("user" not in p.regex and "example" not in p.regex for p in emitted)
 
 
 @pytest.mark.spark
@@ -170,13 +229,31 @@ def test_struct_fields_get_patterns_and_profiles_are_deterministic(spark: SparkS
 
 @pytest.mark.spark
 def test_patterns_are_literal_free_without_pii_detection(spark: SparkSession) -> None:
-    df = spark.createDataFrame([(f"ABC-{i:04d}",) for i in range(100)], "sku string")
+    df = spark.createDataFrame([(f"ABC#{i:04d}", f"ABC-{i:04d}") for i in range(100)], "sku string, code string")
 
     with_detection = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
     without_detection = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10), detect_pii=False)
 
-    assert [p.regex for p in _strings(with_detection, "sku")] == [r"[A-Z]{3}-\d{4}"]
+    assert [p.regex for p in _strings(with_detection, "sku")] == [r"[A-Z]{3}#\d{4}"]
     assert [p.regex for p in _strings(without_detection, "sku")] == [r"[A-Z]{3}[^\w\s]\d{4}"]
+    assert [p.regex for p in _strings(without_detection, "code")] == [r"[A-Z]{3}-\d{4}"]
+
+
+@pytest.mark.spark
+def test_short_codes_get_patterns_except_on_policy_columns(spark: SparkSession) -> None:
+    states = [chr(65 + i // 26) + chr(65 + i % 26) for i in range(50)]
+    rows = [(f"{(i % 100) * 997 % 100000:05d}", states[i % 50]) for i in range(1000)]
+    df = spark.createDataFrame(rows, "zip string, state string")
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    profile = profile_dataframe("t", df, privacy=privacy, detect_pii=False)
+    policy = PiiPolicy(columns={"t.zip": PiiRule(action=PiiAction.KEEP)})
+    protected = profile_dataframe("t", df, privacy=privacy, detect_pii=False, pii_policy=policy)
+
+    assert [p.regex for p in _strings(profile, "zip")] == [r"\d{5}"]
+    assert [p.regex for p in _strings(profile, "state")] == [r"[A-Z]{2}"]
+    assert _strings(protected, "zip") == []
+    assert [p.regex for p in _strings(protected, "state")] == [r"[A-Z]{2}"]
 
 
 @pytest.mark.spark
@@ -189,7 +266,7 @@ def test_dotted_field_names_are_not_read_as_nested_fields(spark: SparkSession) -
             T.StructField("s", struct([T.StructField("x.y", T.StringType())])),
         ]
     )
-    rows = [(f"ABC-{i:04d}", (f"{i:04d}-{i % 7:03d}",), (f"abcd-{i:04d}",)) for i in range(100)]
+    rows = [(f"ABC#{i:04d}", (f"{i:04d}#{i % 7:03d}",), (f"abcd#{i:04d}",)) for i in range(100)]
     df = spark.createDataFrame(rows, schema)
 
     profile = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10))
@@ -199,7 +276,7 @@ def test_dotted_field_names_are_not_read_as_nested_fields(spark: SparkSession) -
 
     assert [p.regex for p in _strings(profile, "a.b")] == [r"[A-Z]{3}[^\w\s]\d{4}"]
     assert nested_b.string is not None and outer_xy.string is not None
-    assert [p.regex for p in nested_b.string.patterns or []] == [r"\d{4}-\d{3}"]
+    assert [p.regex for p in nested_b.string.patterns or []] == [r"\d{4}#\d{3}"]
     assert [p.regex for p in outer_xy.string.patterns or []] == [r"[a-z]{4}[^\w\s]\d{4}"]
     assert dotted.name == "a.b" and outer_xy.name == "x.y"
 
@@ -231,6 +308,59 @@ def test_inexact_or_unmatched_shape_counts_emit_no_shapes() -> None:
     assert patterns.shapes_from_counts(exact, 0, 10, [("ABC-1234", 35)]) == []
 
 
+def _short_code_counts(values: dict[str, int], keyed: int | None = None) -> dict[str, object]:
+    fine: dict[str, int] = {}
+    for value, count in values.items():
+        key = patterns.shape_key(value, FINE, 10)
+        assert key is not None
+        fine[key] = fine.get(key, 0) + count
+    return {
+        "s0_0": [{"item": key, "count": count} for key, count in fine.items()],
+        "s0_0_n": sum(fine.values()),
+        "s0_2": [{"item": value, "count": count} for value, count in values.items()],
+        "s0_2_n": sum(values.values()) if keyed is None else keyed,
+    }
+
+
+def test_short_code_values_are_counted_only_below_the_language_threshold() -> None:
+    assert patterns.shape_key("12345", SHORT, 10) == "12345"
+    assert patterns.shape_key("1234567", SHORT, 10) is None
+    assert patterns.shape_key("12-34", SHORT, 10) is None
+    assert patterns.shape_key("7", SHORT, 11) is None
+
+
+def test_short_codes_are_kept_only_when_every_value_has_k_rows() -> None:
+    safe = _short_code_counts({"12345": 50, "54321": 50})
+    rare = _short_code_counts({"12345": 95, "54321": 5})
+
+    assert [s.tokens for s in patterns.shapes_from_counts(safe, 0, 10)] == ["9"]
+    assert patterns.shapes_from_counts(rare, 0, 10) == []
+    assert patterns.shapes_from_counts({**safe, "s0_2_n": 101}, 0, 10) == []
+    assert [s.tokens for s in patterns.shapes_from_counts(rare, 0, 10, [("54321", 5)])] == ["9"]
+
+
+def test_rare_short_codes_leave_other_shapes_alone() -> None:
+    counts = _short_code_counts({"CA": 5, "NY": 50})
+    large = patterns.shape_key("Springfield", FINE, 10)
+    assert large is not None
+    counts["s0_0"] = [*counts["s0_0"], {"item": large, "count": 40}]  # type: ignore[misc]
+    counts["s0_0_n"] = 95
+
+    shapes = patterns.shapes_from_counts(counts, 0, 10)
+
+    assert [(s.tokens, s.low, s.count) for s in shapes] == [("Aa", (1, 10), 40)]
+
+
+@pytest.mark.spark
+def test_rare_short_codes_fall_back_to_large_shapes(spark: SparkSession) -> None:
+    rows = [(f"{i:05d}",) for i in range(200)] + [(f"{i:05d}-{i % 10:04d}",) for i in range(100)]
+    df = spark.createDataFrame(rows, "postal_code string")
+
+    profile = profile_dataframe("t", df, privacy=PrivacyPolicy(min_value_count=10), detect_pii=False)
+
+    assert [p.regex for p in _strings(profile, "postal_code")] == [r"\d{5}-\d{4}"]
+
+
 @pytest.mark.spark
 def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
     values = [
@@ -243,12 +373,17 @@ def test_python_shape_keys_match_spark(spark: SparkSession) -> None:
         "x" * 300,
         "",
         "a.b;c,d|1234567",
+        "12345",
+        "CA",
+        "Ab1",
+        "12-34",
     ]
     df = spark.createDataFrame([(v,) for v in values], "v string")
-    keys = df.select(*(patterns._key(df["v"], level, 10).alias(f"l{level}") for level in (FINE, COARSE))).collect()
+    levels = (FINE, COARSE, SHORT)
+    keys = df.select(*(patterns._key(df["v"], level, 10).alias(f"l{level}") for level in levels)).collect()
 
     for value, row in zip(values, keys, strict=True):
-        assert (row["l0"], row["l1"]) == (patterns.shape_key(value, FINE, 10), patterns.shape_key(value, COARSE, 10))
+        assert [row[f"l{level}"] for level in levels] == [patterns.shape_key(value, level, 10) for level in levels]
 
 
 @pytest.mark.spark

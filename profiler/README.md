@@ -66,7 +66,12 @@ coverage. Each value maps to a character-class signature: runs of upper case,
 lower case, and digits become `[A-Z]`, `[a-z]`, and `\d` with the shortest and longest run seen, so `ABC-1234`
 becomes `[A-Z]{3}-\d{4}`. A coarse signature that merges letters and digits (for example `[0-9a-f]{32}`) is used
 when it covers more rows. A shape is emitted only when it covers at least `min_value_count` rows and its shortest
-matches alone number at least max(`min_value_count`, 10^6) strings, so a pattern never singles out a value. Values
+matches alone number at least max(`min_value_count`, 10^6) strings, so a pattern never singles out a value. Short
+codes are the exception: a pattern made only of `\d`, `[A-Z]`, and `[a-z]` runs (such as `\d{5}` or `[A-Z]{2}`) needs
+only `min_value_count` strings, except on columns detected as sensitive or covered by a PII policy rule. Such a small
+language is close to a list of values, so the values of these shapes are counted too (with the same 4096 bound), and
+a short code below 10^6 strings is emitted only when those counts are exact and every value occurs in at least
+`min_value_count` rows. Values
 longer than 256 characters or with more than 24 runs are left to the fallback.
 
 Shape counts are folded into the table's column aggregate with `approx_top_k` (Spark 4.1 and later), so patterns add
@@ -75,9 +80,10 @@ signatures (shape plus run lengths) are tracked per column and level, and a leve
 no patterns.
 
 On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
-(their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no literal
-characters: punctuation becomes `[^\w\s]`, `_` becomes `\w`, other non-ASCII characters become `.`, and
-shapes containing whitespace are skipped. Elsewhere, other characters stay literal (each occurs in every row of a
+(their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no data
+characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : +` and the space,
+written `[ ]`) stays literal because it is formatting rather than data, other punctuation becomes `[^\w\s]`, other
+whitespace becomes `\s`, and other non-ASCII characters become `.`. Elsewhere, other characters stay literal (each occurs in every row of a
 shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only
 literals, classes, `\d`/`\w`/`\s` and their negations, `.`, and `{m}`/`{m,n}` quantifiers. When a column emits
 `string.top_values`, those values are not counted, so pattern coverage describes only the remainder they do not cover;
