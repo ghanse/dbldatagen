@@ -206,13 +206,43 @@ def test_every_count_entry_point_takes_the_budget() -> None:
         (r"[^\s]+", True),
         (r"[a-z0-9]+", True),
         (r".+", True),
-        (r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}", False),
+        (r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}", True),
+        (r"[a-z]{4,6}@[a-z]{4,7}\.[a-z]{3,4}", True),
+        (r"\d{3} \d{3}-\d{4}", True),
+        (r"\(\d{3}\)[ ]\d{3}-\d{4}", True),
+        (r"\.", True),
+        (r"\+", True),
+        (r"\(", True),
+        (r"\)", True),
+        (r"\-", True),
+        (r"[ ]", True),
+        (r"[@]", True),
+        (r"john@[a-z]+\.com", False),
+        (r"[a-z]+@gmail\.com", False),
+        (r"\d{3}-555-\d{4}", False),
         (r"[jJ][oO][hH][nN]@x\.com.*", False),
         (r"(?:(j)(o)(h)(n)[@](x)[.](c)(o)(m)|[a-z0-9@.]{10})", False),
     ],
 )
 def test_is_generalized(pattern: str, generalized: bool) -> None:
     assert regex.is_generalized(pattern) is generalized
+
+
+@pytest.mark.parametrize(
+    ("pattern", "domain"),
+    [
+        (r"[a-z]{4,8}@example\.com", "example.com"),
+        (r"[a-z0-9._+-]{3,12}@mail\.test", "mail.test"),
+        (r"[a-z]+@corp-example\.com", "corp-example.com"),
+        (r"john@example\.com", None),
+        (r"[a-z]+@gmail\.com", "gmail.com"),
+        (r"[a-z]+@[a-z]+\.com", None),
+        (r"[a-z]+@example\.com|x", None),
+        (r"\d{3}-555-\d{4}", None),
+    ],
+)
+def test_k_safe_domain_suffix(pattern: str, domain: str | None) -> None:
+    assert regex.k_safe_domain_suffix(pattern) == domain
 
 
 @pytest.mark.parametrize(
