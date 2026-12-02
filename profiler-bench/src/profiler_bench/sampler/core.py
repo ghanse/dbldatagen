@@ -270,14 +270,16 @@ def _ordered_values(
     remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
     residual = _ordered_distribution(column, remaining, rng, report, path, remaining_uniforms)
     atom_set = set(atoms)
-    for _attempt in range(8):
-        collisions = [index for index, value in enumerate(residual) if value in atom_set]
+    for _attempt in range(128):
+        collisions = [
+            index for index, value in enumerate(residual) if _is_numeric_atom(value, atom_set, column)
+        ]
         if not collisions:
             break
         replacements = _ordered_distribution(column, len(collisions), rng, report, path, None)
         for index, replacement in zip(collisions, replacements, strict=True):
             residual[index] = replacement
-    if any(value in atom_set for value in residual):
+    if any(_is_numeric_atom(value, atom_set, column) for value in residual):
         report.add(path, "approximated", "numeric.top_values.residual_collision")
     if column.distinct_count and residual:
         target = max(1, min(len(residual), column.distinct_count.value - len(atom_set)))
@@ -290,6 +292,14 @@ def _ordered_values(
     result = [*atoms, *residual]
     rng.shuffle(result)
     return result
+
+
+def _is_numeric_atom(value: Any, atoms: set[Any], column: ColumnProfile) -> bool:  # noqa: ANN401
+    if value in atoms:
+        return True
+    if column.logical_type not in (LogicalType.FLOAT32, LogicalType.FLOAT64):
+        return False
+    return any(value in (np.nextafter(atom, -math.inf), np.nextafter(atom, math.inf)) for atom in atoms)
 
 
 def _ordered_distribution(  # noqa: PLR0912, PLR0915

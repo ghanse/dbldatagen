@@ -118,7 +118,11 @@ def test_numeric_top_values_draw_exact_seeded_atoms(
 
 def test_numeric_top_values_preserve_residual_distinct_count(spark: SparkSession) -> None:
     stats = NumericStats(
-        quantiles=[Quantile(q=0, value=0.0), Quantile(q=1, value=100.0)],
+        quantiles=[
+            Quantile(q=0, value=10.0),
+            Quantile(q=0.9, value=10.0),
+            Quantile(q=1, value=100.0),
+        ],
         top_values=[NumericValueFrequency(value=10.0, frequency=0.9)],
     )
     request = profile(
