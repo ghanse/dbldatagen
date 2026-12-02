@@ -389,8 +389,10 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
    escaped and class spellings `\.`, `\+`, `\(`, `\)`, `\-`, `[@]`, `[ ]`). A violation fails both profile checks with
    reason `sensitive_pattern_not_generalized`. Identifier shapes such as `[a-z]+@[a-z]+\.[a-z]+`,
    `\d{3} \d{3}-\d{4}`, or `\(\d{3}\)[ ]\d{3}-\d{4}` therefore pass; forms that embed values
-   (`john@[a-z]+\.com`, `[a-z]+@gmail\.com`, `\d{3}-555-\d{4}`) still fail. Value-leak scans against real data remain
-   the backstop for any remaining leakage.
+   (`john@[a-z]+\.com`, `\d{3}-555-\d{4}`) still fail. On `direct_identifier` columns only, a single literal domain
+   after `@` (letters, digits, `.`, `-`, e.g. `[a-z]{4,8}@example\.com`) is allowed when that exact domain occurs in
+   at least `privacy.min_value_count` real rows of the same column — counted from real data, never from the profile.
+   Value-leak scans against real data remain the backstop for any remaining leakage.
 6. **Per-branch size and required literals (other columns).** Alternations are expanded into branches (bounded by the
    shared regex work budget; exhaustion fails with `regex_budget_exceeded`). Each branch is checked on its own: if it
    fully matches a real value and has fewer than max(k, 10⁶) distinct strings of length at most

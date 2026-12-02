@@ -29,6 +29,8 @@ REPEATS = ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
 # Identifier shapes (email, phone, path, …) may keep these as literals; letters/digits still need classes.
 # Escaped forms (\\., \\+, \\(, \\), \\-) and single-char classes ([@], [ ]) parse to the same characters.
 STRUCTURAL_PUNCT = frozenset({"@", ".", "-", "_", "/", ":", "+", " ", "(", ")"})
+# Literal domain suffix after a single '@' (verified against real data by the privacy guard).
+DOMAIN_SUFFIX_CHARS = frozenset(string.ascii_letters + string.digits + ".-")
 
 
 class UnsupportedRegex(ValueError):
@@ -647,6 +649,8 @@ def is_generalized(regex: str) -> bool:
     atoms are character classes with at least two distinct case-folded members, `.`, `\\d` / `\\w` / `\\s` (and their
     negations), any quantifier, and literal structural punctuation (`@ . - _ / : + ( )` and space), including the
     escaped and single-character-class spellings the profiler emits (`\\.`, `\\+`, `\\(`, `\\)`, `\\-`, `[@]`, `[ ]`).
+
+    A literal domain after `@` is not generalized on its own; see `k_safe_domain_suffix`.
     """
     try:
         items = _parser.parse(regex)
@@ -657,6 +661,33 @@ def is_generalized(regex: str) -> bool:
     except _NotGeneralized:
         return False
     return True
+
+
+def k_safe_domain_suffix(regex: str) -> str | None:
+    """Returns the literal domain after a single `@` when the local part is generalized; else `None`.
+
+    The domain may contain only letters, digits, `.`, and `-` (including escaped / single-char class forms). The
+    privacy guard must still verify that domain against real data before accepting the pattern.
+    """
+    try:
+        items = _parser.parse(regex)
+    except re.error:
+        return None
+    atoms = _linearize_domain_atoms(items)
+    if atoms is None:
+        return None
+    at_indexes = [index for index, atom in enumerate(atoms) if _is_at_literal(atom)]
+    if len(at_indexes) != 1:
+        return None
+    split = at_indexes[0]
+    local, domain_atoms = atoms[:split], atoms[split + 1 :]
+    if not domain_atoms:
+        return None
+    try:
+        _assert_generalized(local)
+    except _NotGeneralized:
+        return None
+    return _domain_text(domain_atoms)
 
 
 class _NotGeneralized(Exception):
@@ -685,6 +716,70 @@ def _assert_generalized(items: Sequence[tuple[Any, Any]]) -> None:
         if name in ("BRANCH", "LITERAL", "NOT_LITERAL", "GROUPREF", "GROUPREF_EXISTS", "ASSERT", "ASSERT_NOT"):
             raise _NotGeneralized()
         raise _NotGeneralized()
+
+
+def _linearize_domain_atoms(items: Sequence[tuple[Any, Any]]) -> list[tuple[Any, Any]] | None:
+    """Flattens groups/anchors; rejects alternations and repeats that embed `@`."""
+    atoms: list[tuple[Any, Any]] = []
+    for op, av in items:
+        name = op.name
+        if name == "AT":
+            continue
+        if name in ("SUBPATTERN", "ATOMIC_GROUP"):
+            inner = _linearize_domain_atoms(av[-1])
+            if inner is None:
+                return None
+            atoms.extend(inner)
+            continue
+        if name == "BRANCH":
+            return None
+        if name in REPEATS:
+            inner = _linearize_domain_atoms(av[2])
+            if inner is None or any(_is_at_literal(atom) for atom in inner):
+                return None
+            atoms.append((op, av))
+            continue
+        atoms.append((op, av))
+    return atoms
+
+
+def _is_at_literal(atom: tuple[Any, Any]) -> bool:
+    op, av = atom
+    if op.name == "LITERAL":
+        return chr(av) == "@"
+    if op.name == "IN":
+        return _exact_class(av) == "@"
+    return False
+
+
+def _domain_text(atoms: Sequence[tuple[Any, Any]]) -> str | None:
+    """Returns the fixed domain string, or `None` when an atom is not a domain literal."""
+    chars: list[str] = []
+    for op, av in atoms:
+        name = op.name
+        if name == "LITERAL":
+            char = chr(av)
+            if char not in DOMAIN_SUFFIX_CHARS:
+                return None
+            chars.append(char)
+            continue
+        if name == "IN":
+            char = _exact_class(av)
+            if char is None or char not in DOMAIN_SUFFIX_CHARS:
+                return None
+            chars.append(char)
+            continue
+        if name in REPEATS and av[0] == av[1] and av[0] >= 1:
+            inner_atoms = _linearize_domain_atoms(av[2])
+            if not inner_atoms:
+                return None
+            inner = _domain_text(inner_atoms)
+            if inner is None:
+                return None
+            chars.append(inner * av[0])
+            continue
+        return None
+    return "".join(chars) if chars else None
 
 
 def _category_allowed(name: str) -> bool:

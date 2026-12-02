@@ -229,6 +229,23 @@ def test_is_generalized(pattern: str, generalized: bool) -> None:
 
 
 @pytest.mark.parametrize(
+    ("pattern", "domain"),
+    [
+        (r"[a-z]{4,8}@example\.com", "example.com"),
+        (r"[a-z0-9._+-]{3,12}@mail\.test", "mail.test"),
+        (r"[a-z]+@corp-example\.com", "corp-example.com"),
+        (r"john@example\.com", None),
+        (r"[a-z]+@gmail\.com", "gmail.com"),
+        (r"[a-z]+@[a-z]+\.com", None),
+        (r"[a-z]+@example\.com|x", None),
+        (r"\d{3}-555-\d{4}", None),
+    ],
+)
+def test_k_safe_domain_suffix(pattern: str, domain: str | None) -> None:
+    assert regex.k_safe_domain_suffix(pattern) == domain
+
+
+@pytest.mark.parametrize(
     ("pattern", "allowed"),
     [
         (r"[^\s]+", True),

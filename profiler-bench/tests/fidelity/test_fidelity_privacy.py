@@ -204,6 +204,52 @@ def test_structural_punct_email_pattern_passes_on_sensitive(
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
+def test_k_safe_domain_suffix_passes_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    shaped = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@example\.com"])
+    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    assert score.passed, [c for c in score.checks if not c.passed]
+
+
+def test_rare_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    k = profile.privacy.min_value_count
+    order = Window.orderBy("customer_id")
+    rare = real["customers"].withColumn(
+        "email",
+        F.when(F.row_number().over(order) < k, F.lit("user@rare-domain.test")).otherwise(F.col("email")),
+    )
+    frames = {**real, "customers": rare}
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@rare-domain\.test"])
+    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_local_literal_with_domain_suffix_fails(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    leaky = _with_patterns(profile, "customers", "email", [r"john@example\.com"])
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
+def test_absent_domain_suffix_fails_on_direct_identifier(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@missing\.example"])
+    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    detail = {c.name: c for c in score.checks}
+    assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
+    assert not score.passed
+
+
 def test_decoy_alternation_fails_structural_and_per_branch(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
