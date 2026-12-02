@@ -86,6 +86,7 @@ from dbldatagen_profiler.model import (
     Sensitivity,
     SourceInfo,
     StringStats,
+    SubstitutionDomain,
     TableProfile,
     TemporalStats,
     ValueFrequency,
@@ -820,6 +821,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "ConditioningBin": frozenset(ConditioningBin.model_fields),
     "Semantic": frozenset(Semantic.model_fields),
     "SemanticEvidence": frozenset(SemanticEvidence.model_fields),
+    "SubstitutionDomain": frozenset(SubstitutionDomain.model_fields),
 }
 
 
@@ -1010,6 +1012,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
+    ".substitution_domains": _OBJECT_FIELDS["SubstitutionDomain"],
     ".unique_keys": _OBJECT_FIELDS["KeyCandidate"],
     ".evidence": _OBJECT_FIELDS["SemanticEvidence"],
     ".cells": _OBJECT_FIELDS["ConditioningCell"],
@@ -1056,7 +1059,7 @@ _MODEL_CLASSES = (
     NumericStats, StringStats, TemporalStats, BooleanStats, LengthStats, Pattern, ValueFrequency, Quantile, Histogram,
     KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint, ExpressionConstraint, Dependency,
     Relationship, FanOutStats, RelationshipConditioning, ConditioningCell, ConditionedFanOutStats, ConditionedValue,
-    ConditioningBin, Semantic, SemanticEvidence,
+    ConditioningBin, Semantic, SemanticEvidence, SubstitutionDomain,
 )  # fmt: skip
 _REFERENCE_RE = re.compile(
     r"\.(columns|column|child_columns|parent_columns|child_column|parent_column|child_table|parent_table|left|right)"
@@ -1080,6 +1083,46 @@ _FIELD_CHOICES: dict[tuple[frozenset[str], str], frozenset[str]] = {
     if (choices := _choices(info.annotation))
 }
 
+_SUBSTITUTION_DOMAIN_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}")
+_SUBSTITUTION_NORMALIZATIONS = frozenset({"exact", "nfc_casefold_whitespace"})
+
+
+def _substitution_domain_paths(dump: object, source_types: Mapping[tuple[str, str], str]) -> frozenset[str]:
+    """Returns strings in fully valid substitution domains that are safe structural metadata."""
+    if not isinstance(dump, dict) or not isinstance(dump.get("substitution_domains"), list):
+        return frozenset()
+    found: set[str] = set()
+    for index, domain in enumerate(dump["substitution_domains"]):
+        if not isinstance(domain, dict):
+            continue
+        name = domain.get("name")
+        columns = domain.get("columns")
+        version = domain.get("serialization_version")
+        normalization = domain.get("normalization")
+        if (
+            not isinstance(name, str)
+            or _SUBSTITUTION_DOMAIN_NAME_RE.fullmatch(name) is None
+            or not isinstance(columns, list)
+            or not columns
+            or not all(isinstance(column, str) for column in columns)
+            or columns != sorted(set(columns))
+            or version != "v1"
+            or (normalization is not None and normalization not in _SUBSTITUTION_NORMALIZATIONS)
+        ):
+            continue
+        resolved = []
+        for column in columns:
+            table, separator, path = column.partition(".")
+            resolved.append(bool(separator) and (table, path) in source_types)
+        if not all(resolved):
+            continue
+        base = f"$.substitution_domains[{index}]"
+        found.update({f"{base}.name", f"{base}.serialization_version"})
+        found.update(f"{base}.columns[{column_index}]" for column_index in range(len(columns)))
+        if normalization is not None:
+            found.add(f"{base}.normalization")
+    return frozenset(found)
+
 
 def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[str]:
     """Returns JSON paths of profile strings that are canonical structural text, verified independently.
@@ -1092,6 +1135,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
     if not real:
         return frozenset()
     names, source_types = _schema_names_and_source_types(real)
+    domain_paths = _substitution_domain_paths(dump, source_types)
     referable = names | {path for _, path in source_types}
     engine = {"$.engine.name": "pyspark", "$.engine.version": pyspark.__version__}
     found: set[str] = set()
@@ -1114,7 +1158,7 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
         node: object, path: str, fields: frozenset[str] | None, table: str | None, column: str | None, depth: int
     ) -> None:
         if isinstance(node, str):
-            if structural(path, node, fields, table, column):
+            if path in domain_paths or structural(path, node, fields, table, column):
                 found.add(path)
         elif isinstance(node, list):
             for index, item in enumerate(node):
@@ -1148,10 +1192,13 @@ def _allow_closed_string(  # noqa: PLR0911
     source_type_key: tuple[str, str] | None,
     schema_names: frozenset[str],
     source_types: Mapping[tuple[str, str], str],
+    domain_paths: frozenset[str],
     *,
     allow_expressions: bool,
 ) -> bool:
     """Returns whether `value` at `path` is an allowed closed-string form."""
+    if path in domain_paths:
+        return True
     if _is_literal_audit_path(path):
         return True
     if _is_pattern_regex_path(path):
@@ -1195,6 +1242,7 @@ def _walk_closed_strings(
     *,
     schema_names: frozenset[str],
     source_types: Mapping[tuple[str, str], str],
+    domain_paths: frozenset[str],
     allow_expressions: bool,
     paths: list[str],
 ) -> None:
@@ -1202,7 +1250,13 @@ def _walk_closed_strings(
     if isinstance(node, str):
         source_key = (table, column_path) if table and column_path and path.endswith(".source_type") else None
         if not _allow_closed_string(
-            path, node, source_key, schema_names, source_types, allow_expressions=allow_expressions
+            path,
+            node,
+            source_key,
+            schema_names,
+            source_types,
+            domain_paths,
+            allow_expressions=allow_expressions,
         ):
             paths.append(path)
         return
@@ -1218,6 +1272,7 @@ def _walk_closed_strings(
                 item_depth,
                 schema_names=schema_names,
                 source_types=source_types,
+                domain_paths=domain_paths,
                 allow_expressions=allow_expressions,
                 paths=paths,
             )
@@ -1237,7 +1292,7 @@ def _walk_closed_strings(
         current_column = name if column_depth <= 1 else f"{column_path}.{name}"
     for key, value in node.items():
         child_path = f"{path}.{key}"
-        if allowed_keys is not None and key not in allowed_keys:
+        if allowed_keys is not None and key not in allowed_keys and child_path not in domain_paths:
             if not _is_non_string_scalar(value):
                 paths.append(child_path)
             continue
@@ -1250,6 +1305,7 @@ def _walk_closed_strings(
             column_depth,
             schema_names=schema_names,
             source_types=source_types,
+            domain_paths=domain_paths,
             allow_expressions=allow_expressions,
             paths=paths,
         )
@@ -1276,6 +1332,7 @@ def _unexpected_profile_strings(
             for path, column in _profile_paths(table.columns, "")
         }
     paths: list[str] = []
+    domain_paths = _substitution_domain_paths(dump, source_types)
     _walk_closed_strings(
         dump,
         "$",
@@ -1285,6 +1342,7 @@ def _unexpected_profile_strings(
         0,
         schema_names=schema_names,
         source_types=source_types,
+        domain_paths=domain_paths,
         allow_expressions=profile.privacy.allow_expression_constraints,
         paths=paths,
     )

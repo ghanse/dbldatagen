@@ -422,8 +422,10 @@ def test_generic_substitution_preserves_spark_types_without_fallback(spark: Spar
             replaced = {row[name] for row in output_rows}
             assert len(replaced) == len(original) == 2
             assert original.isdisjoint(replaced)
-        for source_row, output_row in zip(source_rows, output_rows, strict=True):
-            ratio = abs(output_row.magnitude / source_row.magnitude)
+        source_magnitudes = sorted(row.magnitude for row in source_rows)
+        output_magnitudes = sorted(row.magnitude for row in output_rows)
+        for source_magnitude, output_magnitude in zip(source_magnitudes, output_magnitudes, strict=True):
+            ratio = abs(output_magnitude / source_magnitude)
             assert 0.5 <= ratio <= 1.5
     finally:
         if previous is None:

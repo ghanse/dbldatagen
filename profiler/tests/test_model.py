@@ -47,9 +47,7 @@ def test_minimal_profile_omits_unset_blocks(minimal_profile: dict[str, Any]) -> 
 
 
 def test_substitution_domains_are_canonical_and_reference_profile_paths(minimal_profile: dict[str, Any]) -> None:
-    minimal_profile["substitution_domains"] = [
-        {"name": "customer", "columns": ["t.id"], "serialization_version": "v1"}
-    ]
+    minimal_profile["substitution_domains"] = [{"name": "customer", "columns": ["t.id"], "serialization_version": "v1"}]
     profile = load_profile(minimal_profile, strict=True)
     assert profile.substitution_domains is not None
     assert profile.substitution_domains[0].model_dump(mode="json") == minimal_profile["substitution_domains"][0]
