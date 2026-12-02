@@ -57,6 +57,18 @@ def _emitted() -> list[tuple[str, bool, str]]:
 
 EMITTED = _emitted()
 
+# Escaped / class spellings accepted as structural punctuation by the privacy guard.
+PASS_ATOMS = [r"\.", r"\+", r"\(", r"\)", r"\-", r"[ ]", r"[@]"]
+
+# Letter and digit literals must remain value-embedding failures.
+FAIL_CASES = [
+    r"john@[a-z]+\.com",
+    r"[a-z]+@gmail\.com",
+    r"\d{3}-555-\d{4}",
+    r"[jJ][oO][hH][nN]@x\.com.*",
+    r"(?:(j)(o)(h)(n)[@](x)[.](c)(o)(m)|[a-z0-9@.]{10})",
+]
+
 
 def test_every_case_emits_patterns_in_both_modes() -> None:
     assert {(name, free) for name, free, _ in EMITTED} == {(name, free) for name in CASES for free in (False, True)}
@@ -80,3 +92,15 @@ def test_pattern_passes_the_frozen_guard_functions(case: str, literal_free: bool
     )
     counted = regex.count_matches(pattern, 0, shortest, max_dfa_states=limits.max_dfa_states)
     assert isinstance(counted, int) and counted >= limit, (pattern, shortest, counted)
+
+
+@pytest.mark.parametrize("pattern", PASS_ATOMS)
+def test_structural_punct_atoms_are_generalized(pattern: str) -> None:
+    assert regex.in_dialect(pattern), pattern
+    re.compile(pattern)
+    assert regex.is_generalized(pattern), pattern
+
+
+@pytest.mark.parametrize("pattern", FAIL_CASES)
+def test_value_embedding_patterns_still_fail_generalization(pattern: str) -> None:
+    assert not regex.is_generalized(pattern), pattern

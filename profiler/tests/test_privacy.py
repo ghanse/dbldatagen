@@ -284,6 +284,72 @@ def test_quantiles_require_k_rows_per_grid_interval(minimal_profile: dict[str, A
         load_profile(minimal_profile, strict=True)
 
 
+def dense_quantiles(steps: int, *, ends: bool = True) -> list[dict[str, Any]]:
+    """Returns quantiles at every 1/`steps`, optionally without q=0 and q=1."""
+    points = range(steps + 1) if ends else range(1, steps)
+    return [{"q": i / steps, "value": float(i)} for i in points]
+
+
+@pytest.mark.parametrize("extremes", ["exact", "suppressed"])
+def test_strict_validation_rejects_a_dense_grid_on_too_few_rows(minimal_profile: dict[str, Any], extremes: str) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10, "extremes": extremes}
+    minimal_profile["tables"][0]["row_count"] = 60
+    quantiles = dense_quantiles(100, ends=extremes == "exact")
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(copy.deepcopy(minimal_profile))
+    with pytest.raises(ValidationError, match="quantile intervals cover fewer than 10 rows"):
+        load_profile(minimal_profile, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("quantiles", "ok"),
+    [
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.83, "value": 9.0}], True),
+        ([{"q": 0.16, "value": 1.0}, {"q": 0.83, "value": 9.0}], False),
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.84, "value": 9.0}], False),
+        ([{"q": 0.17, "value": 1.0}, {"q": 0.33, "value": 5.0}, {"q": 0.83, "value": 9.0}], False),
+    ],
+)
+def test_strict_quantile_intervals_include_the_implicit_ends(
+    minimal_profile: dict[str, Any], quantiles: list[dict[str, Any]], ok: bool
+) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10, "extremes": "suppressed"}
+    minimal_profile["tables"][0]["row_count"] = 60
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+    if ok:
+        load_profile(minimal_profile, strict=True)
+    else:
+        with pytest.raises(ValidationError, match="quantile intervals cover fewer than 10 rows"):
+            load_profile(minimal_profile, strict=True)
+
+
+@pytest.mark.parametrize(
+    "positions",
+    [[0.0, 0.5, 0.5, 1.0], [0.0, 0.25, 0.75, 0.5, 1.0], [0.0, 0.0, 0.5, 1.0], [0.5, 1.0, 1.0]],
+)
+def test_strict_quantile_positions_must_be_strictly_increasing(
+    minimal_profile: dict[str, Any], positions: list[float]
+) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10}
+    minimal_profile["tables"][0]["row_count"] = 1000
+    quantiles = [{"q": q, "value": float(i)} for i, q in enumerate(positions)]
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(copy.deepcopy(minimal_profile))
+    with pytest.raises(ValidationError, match="quantile positions must be strictly increasing"):
+        load_profile(minimal_profile, strict=True)
+
+
+def test_strict_quantile_intervals_tolerate_float_rounding(minimal_profile: dict[str, Any]) -> None:
+    minimal_profile["privacy"] = {"min_value_count": 10}
+    minimal_profile["tables"][0]["row_count"] = 200
+    quantiles = [{"q": i / 100, "value": float(i)} for i in range(0, 101, 5)]
+    minimal_profile["tables"][0]["columns"].append(numeric_column(quantiles=quantiles))
+
+    load_profile(minimal_profile, strict=True)
+
+
 @pytest.mark.parametrize(("coverage", "ok"), [(0.02, True), (0.018, False)])
 def test_patterns_must_cover_k_rows(minimal_profile: dict[str, Any], coverage: float, ok: bool) -> None:
     patterns = {"patterns": [{"regex": "[a-z]+", "coverage": 0.9}, {"regex": "ACME-[0-9]{4}", "coverage": coverage}]}

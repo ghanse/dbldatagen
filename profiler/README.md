@@ -254,11 +254,18 @@ Producers emit exactly six fractional digits when a temporal value has a non-zer
 component (e.g. `"2024-02-04T16:27:43.791440Z"`) and omit the fraction otherwise. Consumers parse
 1–9 fractional digits via `parse_temporal` so odd lengths from older profiles still load on Python 3.10.
 
-The Spark profiler emits numeric and temporal quantiles on the fixed grid
-`[0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1]` using `percentile_approx` accuracy 10,000. When
+The Spark profiler requests numeric quantiles on the dense grid `[0, 0.01, 0.02, ..., 1]` and temporal quantiles on
+`[0, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 1]`, both with `percentile_approx` accuracy 10,000. When
 `privacy.extremes` is `suppressed`, it omits the `q=0` and `q=1` points along with min and max.
-Quantiles require at least six times `privacy.min_value_count` (k) non-null values, one k-sized support interval per
-core grid step. A tail point `q` also needs k rows beyond it (`non_null * min(q, 1 - q) >= k`); otherwise it is dropped.
+Quantiles require at least six times `privacy.min_value_count` (k) non-null values. The grid is then thinned in order:
+an interior point is kept only if the interval from the previous kept point and the interval to `q=1` each hold at
+least k rows (`non_null * width >= k`). With k=10, numeric columns keep all 101 points from 1,000 non-null values and
+six points at 60. Tables with more than 50 top-level numeric columns also keep numeric points at least 0.05 apart (a
+1/20 grid), which keeps a 200-column profile at about 1.6 times the size of the 11-point grid.
+
+Strict validation (`load_profile(..., strict=True)`, which the profiler applies to its own output) checks the same rule
+on the published points: every interval between adjacent quantiles, including the intervals to `q=0` and `q=1`, must
+hold at least k non-null rows. Lenient loads apply only the six-times-k floor, so older profiles still load.
 
 Spark merges executor partial results in task-completion order. For floating-point sums and `percentile_approx` sketches
 the order changes the result, so distributed moments and quantiles can differ between runs. To keep profiles repeatable,
