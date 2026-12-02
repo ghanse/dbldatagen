@@ -355,6 +355,11 @@ class Pattern(_SpecModel):
         coverage: Fraction of non-null values that match the expression; must cover at least
             `privacy.min_value_count` rows. Values listed in the column's `top_values` are not counted, so with
             top values present, patterns describe only the remainder.
+
+    On direct identifiers, secrets, and free text, every letter and digit in `regex` must be a character class, except
+    for at most one literal email domain that ends the regex right after `@` (letters, digits, `-`, and escaped dots,
+    such as `[a-z]{4,8}@example\\.com`). A producer may emit that domain only when at least `privacy.min_value_count`
+    rows of the column share it; validation checks the suffix's form and the pattern's coverage, not the domain's rows.
     """
 
     regex: str

@@ -92,8 +92,13 @@ on key and foreign-key columns whose top values are suppressed, patterns are dro
 Email-like values (exactly one `@` and a domain of ASCII letters, digits, dots, and hyphens) also have their domain
 counted, in the same aggregate and with the same 4096 bound. Each exact domain shared by at least `min_value_count`
 rows gets its own pattern, with the local part as classes and the domain as a literal (`[a-z]{4,8}@example\.com`);
-rows with rarer domains keep the class-only domain shape. This is the one literal allowed on direct identifiers. It is
-skipped on columns covered by a PII policy rule.
+rows with rarer domains keep the class-only domain shape. Domains are skipped on columns covered by a PII policy rule.
+
+Rule for patterns on direct identifiers, secrets, and free text: every letter and digit is a class, apart from at
+most one literal email domain that ends the pattern right after `@` (letters, digits, `-`, and escaped dots, such as
+`@example\.com`). The producer emits a domain only when at least `min_value_count` rows of the column share it. Strict
+profile validation accepts that suffix and still requires the pattern itself to cover `min_value_count` rows; it
+cannot see the rows behind the domain, so the producer's count is what makes it k-safe.
 
 ### Streaming
 
