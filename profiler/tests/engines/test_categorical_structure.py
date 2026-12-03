@@ -80,7 +80,7 @@ def test_emits_k_safe_cramers_v_for_a_dependent_full_support_pair(spark: SparkSe
     assert _cramers(_dependent_frame(spark), features=ON) == actual
 
 
-def test_cramers_v_is_withheld_when_zero_or_rare_cells_carry_too_much_mass(spark: SparkSession) -> None:
+def test_cramers_v_is_emitted_for_exact_dependencies_but_withheld_for_rare_real_cells(spark: SparkSession) -> None:
     countries = ["US", "CA", "MX", "FR", "DE", "JP"]
     regions = {"US": "NA", "CA": "NA", "MX": "NA", "FR": "EU", "DE": "EU", "JP": "APAC"}
     exact = spark.createDataFrame(
@@ -91,7 +91,10 @@ def test_cramers_v_is_withheld_when_zero_or_rare_cells_carry_too_much_mass(spark
         "letter string, upper string",
     )
 
-    assert _cramers(exact, features=ON) == {}
+    actual = _cramers(exact, features=ON)
+
+    assert list(actual) == [("country", "area")]
+    assert actual[("country", "area")] == pytest.approx(1.0, abs=0.01)
     assert _cramers(rare, features=ON) == {}
 
 
@@ -123,10 +126,10 @@ def _column(values: list[str]) -> ColumnProfile:
     return cast(ColumnProfile, SimpleNamespace(boolean=None, string=SimpleNamespace(top_values=top_values)))
 
 
-def test_cramers_bound_adds_worst_case_coupling_to_each_below_k_cell() -> None:
+def test_cramers_bound_adds_worst_case_coupling_to_each_real_below_k_cell() -> None:
     labels = [f"v{index}" for index in range(20)]
     cells: dict[tuple[str | None, str | None], int] = {(left, right): 25 for left in labels for right in labels}
-    cells[("v0", "v0")] = 0
+    cells[("v0", "v0")] = 1
     rows = sum(cells.values())
     left, right = _column(labels), _column(labels)
 
@@ -134,16 +137,29 @@ def test_cramers_bound_adds_worst_case_coupling_to_each_below_k_cell() -> None:
     coupled = spark_engine._cramers_sub_k_mass(cells, left, right, rows, 10, Fraction(1, 10))
 
     assert independent <= spark_engine._MAX_PAIRWISE_SUB_K_MASS < coupled
-    assert coupled == independent + Fraction(1, 10) * Fraction(475, rows)
+    assert coupled == independent + Fraction(1, 10) * Fraction(476, rows)
+
+
+def test_cramers_bound_ignores_zero_count_cells() -> None:
+    cells: dict[tuple[str | None, str | None], int] = {("a", "x"): 500, ("b", "y"): 500}
+    present = {**cells, ("a", "y"): 0}
+    singleton = {**cells, ("a", "y"): 1}
+    columns = _column(["a", "b"]), _column(["x", "y"])
+
+    assert spark_engine._cramers_sub_k_mass(cells, *columns, 1_000, 10, Fraction(1)) == 0
+    assert spark_engine._cramers_sub_k_mass(present, *columns, 1_000, 10, Fraction(1)) == 0
+    assert spark_engine._cramers_sub_k_mass(singleton, *columns, 1_001, 10, Fraction(1)) > (
+        spark_engine._MAX_PAIRWISE_SUB_K_MASS
+    )
 
 
 def test_cramers_bound_treats_unemitted_values_as_residual() -> None:
-    cells: dict[tuple[str | None, str | None], int] = {("a", "x"): 500, ("b", "y"): 500, ("tail", "x"): 1}
+    cells: dict[tuple[str | None, str | None], int] = {("a", "x"): 500, ("b", "y"): 500, ("tail", "x"): 20}
     rows = sum(cells.values())
 
     mass = spark_engine._cramers_sub_k_mass(cells, _column(["a", "b"]), _column(["x", "y"]), rows, 10, Fraction(0))
 
-    assert mass >= Fraction(1, rows)
+    assert mass == Fraction(20, rows) * Fraction(520, rows)
 
 
 def test_cramers_pairs_exclude_keys_sensitive_columns_and_quasi_identifier_pairs(spark: SparkSession) -> None:

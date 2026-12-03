@@ -902,7 +902,10 @@ def _cramers_sub_k_mass(
     k: int,
     coupling: Fraction,
 ) -> Fraction:
-    """Bounds a Cramér's V pair's worst-case sampled mass on real cells below k in the sampler's buckets."""
+    """Bounds a Cramér's V pair's worst-case sampled mass on real cells below k in the sampler's buckets.
+
+    Zero-count cells do not count: mass the coupling moves onto a combination absent from the real data copies nothing.
+    """
 
     def emitted(column: ColumnProfile) -> set[str]:
         if column.boolean is not None:
@@ -929,6 +932,7 @@ def _cramers_sub_k_mass(
         bucketed,
         k,
         coupling,
+        count_unseen=False,
     )
 
 
@@ -1649,11 +1653,13 @@ def _sub_k_mass(
     counts: Mapping[tuple[Any, Any], int],
     k: int,
     coupling: Fraction = Fraction(0),
+    *,
+    count_unseen: bool = True,
 ) -> Fraction:
     """Bounds sampled mass on real pair cells below k: `p_a * p_b + coupling * min(p_a, p_b)` per such cell.
 
-    A cell is below k when its real count is below k, zero-count cells included, or when either side is a residual
-    bucket, whose exact joint count is hidden while patterns can regenerate a real tail value.
+    A cell is below k when its real count is below k or when either side is a residual bucket, whose exact joint count
+    is hidden while patterns can regenerate a real tail value. Zero-count cells count only with `count_unseen`.
     """
     (left_shares, left_residual), (right_shares, right_residual) = left, right
     return sum(
@@ -1661,9 +1667,9 @@ def _sub_k_mass(
             left_share * right_share + coupling * min(left_share, right_share)
             for left_bucket, left_share in left_shares.items()
             for right_bucket, right_share in right_shares.items()
-            if left_bucket == left_residual
-            or right_bucket == right_residual
-            or counts.get((left_bucket, right_bucket), 0) < k
+            for count in [counts.get((left_bucket, right_bucket), 0)]
+            if (count_unseen or count > 0)
+            and (left_bucket == left_residual or right_bucket == right_residual or count < k)
         ),
         start=Fraction(0),
     )

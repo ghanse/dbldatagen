@@ -111,10 +111,11 @@ With the flag on, two changes apply. Both use the `max_top_values` cap for eligi
   a non-`keep` PII rule, detected two-column quasi-identifier sets, and pairs of two detected quasi-identifiers are not
   candidates. V uses only non-null cells with at least `privacy.min_value_count` rows; pairs with V below 0.1 are
   omitted, and each column joins at most one emitted pair, the strongest. A pair is emitted only when its worst-case
-  coupled mass `p_a * p_b + V * min(p_a, p_b)`, summed over its below-k cells (same zero-count and residual rules, in
-  the sampler's buckets: emitted top values or booleans, a residual bucket, and null), stays within 0.005. Exact
-  functional dependencies therefore usually emit no V, because most of their cells are structural zeros. Only the
-  coefficient is emitted.
+  coupled mass `p_a * p_b + V * min(p_a, p_b)`, summed over its below-k cells in the sampler's buckets (emitted top
+  values or booleans, a residual bucket, and null), stays within 0.005. Here, unlike wide-level admission, zero-count
+  cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
+  `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
+  can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
 
 The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 
