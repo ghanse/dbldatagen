@@ -7,6 +7,7 @@ import math
 import re
 import string
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -300,7 +301,10 @@ def _apply_repetition(
         maximums[-1] = count
         report.add(path, "approximated", "repetition.distinct_count")
     _adjust_variable_counts(counts, count, minimums, maximums, rng)
-    pool = _distinct_repetition_values(column, values, len(counts), rng, report, path)
+    pool = _distinct_repetition_values(column, len(counts), rng, report, path)
+    if not pool:
+        report.add(path, "unmet", "repetition")
+        return values
     if len(pool) < len(counts):
         positions = np.linspace(0, len(counts) - 1, len(pool), dtype=int)
         counts, minimums, maximums = counts[positions], minimums[positions], maximums[positions]
@@ -318,7 +322,6 @@ def _apply_repetition(
 
 def _distinct_repetition_values(
     column: ColumnProfile,
-    values: list[Any],
     target: int,
     rng: np.random.Generator,
     report: ReportBuilder,
@@ -329,7 +332,7 @@ def _distinct_repetition_values(
     pool: list[Any] = []
     seen: set[Any] = set()
 
-    def accept(candidates: list[Any]) -> None:
+    def accept(candidates: Iterable[Any]) -> None:
         for candidate in candidates:
             if candidate is None or candidate in seen:
                 continue
@@ -340,8 +343,10 @@ def _distinct_repetition_values(
             if len(pool) == target:
                 return
 
-    accept(values)
     generator_column = column.model_copy(update={"repetition": None, "distinct_count": None})
+    if bounds is not None and not _has_integer_distribution(column):
+        accept(bounds[0] + index for index in range(target))
+        return pool
     stalled = 0
     while len(pool) < target and stalled < 8:
         before = len(pool)
@@ -352,7 +357,21 @@ def _distinct_repetition_values(
             candidates = _ordered_values(generator_column, batch_size, rng, report, path, None)
         accept(candidates)
         stalled = stalled + 1 if len(pool) == before else 0
+    if len(pool) < target and bounds is not None and _has_integer_range_distribution(column):
+        accept(bounds[0] + index for index in range(target))
     return pool
+
+
+def _has_integer_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(stats and (stats.histogram or stats.quantiles or (stats.min is not None and stats.max is not None)))
+
+
+def _has_integer_range_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(
+        stats and not stats.histogram and not stats.quantiles and stats.min is not None and stats.max is not None
+    )
 
 
 def _integer_capacity(column: ColumnProfile) -> int | None:
