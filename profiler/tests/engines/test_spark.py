@@ -516,6 +516,43 @@ def test_string_top_values_honor_custom_k_cap_and_tie_order(spark: SparkSession)
     assert all(item.frequency == pytest.approx(3 / 96) for item in stats.top_values)
 
 
+@pytest.mark.parametrize(("distinct", "published"), [(100, 100), (101, 0)])
+def test_default_top_values_cap_is_100_and_gates_eligibility(
+    spark: SparkSession, distinct: int, published: int
+) -> None:
+    frame = spark.createDataFrame([(f"v{index:03d}",) for index in range(distinct) for _ in range(10)], "code string")
+
+    stats = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10)).tables[0].columns[0].string
+
+    assert stats is not None
+    assert len(stats.top_values or []) == published
+
+
+@pytest.mark.parametrize("fold", [True, False])
+@pytest.mark.parametrize(("distinct", "published"), [(5, 5), (6, 0)])
+def test_custom_top_values_cap_applies_to_folded_grouped_and_nested_counts(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch, fold: bool, distinct: int, published: int
+) -> None:
+    _patch_value_count_fold(monkeypatch, fold)
+    rows = [(f"v{index}", (f"n{index}",)) for index in range(distinct) for _ in range(10)]
+    frame = spark.createDataFrame(rows, "code string, payload struct<code:string>")
+
+    profile = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10), max_top_values=5)
+    code, payload = profile.tables[0].columns
+    (nested,) = payload.children or []
+
+    assert code.string is not None and nested.string is not None
+    assert len(code.string.top_values or []) == published
+    assert len(nested.string.top_values or []) == published
+
+
+def test_top_values_cap_must_be_positive(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("a",)], "code string")
+
+    with pytest.raises(ValueError, match="max_top_values"):
+        profile_dataframe("t", frame, max_top_values=0)
+
+
 def _normalized_profile_json(profile: Profile) -> str:
     return profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}).model_dump_json()
 
@@ -574,8 +611,8 @@ def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monk
     with_groupby = count_jobs(fold=False)
     folded = count_jobs(fold=True)
 
-    # Each of the three grouped fallback actions resolves to three Spark jobs
-    # with local[2]/two shuffle partitions; folded counts add no jobs.
+    # Each table's grouped fallback string value counts resolve to three Spark jobs with local[2]/two shuffle
+    # partitions; folded counts add no jobs. Top values cover every value, so no shape counts run in either mode.
     assert (with_groupby, folded) == (24, 15)
     for frame in frames:
         frame.unpersist()
