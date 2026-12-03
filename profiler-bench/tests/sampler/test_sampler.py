@@ -173,6 +173,71 @@ def test_repetition_reconstructs_frequency_of_frequencies(spark: SparkSession) -
     assert "repetition" in result.report.columns["accounts.account"].used
 
 
+def test_repetition_top_up_preserves_string_pattern_and_length(spark: SparkSession) -> None:
+    column = ColumnProfile.model_validate(
+        {
+            "name": "account",
+            "logical_type": "string",
+            "source_type": "string",
+            "nullable": False,
+            "null_fraction": 0.0,
+            "distinct_count": {"value": 20, "exact": True},
+            "string": {
+                "patterns": [{"regex": "[A-Z]", "coverage": 1.0}],
+                "length": {"min": 1, "max": 1, "mean": 1.0, "stddev": 0.0},
+            },
+            "repetition": [
+                {"min": 1, "max": 2, "distinct_count": 10},
+                {"min": 3, "max": 3, "distinct_count": 10},
+            ],
+        }
+    )
+    request = Profile(
+        spec_version="0.6.0",
+        created_at=datetime.now(timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        tables=[TableProfile(name="accounts", row_count=40, columns=[column])],
+    )
+
+    first = sample(request, spark, seed=7)
+    second = sample(request, spark, seed=7)
+    values = [row.account for row in first.tables["accounts"].orderBy("__row_id").collect()]
+
+    assert len(set(values)) == 20
+    assert all(re.fullmatch(r"[A-Z]", value) for value in values)
+    assert values == [row.account for row in second.tables["accounts"].orderBy("__row_id").collect()]
+
+
+def test_repetition_caps_tinyint_distinct_values_without_overflow(spark: SparkSession) -> None:
+    column = ColumnProfile.model_validate(
+        {
+            "name": "value",
+            "logical_type": "int8",
+            "source_type": "tinyint",
+            "nullable": False,
+            "null_fraction": 0.0,
+            "distinct_count": {"value": 300, "exact": True},
+            "numeric": {"min": -128, "max": 127},
+            "repetition": [{"min": 1, "max": None, "distinct_count": 300}],
+        }
+    )
+    request = Profile(
+        spec_version="0.6.0",
+        created_at=datetime.now(timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        tables=[TableProfile(name="tiny", row_count=600, columns=[column])],
+    )
+
+    result = sample(request, spark, seed=11)
+    values = [row.value for row in result.tables["tiny"].collect()]
+
+    assert len(values) == 600
+    assert len(set(values)) == 256
+    assert min(values) == -128
+    assert max(values) == 127
+    assert "repetition.distinct_count" in result.report.columns["tiny.value"].approximated
+
+
 def test_numeric_atoms_and_repetition_are_composed(spark: SparkSession) -> None:
     column = ColumnProfile.model_validate(
         {
@@ -203,6 +268,6 @@ def test_numeric_atoms_and_repetition_are_composed(spark: SparkSession) -> None:
     frequencies = result.tables["accounts"].groupBy("account").count()
     report = result.report.columns["accounts.account"]
 
-    assert frequencies.count() == 20
-    assert set(frequencies.select("count").rdd.flatMap(lambda row: row).collect()) <= {1, 2, 3, 4}
+    assert frequencies.count() == 2
+    assert "repetition.distinct_count" in report.approximated
     assert {"numeric.top_values", "repetition"} <= set(report.used)
