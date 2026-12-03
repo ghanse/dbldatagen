@@ -64,8 +64,13 @@ names fail loudly. Allowed groups:
 With a group off, profile output is byte-identical to a build without that group's code. Use
 `dbldatagen_profiler.features.enabled(features, "numeric_fidelity")` (and the other names) to gate proposal code.
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
-behaviour kept) or the group is discarded (code deleted). Today every group is empty plumbing, so enabling any
-combination does not change profiles.
+behaviour kept) or the group is discarded (code deleted).
+
+`identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
+have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
+values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
+into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
+extra Spark job per table with an eligible column. The other groups are empty plumbing and do not change profiles.
 
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
