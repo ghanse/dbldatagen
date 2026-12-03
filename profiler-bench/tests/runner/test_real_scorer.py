@@ -118,7 +118,7 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
 
     args, kwargs = privacy_calls[0]
     assert args == (profiled, synth, loaded_profile, manifest)
-    assert kwargs == {"holdout": holdout, "sample_seed": 9, "seed": 3}
+    assert kwargs == {"holdout": holdout, "sample_seed": 9, "seed": 3, "reference": holdout}
     assert scores.privacy_passed is False
     assert scores.privacy_unmeasured == ["table.unmeasured"]
     assert scores.relative_reconstruction == 0.75
@@ -128,6 +128,7 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         "structure": 7,
         "profile_sample": 9,
         "privacy_holdout_sample": 11,
+        "privacy_reference_sample": 10,
         "ceiling_samples": [7, 8],
     }
 

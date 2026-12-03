@@ -39,6 +39,7 @@ class FidelityScores:
         discriminator_auc: Mean held-out discriminator AUC over the dataset's tables and foreign-key joins.
         discriminator_log_loss: Mean held-out discriminator log-loss over the same.
         reconstruction_groups: Mean of each reconstruction group over the tables that have it.
+        privacy_attacks: Simulated privacy attack checks by name (see `attack_results`).
     """
 
     reconstruction: float
@@ -55,10 +56,26 @@ class FidelityScores:
     discriminator_log_loss: float | None = None
     reconstruction_groups: dict[str, float] = field(default_factory=dict)
     timings: list[dict[str, Any]] = field(default_factory=list)
+    privacy_attacks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a JSON-serializable mapping."""
         return asdict(self)
+
+
+def attack_results(privacy: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401
+    """Returns the simulated attack checks of a privacy score by name: value, interval, and outcome."""
+    return {
+        check.name: {
+            "value": check.value,
+            "ci_low": check.detail.get("ci_low"),
+            "ci_high": check.detail.get("ci_high"),
+            "passed": check.passed,
+            "measured": check.measured,
+        }
+        for check in getattr(privacy, "checks", [])
+        if ".attack" in check.name
+    }
 
 
 _RealParts = tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, float]]]
@@ -477,6 +494,13 @@ def _score_with_real_modules(
         "spark",
         lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=holdout_seed),
     )
+    reference_seed = sample_seed + config.sampling.ceiling_sample_offset
+    reference = _timed(
+        timings,
+        "privacy_reference_load",
+        "spark",
+        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=reference_seed),
+    )
     reconstruction = _timed(
         timings,
         "reconstruction_groups",
@@ -494,7 +518,7 @@ def _score_with_real_modules(
         "privacy_checks",
         "mixed_spark_driver_loops",
         lambda: scorer.score_privacy(
-            real, synth, loaded, manifest, holdout=holdout, sample_seed=sample_seed, seed=seed
+            real, synth, loaded, manifest, holdout=holdout, sample_seed=sample_seed, seed=seed, reference=reference
         ),
     )
     if not isinstance(privacy.passed, bool):
@@ -521,6 +545,7 @@ def _score_with_real_modules(
         ceiling=float(ceiling.score),
         relative_reconstruction=relative,
         privacy_unmeasured=privacy_unmeasured,
+        privacy_attacks=attack_results(privacy),
         detail={
             "reconstruction": reconstruction.model_dump(mode="json"),
             "structure": structure.model_dump(mode="json"),
@@ -533,6 +558,7 @@ def _score_with_real_modules(
                 "structure": structure_seed,
                 "profile_sample": sample_seed,
                 "privacy_holdout_sample": holdout_seed,
+                "privacy_reference_sample": reference_seed,
                 "ceiling_samples": sorted(ceiling_seeds),
             },
         },
@@ -633,6 +659,7 @@ def _score_real_dataset(
         ceiling=float(ceiling.score),
         relative_reconstruction=relative,
         privacy_unmeasured=[c.name for c in privacy.checks if c.detail.get("unmeasured", 0.0) > 0.0],
+        privacy_attacks=attack_results(privacy),
         detail={
             "reconstruction": reconstruction.model_dump(mode="json"),
             "structure": {"status": "not_applicable", "reason": "real dataset: ground_truth none"},

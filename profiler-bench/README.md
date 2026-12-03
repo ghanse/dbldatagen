@@ -333,6 +333,37 @@ profile string, or inside a literal held by fewer than k rows of its column stil
   `real_holdout` gate lists each dataset's privacy status and its unmeasured, underpowered, and shuffled-control
   checks.
 
+### Simulated privacy attacks
+
+Every non-calendar table also runs simulated attacks (`fidelity/attacks.py`, checks `<table>.attack.*`): the
+singling-out, linkability, and inference attacks of the WP29 criteria, re-implemented after Anonymeter without
+depending on it, plus a distance-based membership inference. They use the same bounded samples as the DCR (at most
+`sampling.privacy_rows` per side), leave key columns out, and are deterministic given the sampler seed. Settings and
+thresholds are under `privacy_attacks` in `metrics_config.json`.
+
+Each attack uses only the synth and runs against the profiled rows (train) and the holdout (control). Risk is
+`(train success - control success) / (1 - control success)` with a 95% bootstrap interval over 500 attacks per
+side: zero up to noise when the synth learned only the distribution, larger when it memorized profiled rows.
+
+| Check | Attack | Fails when (phase 1, soft) |
+|---|---|---|
+| `<table>.attack.singling_out_univariate`, `..._multivariate`, `<table>.attack.singling_out[<qi>]` | a predicate from one synth row (equality, or a one-sided numeric bound) over 1 column, 3 random columns, or a declared quasi-identifier set, that isolates one synth row, isolates one target row | risk > 0.05 and CI low > 0 |
+| `<table>.attack.linkability[<qi>]` | the attacker holds the quasi-identifier columns and the other columns of the same target rows as two datasets and links them through a shared nearest synth row | risk > 0.05 and CI low > 0 |
+| `<table>.attack.inference[<column>]` | the attacker knows the non-sensitive columns and guesses a secret, direct-identifier, or free-text column (at most 3, in that order) from the nearest synth rows; numbers within 5% count | risk > 0.05 and CI low > 0 |
+| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their distance to the closest synth row (Gower distance) | CI low of the AUC > 0.55 |
+
+Attacker knowledge comes from the manifest. A table with no quasi-identifier set or no sensitive column reports
+`linkability` or `inference` unmeasured, as does an attack with fewer than 100 attacks (e.g. too few predicates
+isolate a synth row). Membership inference first reruns with the ceiling stand-in (sample seed `s + 1`, real rows
+that saw neither side) in place of the synth; if that AUC is not chance (its CI lies wholly above 0.55 or below 0.45) the holdout
+is not exchangeable with the profiled rows and the check is unmeasured `holdout_not_exchangeable`. At xs this is the
+case for `retail.order_items`: each sample seed redraws the 100 products and their prices, so even the stand-in
+scores AUC 0.75 against the holdout. Real datasets skip this test: their holdout is a random split of the same rows.
+
+Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
+summarized per role and dataset in `summary.json` (measured and failed seeds, worst value, worst CI low). The
+literal-presence checks above are unchanged.
+
 **Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;
 `time_dim` when present) skip row-level copy, partial-copy, and DCR checks. Those tables are finite enumerated
 calendars: matching unique column pairs or near-zero DCR is expected of any faithful sampler and is not evidence of

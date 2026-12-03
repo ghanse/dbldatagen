@@ -89,6 +89,7 @@ def score_one_seed(
             **applicability,
             "privacy_passed": scores.privacy_passed,
             "privacy_unmeasured": scores.privacy_unmeasured,
+            "privacy_attacks": scores.privacy_attacks,
             "ceiling": scores.ceiling,
             "relative_reconstruction": scores.relative_reconstruction,
             "discriminator_gap": scores.discriminator_gap,

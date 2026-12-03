@@ -70,6 +70,9 @@ def build_summary(
             values = [float(row[name]) for row in rows if row.get(name) is not None]
             if values:
                 fidelity[f"{role}/{dataset}"][f"{name}_mean"] = sum(values) / len(values)
+        attacks = _attack_summary(rows)
+        if attacks:
+            fidelity[f"{role}/{dataset}"]["privacy_attacks"] = attacks
 
     summary: dict[str, Any] = {
         "experiment_id": run.get("experiment_id"),
@@ -85,6 +88,25 @@ def build_summary(
         record.get("subset") is not None for record in fidelity_records
     ):
         summary["input_fractions"] = _input_fraction_summary(fidelity_records)
+    return summary
+
+
+def _attack_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Returns, per simulated attack, over the seeds: how many measured and failed, and the worst value and CI low."""
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        for name, result in (row.get("privacy_attacks") or {}).items():
+            by_name[name].append(result)
+    summary: dict[str, Any] = {}
+    for name, results in sorted(by_name.items()):
+        measured = [r for r in results if r.get("measured")]
+        summary[name] = {
+            "n": len(results),
+            "measured": len(measured),
+            "failed": sum(1 for r in measured if not r.get("passed")),
+            "max_value": max((float(r["value"]) for r in measured), default=None),
+            "max_ci_low": max((float(r["ci_low"]) for r in measured if r.get("ci_low") is not None), default=None),
+        }
     return summary
 
 

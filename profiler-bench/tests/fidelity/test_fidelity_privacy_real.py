@@ -169,7 +169,7 @@ def test_the_synthetic_suite_status_is_pass_or_fail(
     copied = score_privacy(real, real, profile, manifest)
     assert (independent.status, independent.passed) == ("pass", True)
     assert (copied.status, copied.passed) == ("fail", False)
-    assert all(c.measured for c in [*independent.checks, *copied.checks])
+    assert all(c.measured for c in [*independent.checks, *copied.checks] if ".attack" not in c.name)
 
 
 def _shuffled(real: dict[str, DataFrame], seed: int = 0) -> dict[str, DataFrame]:
