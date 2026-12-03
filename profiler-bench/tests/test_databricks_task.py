@@ -15,7 +15,7 @@ import pytest
 from profiler_bench.catalog import registry
 from profiler_bench.databricks import bundle_entry, task
 from profiler_bench.databricks.task import _shared_profile_root, _verify_wheel_hashes, speed_order
-from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys
+from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys, identical_profiler_builds
 
 
 def _digest(path: Path) -> str:
@@ -44,6 +44,22 @@ def test_shared_profiles_are_keyed_by_build_hash(tmp_path: Path) -> None:
     assert first != flagged
     assert first.parts[-3:] == ("a" * 64, "_", "numeric")
     assert flagged.parts[-3:] == ("a" * 64, "numeric_fidelity", "numeric")
+
+
+def test_identical_builds_require_matching_features() -> None:
+    digest = "a" * 64
+    same_features = {
+        "baseline": {"wheel_sha256": digest},
+        "candidate": {"wheel_sha256": digest},
+        "baseline_features": ["numeric_fidelity"],
+        "candidate_features": ["numeric_fidelity"],
+    }
+    different_features = {
+        **same_features,
+        "candidate_features": ["string_fidelity"],
+    }
+    assert identical_profiler_builds(same_features) is True
+    assert identical_profiler_builds(different_features) is False
 
 
 def test_speed_order_is_stable_and_can_reverse() -> None:

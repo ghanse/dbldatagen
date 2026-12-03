@@ -534,6 +534,7 @@ def _run_build(args: argparse.Namespace) -> int:
                 profile=representative,
                 scorer=scorer,
                 dataset_seed=int(policy.get("dataset_seed", 0)),
+                features=features,
             )
             record["environment"] = environment
             atomic_json(samples / f"fidelity-{args.role}-{dataset}-{args.tier}-seed-{seed}.json", record)
@@ -547,6 +548,7 @@ def _run_build(args: argparse.Namespace) -> int:
             "wheel": args.profiler_wheel,
             "wheel_sha256": _sha256(args.profiler_wheel),
             "module_file": str(Path(dbldatagen_profiler.__file__).resolve()),
+            "features": sorted(features),
         },
         "harness": {
             "wheel": args.harness_wheel,
@@ -593,7 +595,9 @@ def _run_build(args: argparse.Namespace) -> int:
         run = json.loads(run_path.read_text())
         candidate_meta = json.loads(candidate_path.read_text())
         run["candidate"] = candidate_meta["profiler"]
-        run["control"] = run["baseline"]["wheel_sha256"] == candidate_meta["profiler"]["wheel_sha256"]
+        from profiler_bench.evaluate.gates import identical_profiler_builds
+
+        run["control"] = identical_profiler_builds(run)
         run["speed_order"] = speed_order(args.experiment_id)
         atomic_json(run_path, run)
     return 0
@@ -709,6 +713,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
         profile=measured["profile"],
         scorer=scorer,
         dataset_seed=int(policy.get("dataset_seed", 0)),
+        features=features,
     )
     record["environment"] = fingerprint(spark)
     record["timings"] = [*measured["timings"], *record.get("timings", [])]
