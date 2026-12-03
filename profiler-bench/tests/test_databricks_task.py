@@ -38,9 +38,12 @@ def test_wheel_hashes_reject_overwritten_same_name(tmp_path: Path) -> None:
 def test_shared_profiles_are_keyed_by_build_hash(tmp_path: Path) -> None:
     first = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64)
     second = _shared_profile_root(tmp_path, "baseline", "numeric", "b" * 64)
+    flagged = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64, {"numeric_fidelity"})
 
     assert first != second
-    assert first.parts[-2:] == ("a" * 64, "numeric")
+    assert first != flagged
+    assert first.parts[-3:] == ("a" * 64, "_", "numeric")
+    assert flagged.parts[-3:] == ("a" * 64, "numeric_fidelity", "numeric")
 
 
 def test_speed_order_is_stable_and_can_reverse() -> None:

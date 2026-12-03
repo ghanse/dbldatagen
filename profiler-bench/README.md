@@ -576,13 +576,19 @@ passes as `real_holdout_skipped`. A `real`-only run has no synthetic pairs, so i
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi run \
   --baseline /path/to/baseline --candidate /path/to/candidate \
   --policy profiler-bench/policies/default.json --experiment-id demo [--datasets retail numeric] [--control] \
-  [--suite synthetic|real|all]
+  [--suite synthetic|real|all] \
+  [--baseline-features numeric_fidelity] [--candidate-features string_fidelity categorical_structure]
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi screen \
   --baseline /path/to/baseline --candidate /path/to/candidate \
   --policy profiler-bench/policies/default.json --experiment-id demo-screen
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi evaluate \
   profiler/rsi/experiments/demo
 ```
+
+`--baseline-features` / `--candidate-features` enable profiler feature groups per build (see the profiler README).
+The same wheel may be used for both builds with different flags. Chosen groups are recorded in `run.json`, on each
+speed sample, and in the baseline cache key. On Databricks, pass comma-separated
+`--baseline-features` / `--candidate-features` to `profiler-bench-databricks`; they become job parameters.
 
 ### Screening stage
 

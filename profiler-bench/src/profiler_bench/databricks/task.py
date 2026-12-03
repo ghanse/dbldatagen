@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -224,6 +225,8 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--tier", required=True)
     run.add_argument("--seeds", required=True)
     run.add_argument("--fidelity-seeds", default=None)
+    run.add_argument("--baseline-features", default="")
+    run.add_argument("--candidate-features", default="")
     fidelity = sub.add_parser("run-fidelity-cell")
     fidelity.add_argument("--cell", required=True)
     fidelity.add_argument("--experiment-id", required=True)
@@ -237,6 +240,8 @@ def _parser() -> argparse.ArgumentParser:
     fidelity.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
     fidelity.add_argument("--tier", required=True)
     fidelity.add_argument("--selected-seeds", required=True)
+    fidelity.add_argument("--baseline-features", default="")
+    fidelity.add_argument("--candidate-features", default="")
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("--experiment-id", required=True)
     evaluate.add_argument("--profiler-wheel", required=True)
@@ -258,6 +263,8 @@ def _parser() -> argparse.ArgumentParser:
     speed.add_argument("--tier", required=True)
     speed.add_argument("--seeds", required=True)
     speed.add_argument("--fidelity-seeds", required=True)
+    speed.add_argument("--baseline-features", default="")
+    speed.add_argument("--candidate-features", default="")
     initialize = sub.add_parser("initialize")
     initialize.add_argument("--experiment-id", required=True)
     initialize.add_argument("--profiler-wheel", required=True)
@@ -303,6 +310,16 @@ def _fidelity_seed_count(args: argparse.Namespace) -> int:
     return len([seed for seed in configured.split(",") if seed != ""])
 
 
+def _features_for_role(args: argparse.Namespace, role: str | None = None) -> frozenset[str]:
+    """Returns the validated feature set for a build role."""
+    from dbldatagen_profiler.features import parse_features
+
+    selected = role or args.role
+    text = str(args.baseline_features if selected == "baseline" else args.candidate_features)
+    features: frozenset[str] = frozenset(parse_features(text))
+    return features
+
+
 def _profile(
     dataset: str,
     tier: str,
@@ -312,6 +329,7 @@ def _profile(
     *,
     warmup: bool = True,
     check_real_hash: bool = True,
+    features: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     from dbldatagen_profiler.engines.spark.engine import profile_tables
     from dbldatagen_profiler.model import dump_profile, load_profile
@@ -333,13 +351,14 @@ def _profile(
         "driver_cpu_s": time.process_time() - load_cpu,
     }
     timings = [load_timing]
+    feature_arg = features or None
     if warmup:
         warmup_wall = time.perf_counter()
         warmup_cpu = time.process_time()
         for frame in tables.values():
             frame.count()
         print(f"phase=warmup dataset={dataset}", flush=True)
-        profile_tables(tables)
+        profile_tables(tables, features=feature_arg)
         timings.append(
             {
                 "phase": "profile_warmup",
@@ -351,7 +370,7 @@ def _profile(
         gc.collect()
     cpu_before = time.process_time()
     wall_before = time.perf_counter()
-    profile = profile_tables(tables)
+    profile = profile_tables(tables, features=feature_arg)
     wall_s = time.perf_counter() - wall_before
     cpu_s = time.process_time() - cpu_before
     profile_obj = json.loads(dump_profile(profile))
@@ -363,6 +382,7 @@ def _profile(
         "wall_s": wall_s,
         "cpu_s": cpu_s,
         "peak_rss_bytes": peak,
+        "features": sorted(features),
         "timings": [
             *timings,
             {"phase": "profile", "execution": "spark", "wall_s": wall_s, "driver_cpu_s": cpu_s},
@@ -425,9 +445,16 @@ def _real_cache_path(dataset: str, tier: str, harness_hash: str) -> Path:
     return REAL_CACHE_ROOT / dataset / f"{tier}-{digest}"
 
 
-def _shared_profile_root(root: Path, role: str, dataset: str, profiler_wheel_sha256: str) -> Path:
-    """Separates reusable profiles by the exact build that produced them."""
-    return root / "shared" / role / profiler_wheel_sha256 / dataset
+def _shared_profile_root(
+    root: Path,
+    role: str,
+    dataset: str,
+    profiler_wheel_sha256: str,
+    features: Collection[str] = (),
+) -> Path:
+    """Separates reusable profiles by the exact build and feature set that produced them."""
+    feature_key = ",".join(sorted(features)) if features else "_"
+    return root / "shared" / role / profiler_wheel_sha256 / feature_key / dataset
 
 
 def _run_build(args: argparse.Namespace) -> int:
@@ -467,6 +494,9 @@ def _run_build(args: argparse.Namespace) -> int:
     if scorer is None:
         raise RuntimeError("real scorer is unavailable")
     speed_n = int(effective_speed_samples(policy, args.proposal_type).get(args.tier, 0))
+    features = _features_for_role(args)
+    baseline_features = _features_for_role(args, "baseline")
+    candidate_features = _features_for_role(args, "candidate")
     records: list[dict[str, Any]] = []
     started = time.time()
     for dataset in datasets:
@@ -476,7 +506,7 @@ def _run_build(args: argparse.Namespace) -> int:
         representative = None
         for sample_index in range(speed_n):
             _assert_speed_isolated(spark)
-            measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache)
+            measured = _profile(dataset, args.tier, int(policy.get("dataset_seed", 0)), spark, cache, features=features)
             _assert_speed_isolated(spark)
             representative = measured["profile"]
             order = speed_order(args.experiment_id)
@@ -542,6 +572,8 @@ def _run_build(args: argparse.Namespace) -> int:
                 "speed_tiers": [args.tier],
                 "speed_samples_effective": {args.tier: speed_n},
                 "fidelity_seeds": policy["fidelity_seeds"],
+                "baseline_features": sorted(baseline_features),
+                "candidate_features": sorted(candidate_features),
                 "policy": policy,
                 "proposal_type": args.proposal_type,
                 "environment": environment,
@@ -628,7 +660,8 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
                     {"dataset": dataset, "tier": args.tier, "source": "active_spark", "cache": str(real_cache)},
                 )
     profiler_wheel = args.baseline_profiler_wheel if args.role == "baseline" else args.candidate_profiler_wheel
-    shared = _shared_profile_root(root, args.role, dataset, _sha256(profiler_wheel))
+    features = _features_for_role(args)
+    shared = _shared_profile_root(root, args.role, dataset, _sha256(profiler_wheel), features)
     profile_path = shared / "profile.json"
     lock_path = shared / "profile.lock"
     shared.mkdir(parents=True, exist_ok=True)
@@ -644,6 +677,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
         if profile_path.is_file():
             measured = {
                 "profile": json.loads(profile_path.read_text()),
+                "features": sorted(features),
                 "timings": [
                     wait_timing,
                     {
@@ -663,6 +697,7 @@ def _run_fidelity_cell(args: argparse.Namespace) -> int:
                 real_cache if dataset in REAL_DATASETS else cache,
                 warmup=False,
                 check_real_hash=False,
+                features=features,
             )
             atomic_json(profile_path, measured["profile"])
             measured["timings"].insert(0, wait_timing)

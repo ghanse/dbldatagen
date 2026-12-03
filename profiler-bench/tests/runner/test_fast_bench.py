@@ -201,6 +201,7 @@ def _components(**overrides: object) -> dict[str, Any]:
         "dataset": "numeric",
         "tier": "s",
         "dataset_seed": 0,
+        "features": [],
         "spark_hash": "spark",
         "sampler_seeds": [0, 1],
         "scorer_hash": "scorer",
@@ -248,6 +249,7 @@ def test_cache_round_trip(tmp_path: Path) -> None:
         ("policy_hash", "other"),
         ("metrics_config_hash", "other"),
         ("dataset_seed", 1),
+        ("features", ["numeric_fidelity"]),
         ("spark_hash", "other"),
         ("scorer_hash", "other"),
         ("sampler_seeds", [0, 2]),
@@ -640,3 +642,32 @@ def test_cli_no_baseline_cache_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     rsi_cli.main(base)
     rsi_cli.main([*base, "--no-baseline-cache"])
     assert [config.baseline_cache for config in seen] == [True, False]
+
+
+def test_cli_feature_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[ExperimentConfig] = []
+
+    def fake_run(config: ExperimentConfig) -> Path:
+        seen.append(config)
+        (tmp_path / "verdict.json").write_text(json.dumps({"verdict": "inconclusive"}))
+        return tmp_path
+
+    monkeypatch.setattr(rsi_cli, "run_experiment", fake_run)
+    rsi_cli.main(
+        [
+            "run",
+            "--baseline",
+            "a",
+            "--candidate",
+            "b",
+            "--experiment-id",
+            "x",
+            "--baseline-features",
+            "numeric_fidelity",
+            "--candidate-features",
+            "string_fidelity",
+            "categorical_structure",
+        ]
+    )
+    assert seen[0].baseline_features == frozenset({"numeric_fidelity"})
+    assert seen[0].candidate_features == frozenset({"string_fidelity", "categorical_structure"})

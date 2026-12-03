@@ -17,6 +17,7 @@ from pyspark.sql import types as T
 from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
+from dbldatagen_profiler.features import normalize_features
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -126,6 +127,7 @@ def profile_tables(
     privacy: PrivacyPolicy | None = None,
     detect_pii: bool = True,
     pii_policy: PiiPolicy | None = None,
+    features: Iterable[str] | None = None,
 ) -> Profile:
     """Profiles named Spark DataFrames.
 
@@ -133,15 +135,17 @@ def profile_tables(
         tables: DataFrames keyed by their profile table name.
         privacy: Optional privacy policy applied to emitted literals.
         detect_pii: Whether to detect sensitive semantics and quasi-identifiers (default true).
+        features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
 
     Returns:
         A validated profile containing every input table.
 
     Raises:
-        ValueError: If no tables are supplied.
+        ValueError: If no tables are supplied or a feature name is unknown.
     """
     if not tables:
         raise ValueError("at least one table is required")
+    normalize_features(features)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -211,6 +215,7 @@ def profile_dataframe(
     privacy: PrivacyPolicy | None = None,
     detect_pii: bool = True,
     pii_policy: PiiPolicy | None = None,
+    features: Iterable[str] | None = None,
 ) -> Profile:
     """Profiles one Spark DataFrame.
 
@@ -219,11 +224,12 @@ def profile_dataframe(
         df: Spark DataFrame to profile.
         privacy: Optional privacy policy applied to emitted literals.
         detect_pii: Whether to detect sensitive semantics and quasi-identifiers (default true).
+        features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
 
     Returns:
         A validated single-table profile.
     """
-    return profile_tables({name: df}, privacy=privacy, detect_pii=detect_pii, pii_policy=pii_policy)
+    return profile_tables({name: df}, privacy=privacy, detect_pii=detect_pii, pii_policy=pii_policy, features=features)
 
 
 def _profile_table(

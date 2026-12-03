@@ -15,6 +15,7 @@ from pyspark.sql import types as T
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
 from dbldatagen_profiler.engines.spark.engine import _histogram, _logical_type, _numeric_stats, _pearson_pairs
+from dbldatagen_profiler.features import FEATURE_GROUPS, normalize_features
 from dbldatagen_profiler.model import (
     LogicalType,
     PrivacyPolicy,
@@ -1176,3 +1177,18 @@ def test_discovers_named_unique_keys_deterministically(spark: SparkSession) -> N
         profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}) for profile in profiles
     ]
     assert normalized[0].model_dump_json() == normalized[1].model_dump_json()
+
+
+def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([(index, f"v{index}") for index in range(20)], "id long, label string")
+    fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
+    for features in (None, [], list(FEATURE_GROUPS), ["numeric_fidelity", "string_fidelity"]):
+        profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
+            update={"created_at": fixed}
+        )
+        assert profile.model_dump_json() == baseline.model_dump_json()
+    with pytest.raises(ValueError, match="unknown feature group"):
+        normalize_features(["not_a_group"])
+    with pytest.raises(ValueError, match="unknown feature group"):
+        profile_dataframe("t", frame, detect_pii=False, features=["not_a_group"])
