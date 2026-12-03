@@ -18,7 +18,7 @@ from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark import patterns
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
-from dbldatagen_profiler.features import normalize_features
+from dbldatagen_profiler.features import enabled, normalize_features
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -39,6 +39,7 @@ from dbldatagen_profiler.model import (
     Quantile,
     QuasiIdentifierSet,
     Relationship,
+    RepetitionBucket,
     Semantic,
     Sensitivity,
     StringStats,
@@ -155,7 +156,7 @@ def profile_tables(
         raise ValueError("at least one table is required")
     if max_top_values < 1:
         raise ValueError("max_top_values must be at least 1")
-    normalize_features(features)
+    features = normalize_features(features)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -178,6 +179,11 @@ def profile_tables(
         relationships = _discover_relationships(tables, keyed_tables, policy)
         published = _suppress_key_literals(keyed_tables, relationships)
         relationships = condition_relationships(tables, published, relationships, policy)
+        if enabled(features, "identifier_statistics"):
+            keys = _key_references(published, relationships)
+            published = [
+                _with_repetition(tables[table.name], table, keys[table.name], policy, pii_policy) for table in published
+            ]
         result = Profile(
             spec_version=SPEC_VERSION,
             created_at=datetime.now(timezone.utc),
@@ -701,13 +707,7 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
     """
-    references: dict[str, set[str]] = {table.name: set() for table in tables}
-    for table in tables:
-        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
-            references[table.name].update(key.columns)
-    for relationship in relationships:
-        references[relationship.child_table].update(relationship.child_columns)
-        references[relationship.parent_table].update(relationship.parent_columns)
+    references = _key_references(tables, relationships)
     result = []
     for table in tables:
         columns = []
@@ -728,6 +728,132 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
+
+
+def _key_references(tables: list[TableProfile], relationships: list[Relationship]) -> dict[str, set[str]]:
+    """Returns each table's key and foreign-key column names."""
+    references: dict[str, set[str]] = {table.name: set() for table in tables}
+    for table in tables:
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
+            references[table.name].update(key.columns)
+    for relationship in relationships:
+        references[relationship.child_table].update(relationship.child_columns)
+        references[relationship.parent_table].update(relationship.parent_columns)
+    return references
+
+
+def _with_repetition(
+    df: DataFrame,
+    table: TableProfile,
+    keys: set[str],
+    privacy: PrivacyPolicy,
+    pii_policy: PiiPolicy | None,
+) -> TableProfile:
+    """Adds `repetition` to a table's eligible columns from one grouped count of value counts.
+
+    Only occurrence counts leave the executors: no value is collected.
+    """
+    types = {field.name: field.dataType for field in df.schema.fields}
+    eligible = [
+        column.name
+        for column in table.columns
+        if _repetition_eligible(column, types[column.name], keys, privacy, f"{table.name}.{column.name}", pii_policy)
+    ]
+    if not eligible:
+        return table
+    entries = F.explode(
+        F.array(
+            *(
+                F.struct(F.lit(index).alias("p"), df[name].cast("string").alias("v"))
+                for index, name in enumerate(eligible)
+            )
+        )
+    )
+    rows = (
+        df.select(entries.alias("e"))
+        .select("e.*")
+        .where(F.col("v").isNotNull())
+        .groupBy("p", "v")
+        .count()
+        .groupBy("p", "count")
+        .agg(F.count(F.lit(1)).alias("distinct"))
+        .collect()
+    )
+    found: dict[str, dict[int, int]] = {name: {} for name in eligible}
+    for row in rows:
+        found[eligible[row["p"]]][int(row["count"])] = int(row["distinct"])
+    buckets = {name: _repetition_buckets(counts, privacy.min_value_count) for name, counts in found.items()}
+    columns = [
+        column.model_copy(update={"repetition": buckets[column.name]}) if buckets.get(column.name) else column
+        for column in table.columns
+    ]
+    return table.model_copy(update={"columns": columns})
+
+
+def _repetition_eligible(
+    column: ColumnProfile,
+    data_type: T.DataType,
+    keys: set[str],
+    privacy: PrivacyPolicy,
+    reference: str,
+    pii_policy: PiiPolicy | None,
+) -> bool:
+    """Returns whether a top-level column gets `repetition`.
+
+    Keys are generated from relationships, and columns with `top_values` or a histogram already carry their
+    value frequencies, so only other string, int, and bigint columns qualify. Byte and short columns are skipped
+    because a sampler that makes values unique by counting upward can overflow them. Columns a PII policy drops or
+    suppresses get nothing.
+    """
+    if column.name in keys or not isinstance(data_type, (*_string_types(), T.IntegerType, T.LongType)):
+        return False
+    if column.distinct_count is None or column.distinct_count.value < privacy.min_value_count:
+        return False
+    if (column.string and column.string.top_values) or (
+        column.numeric and (column.numeric.top_values or column.numeric.histogram)
+    ):
+        return False
+    if pii_policy is None:
+        return True
+    rule = (
+        pii_policy.resolve(reference, column.semantic)[0]
+        if column.semantic is not None
+        else pii_policy.columns.get(reference)
+    )
+    return rule is None or rule.action not in {PiiAction.DROP, PiiAction.SUPPRESS}
+
+
+def _repetition_buckets(counts: Mapping[int, int], k: int) -> list[RepetitionBucket] | None:
+    """Returns occurrence-count buckets that each cover at least `k` distinct values, or None.
+
+    `counts` maps an occurrence count to the number of distinct values with it. Counts are grouped into
+    1, 2, 3-4, 5-8, ... ranges; a range with fewer than `k` values merges upward into the next one, and a
+    sparse tail merges into the last full bucket. The first bucket starts at 1 and buckets are contiguous.
+    None means no bucket reaches `k`, or a single bucket wider than one occurrence, which says no more than
+    the distinct count.
+    """
+    sizes: dict[int, int] = {}
+    for occurrences, distinct in counts.items():
+        upper = 1 << (occurrences - 1).bit_length()
+        sizes[upper] = sizes.get(upper, 0) + distinct
+    closed: list[tuple[int, int]] = []
+    pending = 0
+    for upper in sorted(sizes):
+        pending += sizes[upper]
+        if pending >= k:
+            closed.append((upper, pending))
+            pending = 0
+    if not closed:
+        return None
+    if pending:
+        closed[-1] = (max(sizes), closed[-1][1] + pending)
+    if len(closed) == 1 and closed[0][0] > 1:
+        return None
+    lows = [1, *(upper + 1 for upper, _ in closed[:-1])]
+    return [
+        RepetitionBucket(min=low, max=upper, distinct_count=distinct)
+        for low, (upper, distinct) in zip(lows, closed, strict=True)
+    ]
 
 
 def _pearson_value(column: Column, data_type: T.DataType) -> Column:
