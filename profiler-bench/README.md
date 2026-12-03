@@ -587,7 +587,8 @@ uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi evaluate
 
 `--baseline-features` / `--candidate-features` enable profiler feature groups per build (see the profiler README).
 The same wheel may be used for both builds with different flags. Chosen groups are recorded in `run.json`, on each
-speed sample, and in the baseline cache key. On Databricks, pass comma-separated
+speed and fidelity sample, and in the baseline cache key. Same wheel + different features is a real comparison;
+same wheel + same features is a control. On Databricks, pass comma-separated
 `--baseline-features` / `--candidate-features` to `profiler-bench-databricks`; they become job parameters.
 
 ### Screening stage

@@ -6,7 +6,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from profiler_bench.runner import measure
 from profiler_bench.runner.fidelity_run import _one_seed, paired_seeds, run_fidelity_samples
+from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.measure import rotate_order
 from profiler_bench.runner.scorer import FidelityScores
 
@@ -59,12 +63,68 @@ def test_scorer_exception_is_a_failed_sample(tmp_path: Path) -> None:
         "dataset": "numeric",
         "tier": "xs",
         "seed": 0,
+        "features": [],
         "ok": False,
         "error_class": "ValueError",
         "error": "scoring failed",
     }
     saved = json.loads((tmp_path / "fidelity-baseline-numeric-xs-seed-0.json").read_text())
     assert saved == record
+
+
+def test_fidelity_samples_record_features(tmp_path: Path) -> None:
+    records = run_fidelity_samples(
+        speed_records=[],
+        scorer_baseline=_BrokenScorer(),
+        scorer_candidate=_BrokenScorer(),
+        datasets=["numeric"],
+        policy={"fidelity_tier": "xs", "fidelity_seeds": 1},
+        samples_dir=tmp_path,
+        baseline_features=[],
+        candidate_features=["numeric_fidelity", "string_fidelity"],
+    )
+    by_role = {record["role"]: record for record in records}
+    assert by_role["baseline"]["features"] == []
+    assert by_role["candidate"]["features"] == ["numeric_fidelity", "string_fidelity"]
+
+
+def test_speed_samples_record_features(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(
+        measure,
+        "_profile_once",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "wall_s": 1.0,
+            "cpu_s": 0.5,
+            "peak_rss_bytes": 1,
+            "jvm_rss_bytes": None,
+            "profile": {},
+            "profile_hash": "hash",
+            "profiler_module_file": "module",
+            "not_measured": [],
+        },
+    )
+    build = BuildIdentity(
+        role="candidate",
+        worktree=str(tmp_path),
+        commit="abc",
+        dirty=False,
+        profiler_src_hash="src",
+    )
+    record = measure._one_sample(
+        build=build,
+        role="candidate",
+        dataset="numeric",
+        tier="xs",
+        sample_index=0,
+        order=("baseline", "candidate"),
+        policy={},
+        samples_dir=tmp_path,
+        dataset_seed=0,
+        cache_dir=None,
+        features=frozenset({"numeric_fidelity", "string_fidelity"}),
+    )
+    assert record["features"] == ["numeric_fidelity", "string_fidelity"]
 
 
 def test_missing_profile_has_error_class_per_seed(tmp_path: Path) -> None:

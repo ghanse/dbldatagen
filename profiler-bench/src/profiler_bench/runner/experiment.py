@@ -310,6 +310,8 @@ def run_experiment(config: ExperimentConfig) -> Path:
         metrics_config_hash=harness.metrics_config_hash,
         cached_baseline={dataset: entry["records"] for (dataset, _), entry in fidelity_hits.items()},
         real_root=real_root,
+        baseline_features=baseline_features,
+        candidate_features=candidate_features,
     )
     _store_misses(cache_root, fidelity_keys, fidelity_hits, fidelity_records, config.experiment_id, speed_records)
 
