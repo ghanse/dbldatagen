@@ -103,6 +103,10 @@ _MAX_PAIRWISE_STRING_COLUMNS = 50
 _MAX_COPY_RATE_EXCESS = Fraction(1, 100)
 _MAX_PAIRWISE_SUB_K_MASS = _MAX_COPY_RATE_EXCESS / 2
 _PAIR_COUNT_PAIRS_PER_CHUNK = 300
+# Each wide-level candidate is counted against at most this many partners that its marginals cannot prove safe;
+# a candidate with more is not admitted. Pair counting per level is bounded by 50 * 49 / 2 + 50 * 16 = 2,025 pairs,
+# at most seven 300-pair scans of the cached level frame.
+_MAX_PARTNERS_PER_CANDIDATE = 16
 _MAX_CRAMERS_PAIRS = 32
 _MIN_CRAMERS_V = 0.1
 _RESIDUAL = object()
@@ -1505,21 +1509,30 @@ def _with_value_counts(
         return result
     found = _string_top_value_counts(df, string_columns, values, privacy, fold_value_counts, max_top_values)
     if categorical_structure and len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
-        partners = eligible + [
-            (prefix, column) for prefix, column, data_type in columns if isinstance(data_type, T.BooleanType)
-        ]
-        pair_counts = (
-            _collect_string_pair_counts(df, string_columns, found, values, partners)
-            if len(string_columns) <= _MAX_PAIRWISE_STRING_COLUMNS
-            else None
-        )
+        pair_counts = None
+        checked: dict[str, list[str]] = {}
+        if len(string_columns) <= _MAX_PAIRWISE_STRING_COLUMNS:
+            partners = eligible + [
+                (prefix, column) for prefix, column, data_type in columns if isinstance(data_type, T.BooleanType)
+            ]
+            marginals = {prefix: result.get(f"{prefix}_value_counts") for prefix, _ in partners}
+            checked = {
+                prefix: _unproven_partners(prefix, found, values, marginals, privacy.min_value_count)
+                for prefix, *_ in _top_value_candidates(found, values)
+            }
+            found = {
+                prefix: pairs
+                for prefix, pairs in found.items()
+                if len(checked.get(prefix, [])) <= _MAX_PARTNERS_PER_CANDIDATE
+            }
+            pair_counts = _collect_string_pair_counts(df, string_columns, found, values, dict(partners), checked)
         found = _select_linkage_safe_top_values(
             found,
             values,
             privacy.min_value_count,
             level_string_columns=len(string_columns),
             pair_counts=pair_counts,
-            partners=[prefix for prefix, _ in partners],
+            partners=checked,
         )
     result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in found.items()})
     return result
@@ -1578,15 +1591,16 @@ def _select_linkage_safe_top_values(
     *,
     level_string_columns: int,
     pair_counts: Mapping[tuple[str, str], Mapping[tuple[Any, Any], int]] | None = None,
-    partners: Sequence[str] = (),
+    partners: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, list[tuple[str, int]]]:
     """Selects a wide level's categorical marginals under the pairwise rule, or the product budget above 50 columns.
 
     Columns are ranked by emitted cardinality (residual and null buckets included), then by coverage, then by schema
-    position. Up to 50 eligible columns, a column is admitted when its pair with every admitted column, and with every
-    `partners` column (discrete columns the sampler reproduces exactly: low-cardinality integers and booleans), assigns
-    at most `_MAX_PAIRWISE_SUB_K_MASS` independently sampled mass to cells below k. Wider levels admit columns while
-    the product of their cardinalities stays within `row_count // k`.
+    position. Up to 50 eligible columns, a column is admitted when its pair with every admitted column, and with each
+    of its `partners` (the discrete columns the sampler reproduces exactly that its marginals cannot prove safe, see
+    `_unproven_partners`), assigns at most `_MAX_PAIRWISE_SUB_K_MASS` independently sampled mass to cells below k.
+    Callers drop candidates with more than `_MAX_PARTNERS_PER_CANDIDATE` such partners. Wider levels admit columns
+    while the product of their cardinalities stays within `row_count // k`.
     """
     candidates = _top_value_candidates(found, values)
     candidates.sort(key=lambda item: (item[2], -Fraction(item[3], item[4]), int(item[0][1:])))
@@ -1600,7 +1614,7 @@ def _select_linkage_safe_top_values(
                 for admitted in selected
             ) and all(
                 _partner_sub_k_mass(prefix, partner, found, values, pair_counts, k) <= _MAX_PAIRWISE_SUB_K_MASS
-                for partner in partners
+                for partner in (partners or {}).get(prefix, [])
             ):
                 selected[prefix] = pairs
         return selected
@@ -1694,6 +1708,43 @@ def _pairwise_sub_k_mass(
     )
 
 
+def _unproven_partners(
+    prefix: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    marginals: Mapping[str, list[tuple[int, int]] | None],
+    k: int,
+) -> list[str]:
+    """Returns the partners whose pair with a candidate its marginals cannot prove safe, in schema order.
+
+    A cell holds at least `n_a + n_v - row_count` real rows, so it is certainly k-safe when that reaches k and the
+    candidate bucket is not residual. A pair is proven safe when the independently sampled mass on every other cell
+    stays within `_MAX_PAIRWISE_SUB_K_MASS`. Partners without exact value counts (booleans, or integers whose counts
+    are incomplete) are never proven safe.
+    """
+    row_count = int(values["__row_count"])
+    shares, residual = _emitted_bucket_shares(prefix, found, values)
+    unproven = []
+    for partner, counts in marginals.items():
+        if counts is None:
+            unproven.append(partner)
+            continue
+        null = row_count - int(values[f"{partner}_non_null"])
+        partner_counts = [count for _, count in counts] + ([null] if null else [])
+        mass = sum(
+            (
+                share * Fraction(count, row_count)
+                for bucket, share in shares.items()
+                for count in partner_counts
+                if bucket == residual or share * row_count + count - row_count < k
+            ),
+            start=Fraction(0),
+        )
+        if mass > _MAX_PAIRWISE_SUB_K_MASS:
+            unproven.append(partner)
+    return sorted(unproven, key=lambda name: int(name[1:]))
+
+
 def _partner_sub_k_mass(
     prefix: str,
     partner: str,
@@ -1717,11 +1768,13 @@ def _collect_string_pair_counts(
     string_columns: list[tuple[str, Column]],
     found: Mapping[str, list[tuple[str, int]]],
     values: Mapping[str, Any],
-    partners: Sequence[tuple[str, Column]] = (),
+    partners: Mapping[str, Column] | None = None,
+    checked: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[tuple[str, str], dict[tuple[Any, Any], int]]:
-    """Counts pair cells of top-value candidates, with each other and with each partner, in bounded grouped jobs.
+    """Counts a level's pair cells in one stream of 300-pair grouped scans over the cached level frame.
 
-    Candidates are bucketed (values, then residual, then null); partners keep their raw values cast to string.
+    Pairs are every two top-value candidates, then each candidate with its `checked` partners. Candidates are
+    bucketed (values, then residual, then null); partners keep their raw values cast to string.
     """
     columns_by_prefix = dict(string_columns)
     candidates = [prefix for prefix, *_ in _top_value_candidates(found, values)]
@@ -1735,32 +1788,31 @@ def _collect_string_pair_counts(
         for index, (value, _) in enumerate(pairs):
             bucket = bucket.when(column == F.lit(value), F.lit(index))
         buckets[prefix] = bucket.otherwise(F.lit(null_bucket if residual is None else residual))
-    groups = [
-        [((left, right), buckets[left], buckets[right]) for left, right in combinations(candidates, 2)],
-        [
-            ((prefix, partner), buckets[prefix], column.cast("string"))
-            for prefix in candidates
-            for partner, column in partners
-        ],
+    plan = [((left, right), buckets[right].cast("string"), True) for left, right in combinations(candidates, 2)]
+    plan += [
+        ((prefix, partner), (partners or {})[partner].cast("string"), False)
+        for prefix in candidates
+        for partner in (checked or {}).get(prefix, [])
     ]
-    result: dict[tuple[str, str], dict[tuple[Any, Any], int]] = {name: {} for group in groups for name, _, _ in group}
-    if not result:
+    result: dict[tuple[str, str], dict[tuple[Any, Any], int]] = {name: {} for name, _, _ in plan}
+    if not plan:
         return result
     cached = df.persist()
     try:
-        for group in groups:
-            for start in range(0, len(group), _PAIR_COUNT_PAIRS_PER_CHUNK):
-                chunk = group[start : start + _PAIR_COUNT_PAIRS_PER_CHUNK]
-                entries = F.explode(
-                    F.array(
-                        *(
-                            F.struct(F.lit(index).alias("p"), left.alias("l"), right.alias("r"))
-                            for index, (_, left, right) in enumerate(chunk)
-                        )
+        for start in range(0, len(plan), _PAIR_COUNT_PAIRS_PER_CHUNK):
+            chunk = plan[start : start + _PAIR_COUNT_PAIRS_PER_CHUNK]
+            entries = F.explode(
+                F.array(
+                    *(
+                        F.struct(F.lit(index).alias("p"), buckets[name[0]].alias("l"), right.alias("r"))
+                        for index, (name, right, _) in enumerate(chunk)
                     )
                 )
-                for row in cached.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect():
-                    result[chunk[int(row["p"])][0]][(row["l"], row["r"])] = int(row["count"])
+            )
+            for row in cached.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect():
+                name, _, bucketed = chunk[int(row["p"])]
+                right_value = int(row["r"]) if bucketed else row["r"]
+                result[name][(int(row["l"]), right_value)] = int(row["count"])
     finally:
         cached.unpersist()
     return result

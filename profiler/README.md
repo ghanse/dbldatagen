@@ -103,8 +103,11 @@ With the flag on, two changes apply. Both use the `max_top_values` cap for eligi
   Zero-count cells count as below k, which rejects duplicate columns and other structural zeros. Every cell involving a
   residual bucket also counts as below k, because patterns can regenerate a real tail value while the bucket hides its
   exact joint count. Above 50 columns, columns are admitted while the product of their cardinalities stays within
-  `row_count // privacy.min_value_count`. Pair cells are counted in bounded grouped jobs (300 pairs per scan). On
-  small tables this admits little: at 500 rows, `nested.wide` admits no extra column.
+  `row_count // privacy.min_value_count`. A candidate's pair with a partner is skipped when marginals alone prove it
+  safe (a cell holds at least `n_a + n_v - row_count` rows). A candidate with more than 16 partners that cannot be
+  proven safe this way, booleans included, is not admitted. All of a level's remaining pairs, at most
+  `50 * 49 / 2 + 50 * 16 = 2,025`, are counted in one stream of 300-pair grouped scans over the cached level frame,
+  so at most seven scans. On small tables this admits little: at 500 rows, `nested.wide` admits no extra column.
 - **Categorical pairs.** The engine measures bias-corrected Cramér's V for at most 32 pairs of top-level string or
   boolean columns with 2 to `max_top_values` distinct values, chosen in schema-distance order and counted in one
   grouped job per table. ID/key-named columns, detected direct identifiers, secrets, and free text, columns covered by

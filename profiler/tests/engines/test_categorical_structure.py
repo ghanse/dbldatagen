@@ -298,7 +298,12 @@ def test_pairwise_rule_rejects_candidates_coupled_to_an_exactly_sampled_partner(
     pair_counts[("c0", "c17")] = {(0, "1"): 5_000, (1, "2"): 5_000}
 
     selected = spark_engine._select_linkage_safe_top_values(
-        found, values, 10, level_string_columns=17, pair_counts=pair_counts, partners=["c17"]
+        found,
+        values,
+        10,
+        level_string_columns=17,
+        pair_counts=pair_counts,
+        partners={f"c{index}": ["c17"] for index in range(17)},
     )
 
     assert list(selected) == [f"c{index}" for index in range(1, 17)]
@@ -348,18 +353,52 @@ def test_top_value_coverage_uses_exact_90_percent_boundary(covered: int, expecte
     assert spark_engine._meets_top_value_coverage([("common", covered)], 100) is expected
 
 
-def test_pair_count_collection_chunks_projections(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("chunk", [1, 2, 300])
+def test_pair_count_collection_streams_candidate_and_partner_pairs(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch, chunk: int
+) -> None:
     frame = spark.range(100).selectExpr(
-        "CAST(id % 2 AS STRING) AS c0", "CAST((id / 2) % 2 AS STRING) AS c1", "CAST((id / 4) % 2 AS STRING) AS c2"
+        "CAST(id % 2 AS STRING) AS c0",
+        "CAST((id DIV 2) % 2 AS STRING) AS c1",
+        "CAST((id DIV 4) % 2 AS STRING) AS c2",
+        "CAST(id % 3 AS INT) AS c3",
     )
     found = {f"c{index}": [("0", 50), ("1", 50)] for index in range(3)}
     values = {"__row_count": 100, **{f"c{index}_non_null": 100 for index in range(3)}}
-    monkeypatch.setattr(spark_engine, "_PAIR_COUNT_PAIRS_PER_CHUNK", 1)
+    monkeypatch.setattr(spark_engine, "_PAIR_COUNT_PAIRS_PER_CHUNK", chunk)
 
     counts = spark_engine._collect_string_pair_counts(
-        frame, [(f"c{index}", frame[f"c{index}"]) for index in range(3)], found, values
+        frame,
+        [(f"c{index}", frame[f"c{index}"]) for index in range(3)],
+        found,
+        values,
+        {"c3": frame["c3"]},
+        {"c0": ["c3"]},
     )
 
-    assert list(counts) == [("c0", "c1"), ("c0", "c2"), ("c1", "c2")]
+    assert list(counts) == [("c0", "c1"), ("c0", "c2"), ("c1", "c2"), ("c0", "c3")]
     assert all(sum(pair.values()) == 100 for pair in counts.values())
+    assert set(counts[("c0", "c1")]) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+    assert set(counts[("c0", "c3")]) == {(left, right) for left in range(2) for right in ("0", "1", "2")}
     assert not frame.is_cached
+
+
+def test_unproven_partners_skips_only_pairs_their_marginals_prove_safe() -> None:
+    found = {"c0": [("a", 5_000), ("b", 4_990)]}
+    values = {"__row_count": 10_000, "c0_non_null": 9_990, "c1_non_null": 10_000, "c2_non_null": 10_000}
+    marginals = {"c1": [(0, 9_995), (1, 5)], "c2": [(0, 5_000), (1, 5_000)], "c3": None}
+
+    unproven = spark_engine._unproven_partners("c0", found, values, marginals, 10)
+
+    assert unproven == ["c2", "c3"]
+
+
+def test_candidates_with_too_many_unproven_partners_are_not_admitted(spark: SparkSession) -> None:
+    strings = [f"CAST(PMOD(HASH(id, {index}), 2) AS STRING) AS s{index}" for index in range(17)]
+    flags = [f"PMOD(HASH(id, {100 + index}), 2) = 0 AS f{index}" for index in range(17)]
+
+    capped = spark.range(10_000).selectExpr(*strings, *flags[:16])
+    over = spark.range(10_000).selectExpr(*strings, *flags)
+
+    assert len(_emitted(profile_dataframe("t", capped, features=ON).tables[0].columns)) == 17
+    assert _emitted(profile_dataframe("t", over, features=ON).tables[0].columns) == []
