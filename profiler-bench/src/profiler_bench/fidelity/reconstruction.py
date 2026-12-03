@@ -132,27 +132,33 @@ def ceiling(
     seed: int = 0,
     config: MetricsConfig | None = None,
 ) -> ReconstructionScore:
-    """Scores two row samples of one dataset structure against each other: the best reconstruction score achievable.
+    """Scores the ordinary profiled catalog sample against the ceiling privacy stand-in.
 
-    Both sides are privacy parts of the same catalog sample (see `profiler_bench.catalog.privacy_parts`): `profiled`
-    as real and `ceiling` as the stand-in.
+    The profiled side is `store.materialize` / `generate` at the tier size. The stand-in is the ceiling privacy
+    part (additional sample with shared sequence catalogs; see `profiler_bench.catalog.privacy_parts`).
 
     Args:
         name: Dataset name.
         tier: Scale tier.
         spark: Spark session.
         structure_seed: Catalog structure seed of both sides.
-        sample_seed: Catalog sample seed of the privacy parts.
+        sample_seed: Catalog sample seed of the profiled instance (and of the privacy parts).
         seed: Seed of the metric's sampling.
         config: Metrics configuration; defaults to the packaged one.
     """
-    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+    from profiler_bench.catalog.privacy_parts import load_part  # noqa: PLC0415
+    from profiler_bench.catalog.store import materialize, spark_fs_path  # noqa: PLC0415
 
     config = config or load_config()
-    real = load_part(name, tier, "profiled", spark, seed=structure_seed, sample_seed=sample_seed)
+    instance = materialize(name, tier, structure_seed, sample_seed=sample_seed)
+    real = {
+        table.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(table.name))
+        )
+        for table in instance.manifest.tables
+    }
     stand_in = load_part(name, tier, "ceiling", spark, seed=structure_seed, sample_seed=sample_seed)
-    manifest = materialize_part(name, tier, "profiled", seed=structure_seed, sample_seed=sample_seed).manifest
-    return score_reconstruction(real, stand_in, manifest, seed=seed, config=config)
+    return score_reconstruction(real, stand_in, instance.manifest, seed=seed, config=config)
 
 
 def _score_table(

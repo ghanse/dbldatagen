@@ -40,6 +40,10 @@ class FidelityScores:
         discriminator_log_loss: Mean held-out discriminator log-loss over the same.
         reconstruction_groups: Mean of each reconstruction group over the tables that have it.
         privacy_attacks: Simulated privacy attack checks by name (see `attack_results`).
+        privacy_attacks_status: Overall attack status from `attack_status` (`pass` / `fail` / `unmeasured`).
+        privacy_attacks_by_table: Per-table attack status (same vocabulary); soft-gated — unmeasured does not
+            flip `privacy_passed`.
+        privacy_attacks_unmeasured_count: Number of unmeasured attack checks in `privacy_attacks`.
     """
 
     reconstruction: float
@@ -57,6 +61,9 @@ class FidelityScores:
     reconstruction_groups: dict[str, float] = field(default_factory=dict)
     timings: list[dict[str, Any]] = field(default_factory=list)
     privacy_attacks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    privacy_attacks_status: str | None = None
+    privacy_attacks_by_table: dict[str, str] = field(default_factory=dict)
+    privacy_attacks_unmeasured_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a JSON-serializable mapping."""
@@ -119,6 +126,26 @@ def attack_status(results: dict[str, dict[str, Any]]) -> str | None:
     if any(r["measured"] and not r["passed"] for r in results.values()):
         return "fail"
     return "unmeasured" if any(not r["measured"] for r in results.values()) else "pass"
+
+
+def attack_status_by_table(results: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Returns `attack_status` per table name (the prefix before `.attack`)."""
+    by_table: dict[str, dict[str, dict[str, Any]]] = {}
+    for name, result in results.items():
+        table = name.split(".attack", 1)[0]
+        by_table.setdefault(table, {})[name] = result
+    return {table: status for table, checks in sorted(by_table.items()) if (status := attack_status(checks))}
+
+
+def _attack_fields(privacy: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Returns the `FidelityScores` fields that surface simulated attack outcomes without gating `privacy_passed`."""
+    results = attack_results(privacy)
+    return {
+        "privacy_attacks": results,
+        "privacy_attacks_status": attack_status(results),
+        "privacy_attacks_by_table": attack_status_by_table(results),
+        "privacy_attacks_unmeasured_count": sum(1 for result in results.values() if not result["measured"]),
+    }
 
 
 _RealParts = tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, float]]]
@@ -439,7 +466,13 @@ class _RealScorer:
                 spark.conf.set("spark.sql.session.timeZone", "UTC")
                 if dataset in REAL_DATASETS:
                     return _real_ceiling(self, dataset, tier, spark)
-                return _catalog_ceiling(self, dataset, tier, structure_seed, spark)
+                # `fidelity.ceiling` loads the ordinary profiled sample vs the privacy ceiling stand-in.
+                return cast(
+                    "ReconstructionScore",
+                    self.fidelity_ceiling(
+                        dataset, tier, spark=spark, structure_seed=structure_seed, sample_seed=structure_seed
+                    ),
+                )
 
             self._ceiling_cache[key] = read_or_compute_ceiling(path, compute)
         return self._ceiling_cache[key]
@@ -499,25 +532,26 @@ def _score_with_real_modules(
 
     from dbldatagen_profiler.model import load_profile  # noqa: PLC0415
     from profiler_bench.catalog.privacy_parts import load_part as load_catalog_part  # noqa: PLC0415
-    from profiler_bench.catalog.privacy_parts import materialize_part as materialize_catalog_part  # noqa: PLC0415
     from profiler_bench.catalog.real import PARTS  # noqa: PLC0415
+    from profiler_bench.catalog.store import materialize, spark_fs_path  # noqa: PLC0415
     from profiler_bench.fidelity.privacy import independent_rows  # noqa: PLC0415
 
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     timings: list[dict[str, Any]] = []
     cache = scorer.cache_dir
-    real = _timed(
-        timings,
-        "data_load",
-        "spark",
-        lambda: load_catalog_part(
-            dataset, tier, "profiled", spark, seed=structure_seed, sample_seed=sample_seed, root=cache
-        ),
-    )
-    manifest = materialize_catalog_part(
-        dataset, tier, "profiled", seed=structure_seed, sample_seed=sample_seed, root=cache
-    ).manifest
+
+    def _load_profiled() -> dict[str, Any]:
+        instance = materialize(dataset, tier, structure_seed, root=cache, sample_seed=sample_seed)
+        return {
+            table.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+                spark_fs_path(instance.table_path(table.name))
+            )
+            for table in instance.manifest.tables
+        }
+
+    real = _timed(timings, "data_load", "spark", _load_profiled)
+    manifest = materialize(dataset, tier, structure_seed, root=cache, sample_seed=sample_seed).manifest
     loaded = load_profile(profile, strict=False)
     synth = _timed(
         timings, "sample", "mixed_driver_numpy_spark", lambda: scorer.sample(loaded, spark, seed=seed).tables
@@ -584,7 +618,6 @@ def _score_with_real_modules(
         ceiling=float(ceiling.score),
         relative_reconstruction=relative,
         privacy_unmeasured=privacy_unmeasured,
-        privacy_attacks=attack_results(privacy),
         detail={
             "reconstruction": reconstruction.model_dump(mode="json"),
             "structure": structure.model_dump(mode="json"),
@@ -597,12 +630,13 @@ def _score_with_real_modules(
                 "structure": structure_seed,
                 "profile_sample": sample_seed,
                 "privacy_parts": list(PARTS),
-                "privacy_holdout": "holdout rows not in profiled",
-                "privacy_reference": "ceiling rows not in profiled",
+                "privacy_holdout": "additional sample with shared sequence catalogs; rows not in profiled",
+                "privacy_reference": "additional ceiling sample with shared sequence catalogs; rows not in profiled",
             },
         },
         metrics_config_hash=str(reconstruction.config_hash),
         timings=timings,
+        **_attack_fields(privacy),
         **_discriminator_fields(reconstruction, ceiling),
     )
 
@@ -632,16 +666,20 @@ def _real_ceiling(scorer: _RealScorer, dataset: str, tier: str, spark: SparkSess
 def _catalog_ceiling(
     scorer: _RealScorer, dataset: str, tier: str, structure_seed: int, spark: SparkSession
 ) -> ReconstructionScore:
-    """Scores the ceiling privacy part of a catalog dataset against its profiled part."""
-    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+    """Scores the ceiling privacy stand-in against the ordinary profiled catalog sample."""
+    from profiler_bench.catalog.privacy_parts import load_part  # noqa: PLC0415
+    from profiler_bench.catalog.store import materialize, spark_fs_path  # noqa: PLC0415
 
     cache = scorer.cache_dir
-    manifest = materialize_part(
-        dataset, tier, "profiled", seed=structure_seed, sample_seed=structure_seed, root=cache
-    ).manifest
-    profiled = load_part(dataset, tier, "profiled", spark, seed=structure_seed, sample_seed=structure_seed, root=cache)
+    instance = materialize(dataset, tier, structure_seed, root=cache, sample_seed=structure_seed)
+    profiled = {
+        table.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(table.name))
+        )
+        for table in instance.manifest.tables
+    }
     stand_in = load_part(dataset, tier, "ceiling", spark, seed=structure_seed, sample_seed=structure_seed, root=cache)
-    return cast("ReconstructionScore", scorer.score_reconstruction(profiled, stand_in, manifest, seed=0))
+    return cast("ReconstructionScore", scorer.score_reconstruction(profiled, stand_in, instance.manifest, seed=0))
 
 
 def _score_real_dataset(
@@ -713,7 +751,6 @@ def _score_real_dataset(
         ceiling=float(ceiling.score),
         relative_reconstruction=relative,
         privacy_unmeasured=[c.name for c in privacy.checks if c.detail.get("unmeasured", 0.0) > 0.0],
-        privacy_attacks=attack_results(privacy),
         detail={
             "reconstruction": reconstruction.model_dump(mode="json"),
             "structure": {"status": "not_applicable", "reason": "real dataset: ground_truth none"},
@@ -735,6 +772,7 @@ def _score_real_dataset(
         },
         metrics_config_hash=str(reconstruction.config_hash),
         timings=timings,
+        **_attack_fields(privacy),
         **_discriminator_fields(reconstruction, ceiling),
     )
 

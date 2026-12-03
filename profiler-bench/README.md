@@ -208,11 +208,11 @@ by total score. A dataset's score is the mean of its table scores.
 | `foreign_keys` | 0.10 | mean of 1 - abs(coverage error), 1 - fan-out KS, and 1 - fan-out Wasserstein |
 | `discriminator` | 0.10 | 1 - abs(AUC - 0.5) * 2 on the test fold of the discriminator below |
 
-A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores the profiled
-part against the ceiling stand-in of the same generated sample (catalog privacy parts; see Privacy guard), which
-shows how far apart two real row splits already are. `relative_to(ceiling)` divides each group by the ceiling's
-same group, caps each at 1, and then applies the table's effective weights, so a group above its ceiling cannot
-hide one below it.
+A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores the ordinary
+profiled sample against the ceiling privacy stand-in (additional sample with shared sequence catalogs; see Privacy
+guard), which shows how far apart two real draws already are. `relative_to(ceiling)` divides each group by the
+ceiling's same group, caps each at 1, and then applies the table's effective weights, so a group above its ceiling
+cannot hide one below it.
 
 ### Discriminator
 
@@ -273,9 +273,9 @@ profiles. The score must not echo that data either, so a category records only h
 
 ### Privacy guard
 
-Data checks compare the synth with a **real holdout**, another row split of the same generated sample (catalog
-privacy parts: profiled / holdout / ceiling; the same `PARTS` split real datasets already use), which the profiler
-never saw. A rate check passes when the synth exceeds the holdout by at most the threshold plus three
+Data checks compare the synth with a **real holdout**, an additional catalog sample at the holdout seed offset that
+reuses sequence-keyed dimension catalogs from the profiled sample (see privacy parts), which the profiler never saw.
+A rate check passes when the synth exceeds the holdout by at most the threshold plus three
 standard errors. Reports carry counts and rates, never values.
 
 | Check | Passes when |
@@ -363,11 +363,14 @@ per side; membership needs 500 rows per side), or every control attack succeeds,
 Unmeasured is never a pass: each sample carries `privacy_attacks_status` (`fail` when a measured attack failed,
 `unmeasured` when any attack was not measured, else `pass`), and the summary counts unmeasured seeds per attack.
 
-Catalog datasets build the profiled, holdout, and ceiling stand-in as a deterministic root-entity / FK-closure split
-of one generated sample (same method as real datasets), from a pool sized at three times the tier so each part stays
-near the tier row count. Dimension catalogs such as retail products are therefore shared across parts instead of
-redrawn per sample seed; the stand-in AUC stays near chance for a faithful synth, and the synth is still judged by
-its excess over that stand-in. Real datasets keep the same absolute-AUC rule when they have no stand-in.
+Catalog datasets keep the **profiled** sample as the ordinary generator output at the tier size (byte-identical to
+pre-privacy-parts baselines). Holdout and ceiling are *additional* samples at the legacy sample-seed offsets, with
+sequence-keyed dimension catalogs (e.g. retail `products`) copied from the profiled sample and denormalized child
+columns repaired, so prices stay shared while fact rows are new. The stand-in AUC stays near chance for a faithful
+synth, and the synth is still judged by its excess over that stand-in. Real datasets keep the same absolute-AUC rule
+when they have no stand-in. Unmeasured attacks are soft-gated: they never flip `privacy_passed`, but each sample
+carries per-table attack status and an unmeasured count, and the verdict surfaces `privacy_attacks_unmeasured` as an
+informational reason (never a pass of the attack gate).
 
 Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
 summarized per role and dataset in `summary.json` (measured, unmeasured, and failed seeds, worst value, worst CI

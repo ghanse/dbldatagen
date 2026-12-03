@@ -78,6 +78,12 @@ def build_summary(
             fidelity[f"{role}/{dataset}"]["privacy_attacks_status"] = (
                 "fail" if failed else "unmeasured" if unmeasured else "pass"
             )
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_unmeasured_count"] = sum(
+                int(row.get("privacy_attacks_unmeasured_count") or 0) for row in rows
+            )
+            by_table = _merge_attack_table_status(rows)
+            if by_table:
+                fidelity[f"{role}/{dataset}"]["privacy_attacks_by_table"] = by_table
 
     summary: dict[str, Any] = {
         "experiment_id": run.get("experiment_id"),
@@ -94,6 +100,21 @@ def build_summary(
     ):
         summary["input_fractions"] = _input_fraction_summary(fidelity_records)
     return summary
+
+
+def _merge_attack_table_status(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Merges per-seed `privacy_attacks_by_table` maps; `fail` beats `unmeasured` beats `pass`."""
+    by_table: dict[str, str] = {}
+    for row in rows:
+        for table, status in (row.get("privacy_attacks_by_table") or {}).items():
+            prior = by_table.get(table)
+            if prior == "fail" or status == "fail":
+                by_table[table] = "fail"
+            elif prior == "unmeasured" or status == "unmeasured":
+                by_table[table] = "unmeasured"
+            else:
+                by_table[table] = status
+    return by_table
 
 
 def _attack_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:

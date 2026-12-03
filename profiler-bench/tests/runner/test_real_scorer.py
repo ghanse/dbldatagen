@@ -76,7 +76,6 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
     synth = {"table": object()}
     profile = {"profile": True}
     loaded_profile = object()
-    manifest = object()
     ceiling = cast(ReconstructionScore, SimpleNamespace(score=0.9, model_dump=lambda mode: {"score": 0.9}))
     privacy_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     loaded_parts: list[str] = []
@@ -94,13 +93,22 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         del dataset, tier, spark, root, check_hash
         assert seed == 7 and sample_seed == 9
         loaded_parts.append(part)
-        return {"profiled": profiled, "holdout": holdout, "ceiling": ceiling_rows}[part]
+        return {"holdout": holdout, "ceiling": ceiling_rows}[part]
 
     def score_privacy(*args: Any, **kwargs: Any) -> Any:
         privacy_calls.append((args, kwargs))
         return SimpleNamespace(
             passed=False,
-            checks=[SimpleNamespace(name="table.unmeasured", detail={"unmeasured": 1.0})],
+            checks=[
+                SimpleNamespace(name="table.unmeasured", detail={"unmeasured": 1.0}, measured=False, passed=False),
+                SimpleNamespace(
+                    name="table.attack.membership_auc",
+                    detail={"unmeasured": 1.0},
+                    measured=False,
+                    passed=False,
+                    value=0.0,
+                ),
+            ],
             model_dump=lambda mode: {"passed": False},
         )
 
@@ -108,17 +116,29 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         del seen
         return held_out if rows is holdout["table"] else referenced
 
-    monkeypatch.setattr("profiler_bench.catalog.privacy_parts.load_part", load_part)
+    table_spec = SimpleNamespace(name="table")
+    materialized_manifest = SimpleNamespace(tables=(table_spec,))
+
+    def materialize(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return SimpleNamespace(
+            manifest=materialized_manifest,
+            table_path=lambda name: tmp_path / f"{name}.parquet",
+        )
+
+    monkeypatch.setattr("profiler_bench.catalog.store.materialize", materialize)
+    monkeypatch.setattr("profiler_bench.catalog.store.spark_fs_path", lambda path: str(path))
     monkeypatch.setattr(
-        "profiler_bench.catalog.privacy_parts.materialize_part",
-        lambda *args, **kwargs: SimpleNamespace(manifest=manifest),
+        "profiler_bench.catalog.privacy_parts.load_part",
+        load_part,
     )
     monkeypatch.setattr("profiler_bench.fidelity.privacy.independent_rows", independent_rows)
     monkeypatch.setattr("dbldatagen_profiler.model.load_profile", lambda value, strict: loaded_profile)
-    monkeypatch.setattr(
-        "pyspark.sql.SparkSession.getActiveSession",
-        lambda: SimpleNamespace(conf=SimpleNamespace(set=lambda *args: None)),
+    spark = SimpleNamespace(
+        conf=SimpleNamespace(set=lambda *args: None),
+        read=SimpleNamespace(option=lambda *args, **kwargs: SimpleNamespace(parquet=lambda path: profiled["table"])),
     )
+    monkeypatch.setattr("pyspark.sql.SparkSession.getActiveSession", lambda: spark)
     scorer = _real_scorer(
         tmp_path,
         sample=lambda value, spark, seed: SimpleNamespace(tables=synth),
@@ -139,11 +159,14 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
     )
 
     args, kwargs = privacy_calls[0]
-    assert args == (profiled, synth, loaded_profile, manifest)
+    assert args == (profiled, synth, loaded_profile, materialized_manifest)
     assert kwargs == {"holdout": {"table": held_out}, "sample_seed": 9, "seed": 3, "reference": {"table": referenced}}
-    assert loaded_parts == ["profiled", "holdout", "ceiling"]
+    assert loaded_parts == ["holdout", "ceiling"]
     assert scores.privacy_passed is False
-    assert scores.privacy_unmeasured == ["table.unmeasured"]
+    assert scores.privacy_unmeasured == ["table.unmeasured", "table.attack.membership_auc"]
+    assert scores.privacy_attacks_status == "unmeasured"
+    assert scores.privacy_attacks_unmeasured_count == 1
+    assert scores.privacy_attacks_by_table == {"table": "unmeasured"}
     assert scores.relative_reconstruction == 0.75
     assert scores.detail["relative_to_ceiling"] == 0.75
     assert scores.detail["seeds"] == {
@@ -151,8 +174,8 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         "structure": 7,
         "profile_sample": 9,
         "privacy_parts": ["profiled", "holdout", "ceiling"],
-        "privacy_holdout": "holdout rows not in profiled",
-        "privacy_reference": "ceiling rows not in profiled",
+        "privacy_holdout": "additional sample with shared sequence catalogs; rows not in profiled",
+        "privacy_reference": "additional ceiling sample with shared sequence catalogs; rows not in profiled",
     }
 
 

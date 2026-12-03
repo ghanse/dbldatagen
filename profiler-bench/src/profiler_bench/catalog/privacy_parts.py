@@ -1,10 +1,9 @@
-"""Privacy parts of synthetic catalog datasets: same-sample profiled / holdout / ceiling.
+"""Privacy holdout and stand-in for synthetic catalog datasets.
 
-Catalog generators redraw small dimension tables when the sample seed changes, so a holdout loaded at
-`sample_seed + offset` is not exchangeable with the profiled sample (e.g. retail product prices). Real datasets
-already avoid that by splitting one export into the three parts of `PARTS`. This module does the same for
-synthetic catalog data: generate one pool at `TIERS[tier] * len(PARTS)` rows so each part stays near the tier
-size, then apply the root-entity / FK-closure split of `profiler_bench.catalog.real.split`.
+The profiled part is the ordinary catalog sample (`generate` / `store.materialize` at `TIERS[tier]`), so accuracy
+and profiling inputs stay byte-identical to pre-privacy-parts runs. Holdout and ceiling are *additional* samples at
+the same size (legacy sample-seed offsets), with sequence-keyed dimension catalogs (e.g. retail `products`) copied
+from the profiled sample and denormalized child columns repaired, so prices stay shared while fact rows are new.
 """
 
 from __future__ import annotations
@@ -20,8 +19,8 @@ import pyarrow as pa
 from pyspark.sql import DataFrame, SparkSession
 
 from profiler_bench.catalog.manifest import ForeignKey, Manifest, Table
-from profiler_bench.catalog.real import PARTS, SPLIT, split, split_report
-from profiler_bench.catalog.registry import DEFAULT_TIER, TIERS, Dataset, generate
+from profiler_bench.catalog.real import PARTS
+from profiler_bench.catalog.registry import DEFAULT_TIER, TIERS, generate
 from profiler_bench.catalog.store import (
     META_FILE,
     Materialized,
@@ -33,13 +32,16 @@ from profiler_bench.catalog.store import (
 )
 
 
-PARTS_VERSION = 1
+PARTS_VERSION = 2
+# Same offsets as metrics config ≤2.7.0: additional samples, not a split of the profiled rows.
+CEILING_SAMPLE_OFFSET = 1
+HOLDOUT_SAMPLE_OFFSET = 2
 SPLIT_REPORT = "split_report.json"
 
 
 @dataclass(frozen=True)
 class _CatalogSplit:
-    """Duck type for `real.split`: manifest tables, foreign keys, and optional root entities."""
+    """Duck type kept for tests that still exercise `real.split` on a catalog pool."""
 
     tables: tuple[Table, ...]
     foreign_keys: tuple[ForeignKey, ...]
@@ -47,10 +49,10 @@ class _CatalogSplit:
 
 
 def pool_rows(tier: str) -> int:
-    """Returns the base row count of the pre-split pool so each part is near `TIERS[tier]`."""
+    """Returns `TIERS[tier]` — profiled size is unchanged; holdout/ceiling are separate samples."""
     if tier not in TIERS:
         raise KeyError(f"unknown tier {tier!r}; expected one of {sorted(TIERS)}")
-    return TIERS[tier] * len(PARTS)
+    return TIERS[tier]
 
 
 def parts_dir(name: str, tier: str, seed: int, sample_seed: int | None = None, root: Path | None = None) -> Path:
@@ -89,7 +91,7 @@ def materialize_part(
     check_hash: bool = True,
     sample_seed: int | None = None,
 ) -> Materialized:
-    """Returns one privacy part of a catalog dataset, generating and splitting the pool when needed.
+    """Returns one privacy part of a catalog dataset, generating parts when needed.
 
     Raises:
         KeyError: If `tier` or `part` is unknown.
@@ -127,15 +129,69 @@ def load_part(
 def split_catalog(
     manifest: Manifest, tables: Mapping[str, pa.Table], roots: Sequence[str] = ()
 ) -> dict[str, dict[str, pa.Table]]:
-    """Returns the privacy parts of one generated catalog sample (see `real.split`)."""
+    """Returns the privacy parts of one generated catalog pool via `real.split` (test helper)."""
+    from profiler_bench.catalog.real import split  # noqa: PLC0415
+
     return split(_CatalogSplit(manifest.tables, manifest.foreign_keys, tuple(roots)), tables)
+
+
+def share_sequence_catalogs(
+    manifest: Manifest, profiled: Mapping[str, pa.Table], other: Mapping[str, pa.Table]
+) -> dict[str, pa.Table]:
+    """Returns `other` with sequence-keyed FK parent catalogs replaced by `profiled`'s and child copies repaired."""
+    catalogs = sequence_catalogs(manifest, profiled)
+    tables = dict(other)
+    for name in catalogs:
+        if name in profiled and name in tables and profiled[name].num_rows == tables[name].num_rows:
+            tables[name] = profiled[name]
+    for fk in manifest.foreign_keys:
+        if fk.parent_table not in catalogs or fk.child_table not in tables:
+            continue
+        tables[fk.child_table] = _overlay_parent_columns(tables[fk.child_table], tables[fk.parent_table], fk)
+    return tables
+
+
+def sequence_catalogs(manifest: Manifest, tables: Mapping[str, pa.Table]) -> frozenset[str]:
+    """Returns root FK parent catalogs whose primary key is the dense sequence 1..n.
+
+    Only parents that are not themselves children are shared (e.g. retail `products`, not `orders`): fact tables
+    with sequential ids must still redraw across the holdout/ceiling sample seeds.
+    """
+    parents = {fk.parent_table for fk in manifest.foreign_keys}
+    children = {fk.child_table for fk in manifest.foreign_keys}
+    found: set[str] = set()
+    specs = {table.name: table for table in manifest.tables}
+    for name in parents - children:
+        spec = specs.get(name)
+        frame = tables.get(name)
+        if spec is None or frame is None or len(spec.primary_key) != 1:
+            continue
+        values = sorted(frame.column(spec.primary_key[0]).to_pylist())
+        if values == list(range(1, len(values) + 1)):
+            found.add(name)
+    return frozenset(found)
 
 
 def _materialize_all(name: str, tier: str, seed: int, sample_seed: int, root: Path | None) -> None:
     dataset = get(name)
-    tables, manifest = _generate_pool(dataset, tier, seed, sample_seed)
-    parts = split_catalog(manifest, tables)
-    report = split_report(_CatalogSplit(manifest.tables, manifest.foreign_keys), tables)
+    profiled_tables, manifest = generate(dataset, tier, seed, sample_seed)
+    holdout_tables, _ = generate(dataset, tier, seed, sample_seed + HOLDOUT_SAMPLE_OFFSET)
+    ceiling_tables, _ = generate(dataset, tier, seed, sample_seed + CEILING_SAMPLE_OFFSET)
+    parts = {
+        "profiled": profiled_tables,
+        "holdout": share_sequence_catalogs(manifest, profiled_tables, holdout_tables),
+        "ceiling": share_sequence_catalogs(manifest, profiled_tables, ceiling_tables),
+    }
+    report = {
+        "profiled": {
+            table: {"rows": frame.num_rows, "shared_catalog": False} for table, frame in profiled_tables.items()
+        },
+        "holdout": _part_report(manifest, profiled_tables, parts["holdout"]),
+        "ceiling": _part_report(manifest, profiled_tables, parts["ceiling"]),
+        "sequence_catalogs": sorted(sequence_catalogs(manifest, profiled_tables)),
+        "holdout_sample_offset": HOLDOUT_SAMPLE_OFFSET,
+        "ceiling_sample_offset": CEILING_SAMPLE_OFFSET,
+    }
     base = parts_dir(name, tier, seed, sample_seed, root)
     base.mkdir(parents=True, exist_ok=True)
     (base / SPLIT_REPORT).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -148,9 +204,51 @@ def _materialize_all(name: str, tier: str, seed: int, sample_seed: int, root: Pa
         _write(target, part_tables, part_manifest, sample_seed)
 
 
-def _generate_pool(dataset: Dataset, tier: str, seed: int, sample_seed: int) -> tuple[dict[str, pa.Table], Manifest]:
-    """Generates the pre-split pool at `pool_rows(tier)` so each part stays near the tier size."""
-    return generate(dataset, tier, seed, sample_seed, base_rows=pool_rows(tier))
+def _part_report(
+    manifest: Manifest, profiled: Mapping[str, pa.Table], part: Mapping[str, pa.Table]
+) -> dict[str, dict[str, object]]:
+    catalogs = sequence_catalogs(manifest, profiled)
+    return {name: {"rows": frame.num_rows, "shared_catalog": name in catalogs} for name, frame in part.items()}
+
+
+def _overlay_parent_columns(child: pa.Table, parent: pa.Table, fk: ForeignKey) -> pa.Table:
+    """Copies same-named non-key columns from `parent` onto `child` via the FK, and repairs `line_total`."""
+    parent_key = list(fk.parent_columns)
+    child_key = list(fk.child_columns)
+    skip = set(child_key) | set(parent_key)
+    shared = [name for name in child.column_names if name in parent.column_names and name not in skip]
+    if not shared and "line_total" not in child.column_names:
+        return child
+    lookup = {
+        _key_tuple(parent, parent_key, i): i for i in range(parent.num_rows) if _key_present(parent, parent_key, i)
+    }
+    columns: dict[str, list[object]] = {name: child.column(name).to_pylist() for name in child.column_names}
+    for row in range(child.num_rows):
+        if not _key_present(child, child_key, row):
+            continue
+        parent_row = lookup.get(_key_tuple(child, child_key, row))
+        if parent_row is None:
+            continue
+        for name in shared:
+            columns[name][row] = parent.column(name)[parent_row].as_py()
+        if {"line_total", "unit_price", "quantity"} <= set(columns):
+            price, qty = columns["unit_price"][row], columns["quantity"][row]
+            if price is not None and qty is not None:
+                columns["line_total"][row] = _multiply(price, qty)
+    return pa.table(columns, schema=child.schema)
+
+
+def _multiply(price: object, qty: object) -> object:
+    """Returns price * qty for ints/floats/Decimals without upsetting the type checker."""
+    return price * qty  # type: ignore[operator]
+
+
+def _key_present(table: pa.Table, columns: Sequence[str], row: int) -> bool:
+    return all(table.column(c)[row].is_valid for c in columns)
+
+
+def _key_tuple(table: pa.Table, columns: Sequence[str], row: int) -> tuple[object, ...]:
+    return tuple(table.column(c)[row].as_py() for c in columns)
 
 
 def _with_rows(spec: Table, table: pa.Table) -> Table:
@@ -166,7 +264,11 @@ def _write(target: Path, tables: Mapping[str, pa.Table], truth: Manifest, sample
             dict(tables),
             truth,
             sample_seed,
-            extra_meta={"privacy_parts_version": PARTS_VERSION, "split": SPLIT["version"]},
+            extra_meta={
+                "privacy_parts_version": PARTS_VERSION,
+                "holdout_sample_offset": HOLDOUT_SAMPLE_OFFSET,
+                "ceiling_sample_offset": CEILING_SAMPLE_OFFSET,
+            },
         )
         staging.rename(target)
     except BaseException:

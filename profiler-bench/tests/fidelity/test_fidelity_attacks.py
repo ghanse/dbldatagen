@@ -3,11 +3,12 @@ import pandas as pd
 import pytest
 from pyspark.sql import SparkSession
 
+from profiler_bench.evaluate.gates import _privacy_attacks_gate, _privacy_attacks_gates
 from profiler_bench.evaluate.report import build_summary
 from profiler_bench.fidelity import attacks, score_privacy
 from profiler_bench.fidelity.config import load_config
 from profiler_bench.fidelity.scores import GuardCheck
-from profiler_bench.runner.scorer import attack_status
+from profiler_bench.runner.scorer import attack_status, attack_status_by_table
 
 
 SETTINGS = load_config().privacy_attacks
@@ -142,6 +143,9 @@ def test_attack_status_never_reports_unmeasured_as_pass() -> None:
     assert attack_status({"a": passed, "b": unmeasured}) == "unmeasured"
     assert attack_status({"a": failed, "b": unmeasured}) == "fail"
     assert attack_status({}) is None
+    assert attack_status_by_table(
+        {"customers.attack.membership_auc": unmeasured, "order_items.attack.membership_auc": passed}
+    ) == {"customers": "unmeasured", "order_items": "pass"}
 
 
 def test_summary_counts_unmeasured_attacks() -> None:
@@ -152,12 +156,82 @@ def test_summary_counts_unmeasured_attacks() -> None:
             "structure": 1.0,
             "privacy_passed": True,
             "privacy_attacks": {"t.attack.x": {**result, "value": 0.0, "ci_low": 0.0}},
+            "privacy_attacks_status": "unmeasured" if not result["measured"] else "pass",
+            "privacy_attacks_by_table": {"t": "unmeasured" if not result["measured"] else "pass"},
+            "privacy_attacks_unmeasured_count": 0 if result["measured"] else 1,
         }
         for result in ({"measured": True, "passed": True}, {"measured": False, "passed": False})
     ]
     summary = build_summary({}, [], rows, None)["fidelity"]["candidate/d"]
     assert summary["privacy_attacks"]["t.attack.x"]["unmeasured"] == 1
     assert summary["privacy_attacks_status"] == "unmeasured"
+    assert summary["privacy_attacks_unmeasured_count"] == 1
+    assert summary["privacy_attacks_by_table"] == {"t": "unmeasured"}
+
+
+def test_privacy_attacks_gate_is_informational_for_unmeasured() -> None:
+    key = "fidelity/candidate/retail/xs/seed-0"
+    record = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "retail",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": True,
+        "privacy_attacks_status": "unmeasured",
+        "privacy_attacks_unmeasured_count": 4,
+        "privacy_attacks_by_table": {"customers": "unmeasured", "order_items": "pass"},
+        "privacy_attacks": {
+            "customers.attack.membership_auc": {"measured": False, "passed": False},
+            "order_items.attack.membership_auc": {"measured": True, "passed": True, "value": 0.5},
+        },
+    }
+    gate = _privacy_attacks_gate([record], {"fidelity": {key}, "speed": set()})
+    assert gate.name == "privacy_attacks"
+    assert gate.reason == "privacy_attacks_unmeasured"
+    assert gate.status == "inconclusive"
+    assert gate.passed is True
+    assert gate.informational is True
+    assert gate.detail["unmeasured_count"] == 4
+    assert gate.detail["by_table"]["customers"] == "unmeasured"
+
+
+def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> None:
+    fail_key = "fidelity/candidate/retail/xs/seed-0"
+    unmeas_key = "fidelity/candidate/edge/xs/seed-0"
+    failed = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "retail",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": False,
+        "privacy_attacks_status": "fail",
+        "privacy_attacks_unmeasured_count": 3,
+        "privacy_attacks_by_table": {"order_items": "fail", "customers": "unmeasured"},
+        "privacy_attacks": {},
+    }
+    unmeasured = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "edge",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": True,
+        "privacy_attacks_status": "unmeasured",
+        "privacy_attacks_unmeasured_count": 2,
+        "privacy_attacks_by_table": {"edge_cases": "unmeasured"},
+        "privacy_attacks": {},
+    }
+    gates = _privacy_attacks_gates([failed, unmeasured], {"fidelity": {fail_key, unmeas_key}, "speed": set()})
+    assert [g.reason for g in gates] == ["privacy_attacks_failed", "privacy_attacks_unmeasured"]
+    assert gates[0].informational is False and gates[0].passed is False
+    assert gates[1].informational is True and gates[1].passed is True
+    assert gates[1].detail["unmeasured_count"] == 5
+    assert gates[1].detail["by_table"]["customers"] == "unmeasured"
 
 
 def test_attacks_are_deterministic_by_seed() -> None:
