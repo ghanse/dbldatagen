@@ -29,10 +29,11 @@ The profile scans skip only canonical structural strings verified against the re
 
 Every non-calendar table also runs the simulated attacks of `attacks` (checks `<table>.attack.*`) on the same bounded
 `privacy_rows` samples as the distance to closest record, with keys left out: real as train, the holdout as control.
-The manifest gives the attacker's knowledge: quasi-identifier sets are the linkability parts and up to
+The manifest gives the attacker's knowledge: quasi-identifier sets are the linkability views and up to
 `privacy_attacks.max_secrets` secret, direct-identifier, then free-text columns are the inference targets; a table
-without them reports those attacks unmeasured. A `reference` sample (by default the catalog ceiling stand-in) tests
-that the holdout is exchangeable with `real` before membership inference is judged.
+without them reports those attacks unmeasured. A `reference` sample (by default the catalog ceiling stand-in) is the
+null synthesizer for membership inference: the synth is judged by its excess AUC over that reference (paired
+bootstrap); the absolute AUC bound applies only while the reference is at chance.
 """
 
 from __future__ import annotations
@@ -146,9 +147,9 @@ def score_privacy(
             e.g. `real` with each column shuffled (`shuffled_columns`); None uses `holdout`.
         min_independent_rows: Turns on the real-dataset mode (membership copy checks, see the module docstring); a
             table whose baseline has fewer rows makes those checks unmeasured instead of passed or failed.
-        reference: Real rows independent of `real` and `holdout`, the null synthesizer that tests whether the holdout
-            is exchangeable with `real` for membership inference (see `attacks`); with `holdout` None, defaults to
-            the catalog dataset at sample seed `sample_seed + sampling.ceiling_sample_offset`. None skips the test.
+        reference: Real rows independent of `real` and `holdout`, the null synthesizer for membership inference (see
+            `attacks`); with `holdout` None, defaults to the catalog dataset at sample seed
+            `sample_seed + sampling.ceiling_sample_offset`. None skips the reference and uses only the absolute AUC rule.
 
     Raises:
         ValueError: If the Spark session time zone is not UTC.

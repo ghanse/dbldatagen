@@ -343,25 +343,35 @@ thresholds are under `privacy_attacks` in `metrics_config.json`.
 
 Each attack uses only the synth and runs against the profiled rows (train) and the holdout (control). Risk is
 `(train success - control success) / (1 - control success)` with a 95% bootstrap interval over 500 attacks per
-side: zero up to noise when the synth learned only the distribution, larger when it memorized profiled rows.
+side: zero up to noise when the synth learned only the distribution, larger when it memorized profiled rows. Rows
+are sampled from the runner's own parts by a seeded content hash (`frames.bounded`), never by a prefix.
 
 | Check | Attack | Fails when (phase 1, soft) |
 |---|---|---|
-| `<table>.attack.singling_out_univariate`, `..._multivariate`, `<table>.attack.singling_out[<qi>]` | a predicate from one synth row (equality, or a one-sided numeric bound) over 1 column, 3 random columns, or a declared quasi-identifier set, that isolates one synth row, isolates one target row | risk > 0.05 and CI low > 0 |
-| `<table>.attack.linkability[<qi>]` | the attacker holds the quasi-identifier columns and the other columns of the same target rows as two datasets and links them through a shared nearest synth row | risk > 0.05 and CI low > 0 |
+| `<table>.attack.singling_out_univariate`, `..._multivariate` | a predicate from one synth row (equality on categorical columns, a one-sided bound in a random direction on numeric ones) over 1 or 3 random columns, that isolates one synth row, isolates one target row | risk > 0.05 and CI low > 0 |
+| `<table>.attack.singling_out[<qi>]` | the same with the equality tuple of a declared quasi-identifier set | risk > 0.05 and CI low > 0 |
+| `<table>.attack.linkability[<A>\|<B>]` | WP29/Anonymeter linkability: the quasi-identifier set is split into two disjoint attacker views, A (first half) and B (the rest); the attacker holds A and B of the same target rows as two datasets and links them when the nearest synth rows on A and on B include the same record (ties at the nearest distance all count) | risk > 0.05 and CI low > 0 |
 | `<table>.attack.inference[<column>]` | the attacker knows the non-sensitive columns and guesses a secret, direct-identifier, or free-text column (at most 3, in that order) from the nearest synth rows; numbers within 5% count | risk > 0.05 and CI low > 0 |
-| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their distance to the closest synth row (Gower distance) | CI low of the AUC > 0.55 |
+| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their Gower distance to the closest synth row, and the same AUC with the ceiling stand-in (sample seed `s + 1`, real rows that saw neither side) in place of the synth | the paired-bootstrap CI low of synth AUC − stand-in AUC > 0.05; or, only while the stand-in AUC is at chance (CI overlaps [0.45, 0.55]), the synth AUC CI low > 0.55 |
 
-Attacker knowledge comes from the manifest. A table with no quasi-identifier set or no sensitive column reports
-`linkability` or `inference` unmeasured, as does an attack with fewer than 100 attacks (e.g. too few predicates
-isolate a synth row). Membership inference first reruns with the ceiling stand-in (sample seed `s + 1`, real rows
-that saw neither side) in place of the synth; if that AUC is not chance (its CI lies wholly above 0.55 or below 0.45) the holdout
-is not exchangeable with the profiled rows and the check is unmeasured `holdout_not_exchangeable`. At xs this is the
-case for `retail.order_items`: each sample seed redraws the 100 products and their prices, so even the stand-in
-scores AUC 0.75 against the holdout. Real datasets skip this test: their holdout is a random split of the same rows.
+Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
+gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
+column for inference, fewer than 500 attacks per side (fewer predicates isolate a synth row, or fewer than 500 rows
+per side; membership needs 500 rows per side), or every control attack succeeds, which leaves the risk undefined.
+Unmeasured is never a pass: each sample carries `privacy_attacks_status` (`fail` when a measured attack failed,
+`unmeasured` when any attack was not measured, else `pass`), and the summary counts unmeasured seeds per attack.
+
+The holdout of a catalog dataset is another sample seed, which can also redraw small dimension tables, so it need
+not be exchangeable with the profiled rows; the stand-in measures how far an honest independent sample already
+separates them, and the synth is judged by its excess over that. Real datasets have no stand-in (their holdout is
+a random split of the same rows) and use the absolute rule. At xs, `retail.order_items` fails: synth AUC 0.917
+against stand-in 0.735 (excess 0.181, CI low 0.167). Every sample seed redraws the 100 products and their prices;
+the profile publishes the profiled sample's k-safe `unit_price` values, so the synth reproduces that sample's prices
+much more closely than another sample does.
 
 Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
-summarized per role and dataset in `summary.json` (measured and failed seeds, worst value, worst CI low). The
+summarized per role and dataset in `summary.json` (measured, unmeasured, and failed seeds, worst value, worst CI
+low, and `privacy_attacks_status`). The
 literal-presence checks above are unchanged.
 
 **Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;

@@ -67,7 +67,7 @@
   },
   "privacy_attacks": {
     "attacks": 500,
-    "min_attacks": 100,
+    "min_attacks": 500,
     "query_tries": 20,
     "multivariate_columns": 3,
     "max_secrets": 3,
@@ -75,6 +75,7 @@
     "bootstrap_samples": 1000,
     "confidence": 0.95,
     "max_risk": 0.05,
-    "max_membership_auc": 0.55
+    "max_membership_auc": 0.55,
+    "max_membership_auc_excess": 0.05
   }
 }

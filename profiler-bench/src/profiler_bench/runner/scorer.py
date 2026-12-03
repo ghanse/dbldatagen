@@ -63,19 +63,62 @@ class FidelityScores:
         return asdict(self)
 
 
+_ATTACK_DETAIL = (
+    "train_rate",
+    "control_rate",
+    "attacks",
+    "members",
+    "non_members",
+    "reference_auc",
+    "reference_ci_low",
+    "reference_ci_high",
+    "reference_at_chance",
+    "excess",
+    "excess_ci_low",
+    "excess_ci_high",
+    "unmeasured",
+    "too_few_attacks",
+    "control_saturated",
+    "no_quasi_identifiers",
+    "quasi_identifier_set_too_small",
+    "quasi_identifiers_not_comparable",
+    "no_secrets",
+    "secret_not_comparable",
+    "no_columns_or_rows",
+)
+
+
 def attack_results(privacy: Any) -> dict[str, dict[str, Any]]:  # noqa: ANN401
-    """Returns the simulated attack checks of a privacy score by name: value, interval, and outcome."""
-    return {
-        check.name: {
+    """Returns the simulated attack checks of a privacy score by name: value, interval, outcome, and detail.
+
+    Membership checks also carry the stand-in (reference) AUC and the paired excess over it.
+    """
+    results: dict[str, dict[str, Any]] = {}
+    for check in getattr(privacy, "checks", []):
+        if ".attack" not in check.name:
+            continue
+        entry: dict[str, Any] = {
             "value": check.value,
             "ci_low": check.detail.get("ci_low"),
             "ci_high": check.detail.get("ci_high"),
             "passed": check.passed,
             "measured": check.measured,
         }
-        for check in getattr(privacy, "checks", [])
-        if ".attack" in check.name
-    }
+        for key in _ATTACK_DETAIL:
+            if key in check.detail:
+                entry[key] = check.detail[key]
+        results[check.name] = entry
+    return results
+
+
+def attack_status(results: dict[str, dict[str, Any]]) -> str | None:
+    """Returns `fail` when a measured attack failed, `unmeasured` when any attack was not measured, else `pass`;
+    None without attacks. Unmeasured attacks are never reported as passed."""
+    if not results:
+        return None
+    if any(r["measured"] and not r["passed"] for r in results.values()):
+        return "fail"
+    return "unmeasured" if any(not r["measured"] for r in results.values()) else "pass"
 
 
 _RealParts = tuple[dict[str, Any], dict[str, Any], dict[str, dict[str, float]]]

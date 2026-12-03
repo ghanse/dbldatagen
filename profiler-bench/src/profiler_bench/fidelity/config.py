@@ -182,7 +182,10 @@ class AttackSettings(_Model):
         bootstrap_samples: Bootstrap resamples of every confidence interval.
         confidence: Level of every confidence interval.
         max_risk: An attack fails when its risk exceeds this and the lower bound of its interval is above zero.
-        max_membership_auc: Membership inference fails when the lower bound of its AUC interval exceeds this.
+        max_membership_auc: Membership inference fails when the lower bound of its AUC interval exceeds this, while the
+            reference AUC is at chance (within 0.5 +/- this - 0.5).
+        max_membership_auc_excess: Membership inference fails when the lower bound of the paired interval of the
+            synth AUC minus the reference AUC exceeds this.
     """
 
     attacks: int = Field(gt=0)
@@ -195,6 +198,7 @@ class AttackSettings(_Model):
     confidence: float = Field(gt=0.0, lt=1.0)
     max_risk: float = Field(ge=0.0, le=1.0)
     max_membership_auc: float = Field(ge=0.5, le=1.0)
+    max_membership_auc_excess: float = Field(ge=0.0, le=0.5)
 
 
 class MetricsConfig(_Model):
