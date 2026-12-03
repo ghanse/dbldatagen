@@ -10,6 +10,23 @@ import pytest
 from profiler_bench.databricks import client
 
 
+def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "profiler-bench-databricks",
+            "benchmark",
+            "--baseline-features",
+            "numeric_fidelity",
+            "--candidate-features",
+            "string_fidelity,numeric_fidelity",
+        ],
+    )
+    args = client._arguments()
+    assert args.baseline_features == "numeric_fidelity"
+    assert args.candidate_features == "string_fidelity,numeric_fidelity"
+
+
 def test_start_quotes_comma_separated_parameter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured: list[str] = []
 

@@ -18,6 +18,7 @@ from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark import patterns
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
+from dbldatagen_profiler.features import normalize_features
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -130,6 +131,7 @@ def profile_tables(
     detect_pii: bool = True,
     pii_policy: PiiPolicy | None = None,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    features: Iterable[str] | None = None,
 ) -> Profile:
     """Profiles named Spark DataFrames.
 
@@ -141,17 +143,19 @@ def profile_tables(
         max_top_values: Most `string.top_values` per column (default 100). Only columns with at most this many
             distinct values are eligible, every value needs `privacy.min_value_count` rows, and the values must cover
             at least 90% of the column.
+        features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
 
     Returns:
         A validated profile containing every input table.
 
     Raises:
-        ValueError: If no tables are supplied or `max_top_values` is below 1.
+        ValueError: If no tables are supplied, `max_top_values` is below 1, or a feature name is unknown.
     """
     if not tables:
         raise ValueError("at least one table is required")
     if max_top_values < 1:
         raise ValueError("max_top_values must be at least 1")
+    normalize_features(features)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -223,6 +227,7 @@ def profile_dataframe(
     detect_pii: bool = True,
     pii_policy: PiiPolicy | None = None,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    features: Iterable[str] | None = None,
 ) -> Profile:
     """Profiles one Spark DataFrame.
 
@@ -233,12 +238,18 @@ def profile_dataframe(
         detect_pii: Whether to detect sensitive semantics and quasi-identifiers (default true).
         pii_policy: Optional PII handling policy.
         max_top_values: Most `string.top_values` per column; see `profile_tables`.
+        features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
 
     Returns:
         A validated single-table profile.
     """
     return profile_tables(
-        {name: df}, privacy=privacy, detect_pii=detect_pii, pii_policy=pii_policy, max_top_values=max_top_values
+        {name: df},
+        privacy=privacy,
+        detect_pii=detect_pii,
+        pii_policy=pii_policy,
+        max_top_values=max_top_values,
+        features=features,
     )
 
 

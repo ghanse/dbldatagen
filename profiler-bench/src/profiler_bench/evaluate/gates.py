@@ -421,14 +421,44 @@ def _privacy_guard(fidelity_records: Sequence[dict[str, Any]], expected: dict[st
     return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed")
 
 
+def identical_profiler_builds(run: dict[str, Any]) -> bool:
+    """Returns whether baseline and candidate are the same wheel/src content with the same features.
+
+    Same profiler content with different feature sets is a real comparison, not a control.
+    """
+    baseline = run.get("baseline") or {}
+    candidate = run.get("candidate") or {}
+    return _same_profiler_content(baseline, candidate) and _feature_list(run, "baseline") == _feature_list(
+        run, "candidate"
+    )
+
+
+def _same_profiler_content(baseline: dict[str, Any], candidate: dict[str, Any]) -> bool:
+    """True when both builds name the same profiler source hash or wheel digest."""
+    if baseline.get("profiler_src_hash") is not None and candidate.get("profiler_src_hash") is not None:
+        return baseline.get("profiler_src_hash") == candidate.get("profiler_src_hash")
+    if baseline.get("wheel_sha256") is not None and candidate.get("wheel_sha256") is not None:
+        return baseline.get("wheel_sha256") == candidate.get("wheel_sha256")
+    return False
+
+
+def _feature_list(run: dict[str, Any], role: str) -> list[str]:
+    """Returns the sorted feature names recorded for a build role."""
+    keyed = run.get(f"{role}_features")
+    if keyed is None:
+        keyed = (run.get(role) or {}).get("features")
+    return sorted(str(item) for item in (keyed or []))
+
+
 def _control_guard(run: dict[str, Any]) -> GateResult:
     """Control runs and identical profiler builds can never be accepted."""
     baseline = run.get("baseline") or {}
     candidate = run.get("candidate") or {}
-    same_hash = baseline.get("profiler_src_hash") is not None and baseline.get("profiler_src_hash") == candidate.get(
-        "profiler_src_hash"
-    )
-    if run.get("control") or same_hash:
+    same_content = _same_profiler_content(baseline, candidate)
+    baseline_features = _feature_list(run, "baseline")
+    candidate_features = _feature_list(run, "candidate")
+    identical = identical_profiler_builds(run)
+    if run.get("control") or identical:
         return GateResult(
             name="control",
             passed=False,
@@ -436,9 +466,16 @@ def _control_guard(run: dict[str, Any]) -> GateResult:
             reason="control",
             detail={
                 "control": bool(run.get("control")),
-                "same_profiler_src_hash": bool(same_hash),
-                "baseline_hash": baseline.get("profiler_src_hash"),
-                "candidate_hash": candidate.get("profiler_src_hash"),
+                "same_profiler_content": same_content,
+                "same_profiler_src_hash": bool(
+                    baseline.get("profiler_src_hash") is not None
+                    and baseline.get("profiler_src_hash") == candidate.get("profiler_src_hash")
+                ),
+                "same_features": baseline_features == candidate_features,
+                "baseline_hash": baseline.get("profiler_src_hash") or baseline.get("wheel_sha256"),
+                "candidate_hash": candidate.get("profiler_src_hash") or candidate.get("wheel_sha256"),
+                "baseline_features": baseline_features,
+                "candidate_features": candidate_features,
             },
         )
     return GateResult(name="control", passed=True, status="pass", reason="distinct_builds")

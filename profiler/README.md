@@ -48,6 +48,33 @@ The input format may be `parquet`, `csv`, or `delta`. `--max-top-values N` caps 
 (default 100; see [Frequent string values](#frequent-string-values)). PySpark is an optional extra; install
 `dbldatagen-profiler[spark]` when using the engine as a library.
 
+### Feature flags
+
+Optional feature groups gate related proposal code behind a removable flag. Pass them as the `features` keyword on
+`profile_tables` / `profile_dataframe`, or as repeatable `--feature NAME` on `dbldatagen-profile profile`. Unknown
+names fail loudly. Allowed groups:
+
+| Group | Scope |
+|---|---|
+| `string_fidelity` | String length variance and later string work |
+| `categorical_structure` | Categorical pair dependence and wide categorical levels |
+| `numeric_fidelity` | k-safe numeric atoms |
+| `identifier_statistics` | Identifier repetition and same-row conditioning |
+
+With a group off, profile output is byte-identical to a build without that group's code. Use
+`dbldatagen_profiler.features.enabled(features, "numeric_fidelity")` (and the other names) to gate proposal code.
+A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
+behaviour kept) or the group is discarded (code deleted). Today every group is empty plumbing, so enabling any
+combination does not change profiles.
+
+```bash
+uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
+  --table customers=data/customers.parquet \
+  --feature numeric_fidelity \
+  --feature string_fidelity \
+  -o profile.json
+```
+
 ### Frequent string values
 
 The batch engine emits up to `max_top_values` `string.top_values` (default 100), ordered by frequency and then value,

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from dbldatagen_profiler.features import normalize_features
 from profiler_bench.catalog import DATASETS, REAL_DATASETS, Unavailable
 from profiler_bench.catalog.real import PARTS, SPLIT, SPLIT_REPORT, materialize_part, split_dir
 from profiler_bench.evaluate.evaluate import evaluate_experiment
@@ -47,6 +48,8 @@ class ExperimentConfig:
         baseline_cache_dir: Baseline cache location; defaults to `profiler/rsi/experiments/.cache/baseline`.
         stage: `official` (default) or `screen` (tier-r screening; accuracy proposals only; synthetic only).
         suite: `synthetic` (the catalog generators), `real` (the real datasets, a holdout check), or `all`.
+        baseline_features: Profiler feature groups enabled for the baseline build.
+        candidate_features: Profiler feature groups enabled for the candidate build.
     """
 
     experiment_id: str
@@ -65,6 +68,8 @@ class ExperimentConfig:
     baseline_cache_dir: Path | None = None
     stage: str = "official"
     suite: str = "synthetic"
+    baseline_features: frozenset[str] = frozenset()
+    candidate_features: frozenset[str] = frozenset()
 
 
 SUITES = ("synthetic", "real", "all")
@@ -166,6 +171,8 @@ def _resolve_stage_policy(config: ExperimentConfig) -> tuple[str, dict[str, Any]
 def run_experiment(config: ExperimentConfig) -> Path:
     """Runs the experiment and returns the experiment directory path."""
     stage, policy = _resolve_stage_policy(config)
+    baseline_features = normalize_features(config.baseline_features)
+    candidate_features = normalize_features(config.candidate_features)
     repo_root = (config.repo_root or Path(__file__).resolve().parents[4]).resolve()
     out = experiment_dir(config.experiment_id, repo_root)
     if out.exists():
@@ -225,6 +232,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
         scorer=scorer_baseline,
         cache_speed=proposal_type == "accuracy",
         catalog_root=config.cache_dir,
+        features=baseline_features,
     )
 
     real_meta = {
@@ -245,6 +253,8 @@ def run_experiment(config: ExperimentConfig) -> Path:
         "speed_samples_effective": speed_n,
         "fidelity_tier": fidelity_tier,
         "fidelity_model_source": "harness",
+        "baseline_features": sorted(baseline_features),
+        "candidate_features": sorted(candidate_features),
         "baseline_cache_enabled": cache_root is not None,
         "baseline_cache_parts": {
             "speed_cache_allowed": proposal_type == "accuracy",
@@ -279,6 +289,8 @@ def run_experiment(config: ExperimentConfig) -> Path:
             cache_dir=config.cache_dir,
             speed_n=tiers,
             cached_baseline={case: entry["records"] for case, entry in speed_hits.items()},
+            baseline_features=baseline_features,
+            candidate_features=candidate_features,
         )
     ]
     determinism = check_profile_determinism(speed_records)
@@ -298,6 +310,8 @@ def run_experiment(config: ExperimentConfig) -> Path:
         metrics_config_hash=harness.metrics_config_hash,
         cached_baseline={dataset: entry["records"] for (dataset, _), entry in fidelity_hits.items()},
         real_root=real_root,
+        baseline_features=baseline_features,
+        candidate_features=candidate_features,
     )
     _store_misses(cache_root, fidelity_keys, fidelity_hits, fidelity_records, config.experiment_id, speed_records)
 
@@ -319,6 +333,7 @@ def _baseline_cache_state(
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
+    features: frozenset[str],
 ) -> tuple[
     dict[tuple[str, str], dict[str, Any]],
     dict[tuple[str, str], dict[str, Any]],
@@ -340,6 +355,7 @@ def _baseline_cache_state(
                     scorer=scorer,
                     cache_speed=cache_speed,
                     catalog_root=catalog_root,
+                    features=features,
                 )
                 for names, tiers in ((datasets, speed_n), (real_datasets, real_speed_n))
             ]
@@ -368,6 +384,7 @@ def _cache_keys(
     scorer: Scorer,
     cache_speed: bool,
     catalog_root: Path | None,
+    features: frozenset[str],
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
     """Returns baseline cache key components for every cacheable speed and fidelity case `(dataset, tier)`.
 
@@ -381,6 +398,7 @@ def _cache_keys(
         "policy_hash": _sampling_policy_hash(policy),
         "metrics_config_hash": harness.metrics_config_hash,
         "dataset_seed": dataset_seed,
+        "features": sorted(features),
     }
     speed = (
         {

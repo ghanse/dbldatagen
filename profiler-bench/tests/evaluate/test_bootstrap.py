@@ -10,7 +10,12 @@ import pytest
 
 from profiler_bench.evaluate.bootstrap import paired_bootstrap_ci, stratified_dataset_mean_ci
 from profiler_bench.evaluate.evaluate import evaluate_experiment
-from profiler_bench.evaluate.gates import evaluate_gates, expected_sample_keys
+from profiler_bench.evaluate.gates import (
+    _control_guard,
+    evaluate_gates,
+    expected_sample_keys,
+    identical_profiler_builds,
+)
 from profiler_bench.runner.policy import DEFAULT_POLICY, load_policy
 
 
@@ -333,6 +338,61 @@ def test_identical_profiler_hash_never_accepted() -> None:
         policy=_policy(n_speed=4, n_fid=6),
         proposal={"type": "accuracy", "targets": ["numeric"]},
         run=_run(control=False, n_speed=4, n_fid=6, distinct=False),
+    )
+    assert verdict["verdict"] == "inconclusive"
+    assert "control" in verdict["reasons"]
+
+
+def test_same_wheel_different_features_is_not_control() -> None:
+    run = {
+        "control": False,
+        "baseline": {"wheel_sha256": "same-wheel"},
+        "candidate": {"wheel_sha256": "same-wheel"},
+        "baseline_features": [],
+        "candidate_features": ["numeric_fidelity"],
+    }
+    assert identical_profiler_builds(run) is False
+    assert _control_guard(run).status == "pass"
+    fidelity = _fidelity_pairs(baseline=0.50, candidate=0.90, ceiling=0.95, seeds=6)
+    speed = _speed_pairs(baseline=2.0, candidate=0.5, n=4)
+    full = _run(control=False, n_speed=4, n_fid=6, distinct=False)
+    full["baseline"] = {"wheel_sha256": "same-wheel"}
+    full["candidate"] = {"wheel_sha256": "same-wheel"}
+    full["baseline_features"] = []
+    full["candidate_features"] = ["numeric_fidelity"]
+    verdict = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=_policy(n_speed=4, n_fid=6),
+        proposal={"type": "accuracy", "targets": ["numeric"]},
+        run=full,
+    )
+    assert "control" not in verdict["reasons"]
+
+
+def test_same_wheel_same_features_is_control() -> None:
+    run = {
+        "control": False,
+        "baseline": {"wheel_sha256": "same-wheel"},
+        "candidate": {"wheel_sha256": "same-wheel"},
+        "baseline_features": ["numeric_fidelity"],
+        "candidate_features": ["numeric_fidelity"],
+    }
+    assert identical_profiler_builds(run) is True
+    assert _control_guard(run).status == "inconclusive"
+    fidelity = _fidelity_pairs(baseline=0.50, candidate=0.90, ceiling=0.95, seeds=6)
+    speed = _speed_pairs(baseline=2.0, candidate=0.5, n=4)
+    full = _run(control=False, n_speed=4, n_fid=6, distinct=False)
+    full["baseline"] = {"wheel_sha256": "same-wheel"}
+    full["candidate"] = {"wheel_sha256": "same-wheel"}
+    full["baseline_features"] = ["numeric_fidelity"]
+    full["candidate_features"] = ["numeric_fidelity"]
+    verdict = evaluate_gates(
+        speed_records=speed,
+        fidelity_records=fidelity,
+        policy=_policy(n_speed=4, n_fid=6),
+        proposal={"type": "accuracy", "targets": ["numeric"]},
+        run=full,
     )
     assert verdict["verdict"] == "inconclusive"
     assert "control" in verdict["reasons"]
