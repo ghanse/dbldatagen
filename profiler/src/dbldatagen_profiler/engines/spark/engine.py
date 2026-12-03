@@ -829,8 +829,9 @@ def _repetition_buckets(counts: Mapping[int, int], k: int) -> list[RepetitionBuc
     `counts` maps an occurrence count to the number of distinct values with it. Counts are grouped into
     1, 2, 3-4, 5-8, ... ranges; a range with fewer than `k` values merges upward into the next one, and a
     sparse tail merges into the last full bucket. The first bucket starts at 1 and buckets are contiguous.
-    None means no bucket reaches `k`, or a single bucket wider than one occurrence, which says no more than
-    the distinct count.
+    The last bucket is open (no `max`) unless its highest range alone holds at least `k` values, so the
+    published maximum never reveals the frequency of fewer than `k` heavy values. None means no bucket
+    reaches `k`, or a single bucket wider than one occurrence, which says no more than the distinct count.
     """
     sizes: dict[int, int] = {}
     for occurrences, distinct in counts.items():
@@ -847,12 +848,15 @@ def _repetition_buckets(counts: Mapping[int, int], k: int) -> list[RepetitionBuc
         return None
     if pending:
         closed[-1] = (max(sizes), closed[-1][1] + pending)
-    if len(closed) == 1 and closed[0][0] > 1:
+    top = max(sizes)
+    maximums: list[int | None] = [upper for upper, _ in closed[:-1]]
+    maximums.append(top if sizes[top] >= k else None)
+    if len(closed) == 1 and maximums[0] != 1:
         return None
     lows = [1, *(upper + 1 for upper, _ in closed[:-1])]
     return [
-        RepetitionBucket(min=low, max=upper, distinct_count=distinct)
-        for low, (upper, distinct) in zip(lows, closed, strict=True)
+        RepetitionBucket(min=low, max=high, distinct_count=distinct)
+        for low, high, (_, distinct) in zip(lows, maximums, closed, strict=True)
     ]
 
 

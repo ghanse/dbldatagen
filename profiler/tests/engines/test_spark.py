@@ -1,5 +1,6 @@
 """Tests for the baseline PySpark profiling engine."""
 
+import random
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
@@ -1236,7 +1237,9 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
     ("counts", "k", "expected"),
     [
         ({1: 10}, 5, [(1, 1, 10)]),
-        ({1: 3, 2: 4, 3: 6, 7: 2}, 5, [(1, 2, 7), (3, 8, 8)]),
+        ({1: 3, 2: 4, 3: 6, 7: 2}, 5, [(1, 2, 7), (3, None, 8)]),
+        ({1: 10, 3: 5, 100: 2}, 5, [(1, 1, 10), (2, None, 7)]),
+        ({1: 10, 3: 3, 4: 3}, 5, [(1, 1, 10), (2, 4, 6)]),
         ({4: 6, 20: 5}, 5, [(1, 4, 6), (5, 32, 5)]),
         ({1: 2, 2: 2}, 5, None),
         ({1: 3, 2: 4}, 5, None),
@@ -1245,10 +1248,26 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
     ],
 )
 def test_repetition_buckets_merge_sparse_ranges_upward(
-    counts: dict[int, int], k: int, expected: list[tuple[int, int, int]] | None
+    counts: dict[int, int], k: int, expected: list[tuple[int, int | None, int]] | None
 ) -> None:
     buckets = spark_engine._repetition_buckets(counts, k)
     assert (None if buckets is None else [(b.min, b.max, b.distinct_count) for b in buckets]) == expected
+
+
+def test_repetition_buckets_never_bound_by_fewer_than_k_values() -> None:
+    rng = random.Random(0)
+    for _ in range(2000):
+        k = rng.randint(1, 8)
+        counts = {rng.randint(1, 300): rng.randint(1, 12) for _ in range(rng.randint(1, 8))}
+        buckets = spark_engine._repetition_buckets(counts, k)
+        if buckets is None:
+            continue
+        assert all(bucket.distinct_count >= k for bucket in buckets)
+        assert sum(bucket.distinct_count for bucket in buckets) == sum(counts.values())
+        last = buckets[-1]
+        if last.max is not None:
+            assert max(counts) <= last.max
+            assert sum(n for occurrences, n in counts.items() if occurrences > last.max // 2) >= k
 
 
 def _repetition_frame(spark: SparkSession) -> DataFrame:
