@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -1121,6 +1122,45 @@ def test_numeric_atom_guard_audits_real_k_extremes_and_sensitivity(spark: SparkS
     assert violations["t.n numeric top_values"] == 1.0
     assert violations["t.n suppressed numeric extremes"] == 1.0
     assert violations["t.n sensitive numeric top_values"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("schema", "kind", "atom"),
+    [
+        ("n float", LogicalType.FLOAT32, 4.170000076293945),
+        ("n double", LogicalType.FLOAT64, 4.17),
+        ("n decimal(12,4)", LogicalType.DECIMAL, "4.1700"),
+    ],
+)
+def test_numeric_atom_guard_compares_in_real_spark_type(
+    spark: SparkSession, schema: str, kind: LogicalType, atom: object
+) -> None:
+    value = Decimal("4.1700") if kind == LogicalType.DECIMAL else 4.17
+    kwargs = {"precision": 12, "scale": 4} if kind == LogicalType.DECIMAL else {}
+    column = ColumnProfile(
+        name="n",
+        logical_type=kind,
+        source_type=schema.removeprefix("n "),
+        nullable=False,
+        null_fraction=0.0,
+        numeric=NumericStats(top_values=[NumericValueFrequency(value=atom, frequency=0.5)]),
+        **kwargs,
+    )
+    candidate = Profile(
+        spec_version="0.6.0",
+        created_at="2026-01-01T00:00:00Z",
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(),
+        tables=[TableProfile(name="t", row_count=20, columns=[column])],
+    )
+
+    other = Decimal("9.0000") if kind == LogicalType.DECIMAL else 9.0
+    safe = spark.createDataFrame([(value,)] * 10 + [(other,)] * 10, schema)
+    rare = spark.createDataFrame([(value,)] * 9 + [(other,)] * 11, schema)
+
+    assert "t.n numeric top_values" not in privacy._k_violations(candidate, {"t": safe}, {}, 0, load_config(), set())
+    violations = privacy._k_violations(candidate, {"t": rare}, {}, 0, load_config(), set())
+    assert violations["t.n numeric top_values"] == 1.0
 
 
 def test_collision_with_a_sub_k_literal_fails(

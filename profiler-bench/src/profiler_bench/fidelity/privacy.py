@@ -2092,15 +2092,35 @@ def _audit_numeric_top_values(
 ) -> None:
     if not column.numeric or not column.numeric.top_values:
         return
-    literals = [str(value.value) for value in column.numeric.top_values]
-    listed.append((f"{path} numeric top_values", values, literals))
+    literals = [value.value for value in column.numeric.top_values]
     if (table, path) in sensitive:
         violations[f"{table}.{path} sensitive numeric top_values"] = float(len(literals))
+
+    # Compare in the real column's Spark type. In particular, a collected float32
+    # atom may be encoded in JSON as 4.170000076293945 while Spark renders the
+    # same value as "4.17"; string comparison incorrectly calls that atom rare.
+    data_type = values.schema["v"].dataType
+    typed = [F.lit(value).cast(data_type) for value in literals]
+    counts = values.agg(
+        *[
+            F.sum(F.when(F.col("v") == value, 1).otherwise(0)).alias(f"atom_{index}")
+            for index, value in enumerate(typed)
+        ]
+    ).first()
+    k = profile.privacy.min_value_count
+    rare = sum(counts[f"atom_{index}"] < k for index in range(len(literals))) if counts is not None else len(literals)
+    if rare:
+        violations[f"{table}.{path} numeric top_values"] = float(rare)
     if profile.privacy.extremes != ValueTreatment.SUPPRESSED:
         return
     extrema = values.agg(F.min("v").alias("min"), F.max("v").alias("max")).first()
-    suppressed = {str(extrema["min"]), str(extrema["max"])} if extrema is not None else set()
-    exposed = sum(literal in suppressed for literal in literals)
+    casted = (
+        values.sparkSession.range(1)
+        .select(*[value.alias(f"atom_{index}") for index, value in enumerate(typed)])
+        .first()
+    )
+    suppressed = {extrema["min"], extrema["max"]} if extrema is not None else set()
+    exposed = sum(casted[f"atom_{index}"] in suppressed for index in range(len(literals))) if casted is not None else 0
     if exposed:
         violations[f"{table}.{path} suppressed numeric extremes"] = float(exposed)
 

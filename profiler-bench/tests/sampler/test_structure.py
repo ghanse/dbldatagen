@@ -4,6 +4,7 @@ import math
 from decimal import Decimal
 
 import numpy as np
+import pandas as pd
 import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -22,6 +23,7 @@ from dbldatagen_profiler.model import (
     KeyCandidate,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Quantile,
     RangeConstraint,
     Relationship,
@@ -345,6 +347,41 @@ def test_numeric_copula_recovers_target(
         y = np.argsort(np.argsort(y))
 
     assert float(np.corrcoef(x, y)[0, 1]) == pytest.approx(target, abs=tolerance)
+
+
+def test_numeric_atoms_preserve_copula_rank_dependence(spark: SparkSession) -> None:
+    continuous = NumericStats(
+        quantiles=[Quantile(q=0, value=0.0), Quantile(q=0.5, value=50.0), Quantile(q=1, value=100.0)]
+    )
+    atomic = continuous.model_copy(
+        update={
+            "top_values": [
+                NumericValueFrequency(value=20.0, frequency=0.2),
+                NumericValueFrequency(value=50.0, frequency=0.2),
+                NumericValueFrequency(value=80.0, frequency=0.2),
+            ]
+        }
+    )
+
+    def draw(stats: NumericStats) -> tuple[np.ndarray, np.ndarray]:
+        table = TableProfile(
+            name="t",
+            row_count=5_000,
+            columns=[
+                column("fare", LogicalType.FLOAT64, numeric=stats),
+                column("distance", LogicalType.FLOAT64, numeric=continuous),
+            ],
+            dependencies=[Dependency(columns=("fare", "distance"), method=DependenceMethod.SPEARMAN, value=0.85)],
+        )
+        rows = sample(profile(table), spark, seed=240).tables["t"].collect()
+        return np.asarray([row.fare for row in rows]), np.asarray([row.distance for row in rows])
+
+    plain_fare, plain_distance = draw(continuous)
+    atom_fare, atom_distance = draw(atomic)
+    plain_rho = pd.Series(plain_fare).corr(pd.Series(plain_distance), method="spearman")
+    atom_rho = pd.Series(atom_fare).corr(pd.Series(atom_distance), method="spearman")
+    assert atom_rho == pytest.approx(plain_rho, abs=0.03)
+    assert [int(np.count_nonzero(atom_fare == value)) for value in (20.0, 50.0, 80.0)] == [1_000] * 3
 
 
 def test_inconsistent_correlation_matrix_is_repaired_and_reported(spark: SparkSession) -> None:
