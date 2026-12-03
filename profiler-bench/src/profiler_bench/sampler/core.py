@@ -345,6 +345,7 @@ def _distinct_repetition_values(
 
     generator_column = column.model_copy(update={"repetition": None, "distinct_count": None})
     if bounds is not None and not _has_integer_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
         accept(bounds[0] + index for index in range(target))
         return pool
     stalled = 0
@@ -358,6 +359,7 @@ def _distinct_repetition_values(
         accept(candidates)
         stalled = stalled + 1 if len(pool) == before else 0
     if len(pool) < target and bounds is not None and _has_integer_range_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
         accept(bounds[0] + index for index in range(target))
     return pool
 

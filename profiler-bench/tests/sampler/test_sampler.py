@@ -196,6 +196,7 @@ def test_repetition_top_up_preserves_string_pattern_and_length() -> None:
             column, 600, np.random.default_rng(seed), ReportBuilder(), "accounts.account"
         )
         assert len(values) == 600
+        assert len(set(values)) == 600
         assert all(re.fullmatch(r"[A-Z]{2}", value) for value in values)
 
 
@@ -219,9 +220,11 @@ def test_repetition_integer_with_partial_extrema_never_has_an_empty_pool(spark: 
         tables=[TableProfile(name="tiny", row_count=10, columns=[column])],
     )
 
-    values = [row.value for row in sample(request, spark, seed=3).tables["tiny"].collect()]
+    result = sample(request, spark, seed=3)
+    values = [row.value for row in result.tables["tiny"].collect()]
 
     assert set(values) == set(range(1, 11))
+    assert "repetition.integer_sequence" in result.report.columns["tiny.value"].approximated
 
 
 def test_repetition_integer_without_stats_uses_type_range(spark: SparkSession) -> None:
@@ -243,11 +246,13 @@ def test_repetition_integer_without_stats_uses_type_range(spark: SparkSession) -
         tables=[TableProfile(name="tiny", row_count=100, columns=[column])],
     )
 
-    values = [row.value for row in sample(request, spark, seed=5).tables["tiny"].collect()]
+    result = sample(request, spark, seed=5)
+    values = [row.value for row in result.tables["tiny"].collect()]
 
     assert len(set(values)) == 100
     assert min(values) >= -128
     assert max(values) <= 127
+    assert "repetition.integer_sequence" in result.report.columns["tiny.value"].approximated
 
 
 def test_repetition_caps_tinyint_distinct_values_without_overflow(spark: SparkSession) -> None:
