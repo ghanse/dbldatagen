@@ -65,7 +65,6 @@ from profiler_bench.fidelity.scores import (
     mean,
     weighted,
 )
-from profiler_bench.fidelity.truth import load_instance, manifest_of
 from profiler_bench.runner.phase_timing import timed
 
 
@@ -135,23 +134,24 @@ def ceiling(
 ) -> ReconstructionScore:
     """Scores two row samples of one dataset structure against each other: the best reconstruction score achievable.
 
-    The stand-in synthetic data shares the structure seed (parameters and vocabularies) and uses sample seed
-    `sample_seed + sampling.ceiling_sample_offset`.
+    Both sides are privacy parts of the same catalog sample (see `profiler_bench.catalog.privacy_parts`): `profiled`
+    as real and `ceiling` as the stand-in.
 
     Args:
         name: Dataset name.
         tier: Scale tier.
         spark: Spark session.
         structure_seed: Catalog structure seed of both sides.
-        sample_seed: Catalog sample seed of the real side.
+        sample_seed: Catalog sample seed of the privacy parts.
         seed: Seed of the metric's sampling.
         config: Metrics configuration; defaults to the packaged one.
     """
+    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+
     config = config or load_config()
-    other = sample_seed + config.sampling.ceiling_sample_offset
-    real = load_instance(name, tier, structure_seed=structure_seed, sample_seed=sample_seed, spark=spark)
-    stand_in = load_instance(name, tier, structure_seed=structure_seed, sample_seed=other, spark=spark)
-    manifest = manifest_of(name, tier, structure_seed=structure_seed)
+    real = load_part(name, tier, "profiled", spark, seed=structure_seed, sample_seed=sample_seed)
+    stand_in = load_part(name, tier, "ceiling", spark, seed=structure_seed, sample_seed=sample_seed)
+    manifest = materialize_part(name, tier, "profiled", seed=structure_seed, sample_seed=sample_seed).manifest
     return score_reconstruction(real, stand_in, manifest, seed=seed, config=config)
 
 

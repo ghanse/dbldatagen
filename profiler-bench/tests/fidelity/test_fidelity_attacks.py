@@ -3,7 +3,6 @@ import pandas as pd
 import pytest
 from pyspark.sql import SparkSession
 
-from profiler_bench.catalog import load, materialize
 from profiler_bench.evaluate.report import build_summary
 from profiler_bench.fidelity import attacks, score_privacy
 from profiler_bench.fidelity.config import load_config
@@ -220,10 +219,11 @@ def test_extreme_numbers_do_not_overflow() -> None:
 
 
 def test_score_privacy_runs_attacks_and_fails_copies(spark: SparkSession) -> None:
-    real = load("strings", "xs", 0, spark)
-    manifest = materialize("strings", "xs", 0).manifest
     from dbldatagen_profiler.engines.spark import profile_tables  # noqa: PLC0415
+    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
 
+    real = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    manifest = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
     score = score_privacy(real, real, profile_tables(real, detect_pii=False), manifest)
     checks = {c.name: c for c in score.checks if ".attack." in c.name}
     assert {

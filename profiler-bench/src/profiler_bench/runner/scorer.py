@@ -435,22 +435,11 @@ class _RealScorer:
             )
 
             def compute() -> ReconstructionScore:
-                from profiler_bench.fidelity import ReconstructionScore as ScoreModel  # noqa: PLC0415
-
                 spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
                 spark.conf.set("spark.sql.session.timeZone", "UTC")
                 if dataset in REAL_DATASETS:
                     return _real_ceiling(self, dataset, tier, spark)
-                return cast(
-                    ScoreModel,
-                    self.fidelity_ceiling(
-                        dataset,
-                        tier,
-                        spark=spark,
-                        structure_seed=structure_seed,
-                        sample_seed=structure_seed,
-                    ),
-                )
+                return _catalog_ceiling(self, dataset, tier, structure_seed, spark)
 
             self._ceiling_cache[key] = read_or_compute_ceiling(path, compute)
         return self._ceiling_cache[key]
@@ -509,41 +498,48 @@ def _score_with_real_modules(
     from pyspark.sql import SparkSession  # noqa: PLC0415
 
     from dbldatagen_profiler.model import load_profile  # noqa: PLC0415
-    from profiler_bench.catalog import load, materialize  # noqa: PLC0415
-    from profiler_bench.fidelity import load_config  # noqa: PLC0415
+    from profiler_bench.catalog.privacy_parts import load_part as load_catalog_part  # noqa: PLC0415
+    from profiler_bench.catalog.privacy_parts import materialize_part as materialize_catalog_part  # noqa: PLC0415
+    from profiler_bench.catalog.real import PARTS  # noqa: PLC0415
+    from profiler_bench.fidelity.privacy import independent_rows  # noqa: PLC0415
 
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     timings: list[dict[str, Any]] = []
+    cache = scorer.cache_dir
     real = _timed(
         timings,
         "data_load",
         "spark",
-        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=sample_seed),
+        lambda: load_catalog_part(
+            dataset, tier, "profiled", spark, seed=structure_seed, sample_seed=sample_seed, root=cache
+        ),
     )
-    manifest = materialize(dataset, tier, seed=structure_seed, sample_seed=sample_seed).manifest
+    manifest = materialize_catalog_part(
+        dataset, tier, "profiled", seed=structure_seed, sample_seed=sample_seed, root=cache
+    ).manifest
     loaded = load_profile(profile, strict=False)
     synth = _timed(
         timings, "sample", "mixed_driver_numpy_spark", lambda: scorer.sample(loaded, spark, seed=seed).tables
     )
-    config = load_config()
-    holdout_seed = sample_seed + config.sampling.holdout_sample_offset
-    ceiling_seeds = {structure_seed, structure_seed + config.sampling.ceiling_sample_offset}
-    if holdout_seed == sample_seed or holdout_seed in ceiling_seeds:
-        raise ValueError("privacy holdout seed overlaps the profiled sample or ceiling samples")
-    holdout = _timed(
+    holdout_raw = _timed(
         timings,
         "holdout_load",
         "spark",
-        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=holdout_seed),
+        lambda: load_catalog_part(
+            dataset, tier, "holdout", spark, seed=structure_seed, sample_seed=sample_seed, root=cache
+        ),
     )
-    reference_seed = sample_seed + config.sampling.ceiling_sample_offset
-    reference = _timed(
+    reference_raw = _timed(
         timings,
         "privacy_reference_load",
         "spark",
-        lambda: load(dataset, tier, seed=structure_seed, spark=spark, sample_seed=reference_seed),
+        lambda: load_catalog_part(
+            dataset, tier, "ceiling", spark, seed=structure_seed, sample_seed=sample_seed, root=cache
+        ),
     )
+    holdout = {name: independent_rows(frame, real[name]).cache() for name, frame in holdout_raw.items()}
+    reference = {name: independent_rows(frame, real[name]).cache() for name, frame in reference_raw.items()}
     reconstruction = _timed(
         timings,
         "reconstruction_groups",
@@ -600,9 +596,9 @@ def _score_with_real_modules(
                 "sampler": seed,
                 "structure": structure_seed,
                 "profile_sample": sample_seed,
-                "privacy_holdout_sample": holdout_seed,
-                "privacy_reference_sample": reference_seed,
-                "ceiling_samples": sorted(ceiling_seeds),
+                "privacy_parts": list(PARTS),
+                "privacy_holdout": "holdout rows not in profiled",
+                "privacy_reference": "ceiling rows not in profiled",
             },
         },
         metrics_config_hash=str(reconstruction.config_hash),
@@ -630,6 +626,21 @@ def _real_ceiling(scorer: _RealScorer, dataset: str, tier: str, spark: SparkSess
     manifest = materialize_part(spec, tier, "profiled", scorer.real_root, scorer.real_check_hash).manifest
     profiled = load_part(spec, tier, "profiled", spark, scorer.real_root, scorer.real_check_hash)
     stand_in = load_part(spec, tier, "ceiling", spark, scorer.real_root, scorer.real_check_hash)
+    return cast("ReconstructionScore", scorer.score_reconstruction(profiled, stand_in, manifest, seed=0))
+
+
+def _catalog_ceiling(
+    scorer: _RealScorer, dataset: str, tier: str, structure_seed: int, spark: SparkSession
+) -> ReconstructionScore:
+    """Scores the ceiling privacy part of a catalog dataset against its profiled part."""
+    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+
+    cache = scorer.cache_dir
+    manifest = materialize_part(
+        dataset, tier, "profiled", seed=structure_seed, sample_seed=structure_seed, root=cache
+    ).manifest
+    profiled = load_part(dataset, tier, "profiled", spark, seed=structure_seed, sample_seed=structure_seed, root=cache)
+    stand_in = load_part(dataset, tier, "ceiling", spark, seed=structure_seed, sample_seed=structure_seed, root=cache)
     return cast("ReconstructionScore", scorer.score_reconstruction(profiled, stand_in, manifest, seed=0))
 
 

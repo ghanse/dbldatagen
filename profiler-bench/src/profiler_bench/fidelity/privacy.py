@@ -1,7 +1,8 @@
 """Privacy guard: whether a profile or the synthetic data generated from it gives away real rows or sensitive values.
 
-Data checks compare the synth with a real holdout: another row sample of the same dataset structure. The holdout
-never reached the profiler, so the rate at which it matches the real data is the rate expected by chance.
+Data checks compare the synth with a real holdout: rows from the same generated sample that the profiler never saw
+(catalog privacy parts, or a real-dataset holdout part). The holdout never reached the profiler, so the rate at which
+it matches the real data is the rate expected by chance.
 Every check is pass/fail against a threshold of the metrics configuration; values themselves are never reported.
 
 Real datasets (no planted truth) pass a `holdout` of rows absent from `real` (see `independent_rows`), a `chance`
@@ -108,12 +109,7 @@ from profiler_bench.fidelity import attacks, regex, stats
 from profiler_bench.fidelity.config import MetricsConfig, load_config
 from profiler_bench.fidelity.frames import ROW_FRAME, bounded, collect, identifier, leaf_kind, require_utc
 from profiler_bench.fidelity.scores import GuardCheck, PrivacyScore
-from profiler_bench.fidelity.truth import (
-    VALUE_LEAK_CATEGORIES,
-    load_instance,
-    quasi_identifier_sets,
-    sensitive_columns,
-)
+from profiler_bench.fidelity.truth import VALUE_LEAK_CATEGORIES, quasi_identifier_sets, sensitive_columns
 
 
 def score_privacy(
@@ -137,10 +133,9 @@ def score_privacy(
         synth: Synthetic DataFrames by table name.
         profile: Profile of the real data.
         manifest: Ground-truth manifest of the real data.
-        holdout: Real holdout DataFrames; defaults to the catalog dataset at the manifest's structure seed and sample
-            seed `sample_seed + sampling.holdout_sample_offset`.
-        sample_seed: Catalog sample seed of `real`, used to pick the holdout; defaults to the structure seed, which is
-            the catalog's default sample seed.
+        holdout: Real holdout DataFrames; defaults to the catalog privacy `holdout` part of the same sample as
+            `real` (see `profiler_bench.catalog.privacy_parts`), with rows that also appear in `real` dropped.
+        sample_seed: Catalog sample seed of `real`, used to pick the privacy parts; defaults to the structure seed.
         seed: Seed of the distance-to-closest-record samples.
         config: Metrics configuration; defaults to the packaged one.
         chance: Rows at the chance level of copying for tables with no non-key columns in the real-dataset mode,
@@ -148,8 +143,8 @@ def score_privacy(
         min_independent_rows: Turns on the real-dataset mode (membership copy checks, see the module docstring); a
             table whose baseline has fewer rows makes those checks unmeasured instead of passed or failed.
         reference: Real rows independent of `real` and `holdout`, the null synthesizer for membership inference (see
-            `attacks`); with `holdout` None, defaults to the catalog dataset at sample seed
-            `sample_seed + sampling.ceiling_sample_offset`. None skips the reference and uses only the absolute AUC rule.
+            `attacks`); with `holdout` None, defaults to the catalog privacy `ceiling` part of the same sample, with
+            rows that also appear in `real` dropped. None skips the reference and uses only the absolute AUC rule.
 
     Raises:
         ValueError: If the Spark session time zone is not UTC.
@@ -158,17 +153,17 @@ def score_privacy(
     require_utc(list(real.values()))
     session = next(iter(real.values())).sparkSession
     if holdout is None:
+        from profiler_bench.catalog.privacy_parts import load_part  # noqa: PLC0415
+
         base = manifest.structure_seed if sample_seed is None else sample_seed
-        holdout, reference = (
-            load_instance(
-                manifest.dataset,
-                manifest.tier,
-                structure_seed=manifest.structure_seed,
-                sample_seed=base + offset,
-                spark=session,
-            )
-            for offset in (config.sampling.holdout_sample_offset, config.sampling.ceiling_sample_offset)
+        holdout_raw = load_part(
+            manifest.dataset, manifest.tier, "holdout", session, seed=manifest.structure_seed, sample_seed=base
         )
+        reference_raw = load_part(
+            manifest.dataset, manifest.tier, "ceiling", session, seed=manifest.structure_seed, sample_seed=base
+        )
+        holdout = {name: independent_rows(frame, real[name]) for name, frame in holdout_raw.items()}
+        reference = {name: independent_rows(frame, real[name]) for name, frame in reference_raw.items()}
     limits = config.privacy
     checks: list[GuardCheck] = []
     skipped_calendar_tables = [

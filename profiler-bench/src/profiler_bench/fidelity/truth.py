@@ -5,7 +5,8 @@ The metrics read catalog concepts only through this module, so a catalog schema 
 - Each column has a privacy class (`direct_identifier`, `quasi_identifier`, `secret`, `free_text`) or none.
 - Tables declare quasi-identifier sets: column combinations whose joint values can single out a row.
 - A dataset instance has a structure seed (generating parameters and vocabularies, which the manifest depends on)
-  and a sample seed (rows). The ceiling and the privacy holdout are other sample seeds of the same structure.
+  and a sample seed (rows). The ceiling and the privacy holdout are the other privacy parts of that same sample
+  (root-entity / FK-closure split; see `profiler_bench.catalog.privacy_parts`), not other sample seeds.
 - Manifest values are generating parameters. Structure recovery compares a profile against them; reconstruction
   compares synthetic data against the realized real data and never reads distribution parameters.
 """

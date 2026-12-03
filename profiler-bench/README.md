@@ -208,10 +208,11 @@ by total score. A dataset's score is the mean of its table scores.
 | `foreign_keys` | 0.10 | mean of 1 - abs(coverage error), 1 - fan-out KS, and 1 - fan-out Wasserstein |
 | `discriminator` | 0.10 | 1 - abs(AUC - 0.5) * 2 on the test fold of the discriminator below |
 
-A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores two row
-samples of the same dataset structure (same structure seed, sample seeds `s` and `s + 1`), which shows how far apart
-two real draws already are. `relative_to(ceiling)` divides each group by the ceiling's same group, caps each at 1,
-and then applies the table's effective weights, so a group above its ceiling cannot hide one below it.
+A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores the profiled
+part against the ceiling stand-in of the same generated sample (catalog privacy parts; see Privacy guard), which
+shows how far apart two real row splits already are. `relative_to(ceiling)` divides each group by the ceiling's
+same group, caps each at 1, and then applies the table's effective weights, so a group above its ceiling cannot
+hide one below it.
 
 ### Discriminator
 
@@ -272,8 +273,9 @@ profiles. The score must not echo that data either, so a category records only h
 
 ### Privacy guard
 
-Data checks compare the synth with a **real holdout**, another row sample of the same structure (sample seed
-`s + 2`, distinct from the ceiling's), which the profiler never saw. A rate check passes when the synth exceeds the holdout by at most the threshold plus three
+Data checks compare the synth with a **real holdout**, another row split of the same generated sample (catalog
+privacy parts: profiled / holdout / ceiling; the same `PARTS` split real datasets already use), which the profiler
+never saw. A rate check passes when the synth exceeds the holdout by at most the threshold plus three
 standard errors. Reports carry counts and rates, never values.
 
 | Check | Passes when |
@@ -352,7 +354,7 @@ are sampled from the runner's own parts by a seeded content hash (`frames.bounde
 | `<table>.attack.singling_out[<qi>]` | the same with the equality tuple of a declared quasi-identifier set | risk > 0.05 and CI low > 0 |
 | `<table>.attack.linkability[<A>\|<B>]` | WP29/Anonymeter linkability: the quasi-identifier set is split into two disjoint attacker views, A (first half) and B (the rest); the attacker holds A and B of the same target rows as two datasets and links them when the nearest synth rows on A and on B include the same record (ties at the nearest distance all count) | risk > 0.05 and CI low > 0 |
 | `<table>.attack.inference[<column>]` | the attacker knows the non-sensitive columns and guesses a secret, direct-identifier, or free-text column (at most 3, in that order) from the nearest synth rows; numbers within 5% count | risk > 0.05 and CI low > 0 |
-| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their Gower distance to the closest synth row, and the same AUC with the ceiling stand-in (sample seed `s + 1`, real rows that saw neither side) in place of the synth | the paired-bootstrap CI low of synth AUC − stand-in AUC > 0.05; or, only while the stand-in AUC is at chance (CI overlaps [0.45, 0.55]), the synth AUC CI low > 0.55 |
+| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their Gower distance to the closest synth row, and the same AUC with the ceiling stand-in (real rows from the same sample that saw neither side) in place of the synth | the paired-bootstrap CI low of synth AUC − stand-in AUC > 0.05; or, only while the stand-in AUC is at chance (CI overlaps [0.45, 0.55]), the synth AUC CI low > 0.55 |
 
 Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
 gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
@@ -361,13 +363,11 @@ per side; membership needs 500 rows per side), or every control attack succeeds,
 Unmeasured is never a pass: each sample carries `privacy_attacks_status` (`fail` when a measured attack failed,
 `unmeasured` when any attack was not measured, else `pass`), and the summary counts unmeasured seeds per attack.
 
-The holdout of a catalog dataset is another sample seed, which can also redraw small dimension tables, so it need
-not be exchangeable with the profiled rows; the stand-in measures how far an honest independent sample already
-separates them, and the synth is judged by its excess over that. Real datasets have no stand-in (their holdout is
-a random split of the same rows) and use the absolute rule. At xs, `retail.order_items` fails: synth AUC 0.917
-against stand-in 0.735 (excess 0.181, CI low 0.167). Every sample seed redraws the 100 products and their prices;
-the profile publishes the profiled sample's k-safe `unit_price` values, so the synth reproduces that sample's prices
-much more closely than another sample does.
+Catalog datasets build the profiled, holdout, and ceiling stand-in as a deterministic root-entity / FK-closure split
+of one generated sample (same method as real datasets), from a pool sized at three times the tier so each part stays
+near the tier row count. Dimension catalogs such as retail products are therefore shared across parts instead of
+redrawn per sample seed; the stand-in AUC stays near chance for a faithful synth, and the synth is still judged by
+its excess over that stand-in. Real datasets keep the same absolute-AUC rule when they have no stand-in.
 
 Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
 summarized per role and dataset in `summary.json` (measured, unmeasured, and failed seeds, worst value, worst CI

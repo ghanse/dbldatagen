@@ -108,7 +108,8 @@ def _profile_once(
     _prepare_profiler_import(Path(build.worktree))
     from dbldatagen_profiler.engines.spark.engine import profile_tables
     from dbldatagen_profiler.model import dump_profile, load_profile
-    from profiler_bench.catalog import REAL_DATASETS, load
+    from profiler_bench.catalog import REAL_DATASETS
+    from profiler_bench.catalog.privacy_parts import load_part as load_catalog_part
     from profiler_bench.catalog.real import load_part
 
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
@@ -116,7 +117,9 @@ def _profile_once(
     if dataset in REAL_DATASETS:
         tables = load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache_dir)
     else:
-        tables = load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
+        tables = load_catalog_part(
+            dataset, tier, "profiled", spark, seed=dataset_seed, sample_seed=dataset_seed, root=cache_dir
+        )
     for frame in tables.values():
         frame.count()
     profile_tables(tables)

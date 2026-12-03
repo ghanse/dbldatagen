@@ -50,23 +50,12 @@ class Sampling(_Model):
         discriminator_rows: Rows per side used by the discriminator, half to train and half to test.
         privacy_rows: Rows per side used for distance to closest record.
         pattern_samples: Strings generated per regex when testing pattern equivalence.
-        ceiling_sample_offset: Sample seed offset of the stand-in synthetic data of the ceiling.
-        holdout_sample_offset: Sample seed offset of the real holdout used as the privacy baseline; must differ from
-            `ceiling_sample_offset`.
     """
 
     max_rows: int = Field(gt=0)
     discriminator_rows: int = Field(gt=0)
     privacy_rows: int = Field(gt=0)
     pattern_samples: int = Field(gt=0)
-    ceiling_sample_offset: int = Field(gt=0)
-    holdout_sample_offset: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def _check_offsets(self) -> Sampling:
-        if self.ceiling_sample_offset == self.holdout_sample_offset:
-            raise ValueError("the ceiling and the privacy holdout need different sample seeds")
-        return self
 
 
 class Marginal(_Model):

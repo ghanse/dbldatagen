@@ -68,17 +68,33 @@ def _real_scorer(tmp_path: Path, **overrides: Any) -> _RealScorer:
 def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any, tmp_path: Path) -> None:
     profiled = {"table": object()}
     holdout = {"table": object()}
+    ceiling_rows = {"table": object()}
+    held_out: Any = SimpleNamespace()
+    held_out.cache = lambda: held_out
+    referenced: Any = SimpleNamespace()
+    referenced.cache = lambda: referenced
     synth = {"table": object()}
     profile = {"profile": True}
     loaded_profile = object()
     manifest = object()
     ceiling = cast(ReconstructionScore, SimpleNamespace(score=0.9, model_dump=lambda mode: {"score": 0.9}))
     privacy_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    loaded_parts: list[str] = []
 
-    def load(dataset: str, tier: str, *, seed: int, spark: Any, sample_seed: int) -> dict[str, object]:
-        del dataset, tier, spark
-        assert seed == 7
-        return profiled if sample_seed == 9 else holdout
+    def load_part(
+        dataset: str,
+        tier: str,
+        part: str,
+        spark: Any,
+        seed: int = 0,
+        root: Any = None,
+        check_hash: bool = True,
+        sample_seed: int | None = None,
+    ) -> dict[str, object]:
+        del dataset, tier, spark, root, check_hash
+        assert seed == 7 and sample_seed == 9
+        loaded_parts.append(part)
+        return {"profiled": profiled, "holdout": holdout, "ceiling": ceiling_rows}[part]
 
     def score_privacy(*args: Any, **kwargs: Any) -> Any:
         privacy_calls.append((args, kwargs))
@@ -88,10 +104,16 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
             model_dump=lambda mode: {"passed": False},
         )
 
-    monkeypatch.setattr("profiler_bench.catalog.load", load)
+    def independent_rows(rows: Any, seen: Any) -> Any:
+        del seen
+        return held_out if rows is holdout["table"] else referenced
+
+    monkeypatch.setattr("profiler_bench.catalog.privacy_parts.load_part", load_part)
     monkeypatch.setattr(
-        "profiler_bench.catalog.materialize", lambda *args, **kwargs: SimpleNamespace(manifest=manifest)
+        "profiler_bench.catalog.privacy_parts.materialize_part",
+        lambda *args, **kwargs: SimpleNamespace(manifest=manifest),
     )
+    monkeypatch.setattr("profiler_bench.fidelity.privacy.independent_rows", independent_rows)
     monkeypatch.setattr("dbldatagen_profiler.model.load_profile", lambda value, strict: loaded_profile)
     monkeypatch.setattr(
         "pyspark.sql.SparkSession.getActiveSession",
@@ -118,7 +140,8 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
 
     args, kwargs = privacy_calls[0]
     assert args == (profiled, synth, loaded_profile, manifest)
-    assert kwargs == {"holdout": holdout, "sample_seed": 9, "seed": 3, "reference": holdout}
+    assert kwargs == {"holdout": {"table": held_out}, "sample_seed": 9, "seed": 3, "reference": {"table": referenced}}
+    assert loaded_parts == ["profiled", "holdout", "ceiling"]
     assert scores.privacy_passed is False
     assert scores.privacy_unmeasured == ["table.unmeasured"]
     assert scores.relative_reconstruction == 0.75
@@ -127,9 +150,9 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         "sampler": 3,
         "structure": 7,
         "profile_sample": 9,
-        "privacy_holdout_sample": 11,
-        "privacy_reference_sample": 10,
-        "ceiling_samples": [7, 8],
+        "privacy_parts": ["profiled", "holdout", "ceiling"],
+        "privacy_holdout": "holdout rows not in profiled",
+        "privacy_reference": "ceiling rows not in profiled",
     }
 
 

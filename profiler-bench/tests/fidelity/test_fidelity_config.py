@@ -12,7 +12,7 @@ def test_packaged_config_loads_and_hash_is_stable() -> None:
     first, second = load_config(), load_config()
     assert first.hash() == second.hash()
     assert len(first.hash()) == 64
-    assert first.version == "2.7.0"
+    assert first.version == "2.8.0"
 
 
 def test_hash_ignores_formatting_but_not_values(tmp_path: Path) -> None:
@@ -32,11 +32,4 @@ def test_weights_must_sum_to_one(key: str) -> None:
     first = next(iter(data[key]))
     data[key][first] += 0.5
     with pytest.raises(ValidationError, match="sum to 1"):
-        MetricsConfig.model_validate(data)
-
-
-def test_ceiling_and_holdout_need_different_sample_seeds() -> None:
-    data = json.loads(DEFAULT_CONFIG.read_text())
-    data["sampling"]["holdout_sample_offset"] = data["sampling"]["ceiling_sample_offset"]
-    with pytest.raises(ValidationError, match="different sample seeds"):
         MetricsConfig.model_validate(data)
