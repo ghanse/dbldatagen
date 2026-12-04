@@ -6,7 +6,7 @@ import hashlib
 import math
 import re
 import string
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -284,7 +284,7 @@ def _apply_repetition(
     report: ReportBuilder,
     path: str,
 ) -> list[Any]:
-    """Assigns anonymous generated values to rows with the declared frequency-of-frequencies."""
+    """Relabels the generated values so their frequency-of-frequencies matches the declared buckets."""
     buckets = column.repetition or []
     if not buckets or not count:
         return values
@@ -321,27 +321,78 @@ def _apply_repetition(
         positions = np.linspace(0, len(minimums) - 1, capacity, dtype=int)
         minimums, maximums = minimums[positions], maximums[positions]
         report.add(path, "approximated", "repetition.distinct_count")
-    counts = minimums.copy()
     if int(maximums.sum()) < count:
         maximums[-1] = count
         report.add(path, "approximated", "repetition.distinct_count")
-    _adjust_variable_counts(counts, count, minimums, maximums, rng)
-    pool = _distinct_repetition_values(column, len(counts), rng, report, path)
-    if not pool:
+    atoms = _repetition_atoms(column, values, len(minimums), rng, report, path)
+    ranked = [value for value, _ in atoms]
+    if not ranked:
         report.add(path, "unmet", "repetition")
         return values
-    if len(pool) < len(counts):
-        positions = np.linspace(0, len(counts) - 1, len(pool), dtype=int)
-        counts, minimums, maximums = counts[positions], minimums[positions], maximums[positions]
+    if len(ranked) < len(minimums):
+        positions = np.linspace(0, len(minimums) - 1, len(ranked), dtype=int)
+        minimums, maximums = minimums[positions], maximums[positions]
         maximums[-1] = count
-        counts = minimums.copy()
-        _adjust_variable_counts(counts, count, minimums, maximums, rng)
         report.add(path, "approximated", "repetition.distinct_count")
-    result = [value for value, repeats in zip(pool, counts, strict=True) for _ in range(int(repeats))]
-    rng.shuffle(result)
+    order = np.argsort(-minimums, kind="stable")
+    minimums, maximums = minimums[order], maximums[order]
+    counts = np.clip(np.array([repeats for _, repeats in atoms[: len(minimums)]]), minimums, maximums)
+    _adjust_variable_counts(counts, count, minimums, maximums, rng)
+    result = _relabel(column, values, ranked, [int(repeats) for repeats in counts])
     report.add(path, "used", "repetition")
     if column.distinct_count is not None:
         report.add(path, "used", "distinct_count")
+    return result
+
+
+def _repetition_atoms(
+    column: ColumnProfile,
+    values: list[Any],
+    target: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[tuple[Any, int]]:
+    """Returns distinct generated values with their generated counts, most frequent first, topped up to `target`.
+
+    Nulls and values outside published integer bounds are skipped. Top-up values come from the column's normal
+    generator and have count 0.
+    """
+    bounds = _integer_bounds(column)
+    frequencies: Counter[Any] = Counter()
+    if bounds is None or _has_integer_distribution(column):
+        frequencies.update(
+            value for value in values if value is not None and (bounds is None or bounds[0] <= value <= bounds[1])
+        )
+    atoms = frequencies.most_common()
+    if len(atoms) < target:
+        extra = _distinct_repetition_values(column, target + len(atoms), rng, report, path)
+        atoms += [(value, 0) for value in extra if value not in frequencies][: target - len(atoms)]
+    return atoms
+
+
+def _relabel(column: ColumnProfile, values: list[Any], ranked: list[Any], counts: list[int]) -> list[Any]:
+    """Relabels rows so the i-th most frequent generated value occurs `counts[i]` times.
+
+    Ordered columns get the target values in row-rank order, so copula ranks are kept. Other columns keep every row
+    they can and move released rows to under-represented values in frequency-rank order.
+    """
+    result = list(values)
+    if _is_ordered(column):
+        targets = sorted(value for value, repeats in zip(ranked, counts, strict=False) for _ in range(repeats))
+        for index, value in zip(sorted(range(len(values)), key=values.__getitem__), targets, strict=True):
+            result[index] = value
+        return result
+    rank = {value: index for index, value in enumerate(ranked)}
+    goal = dict(zip(ranked, counts, strict=False))
+    rows: dict[Any, list[int]] = defaultdict(list)
+    for index, value in enumerate(values):
+        rows[value].append(index)
+    released = [index for value, indexes in rows.items() for index in indexes[goal.get(value, 0) :]]
+    released.sort(key=lambda index: rank.get(values[index], len(rank)))
+    slots = [value for value in ranked for _ in range(goal.get(value, 0) - len(rows.get(value, [])))]
+    for index, value in zip(released, slots, strict=True):
+        result[index] = value
     return result
 
 
