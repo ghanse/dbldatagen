@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 from decimal import Decimal
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +46,12 @@ print(json.dumps({n: materialize(n, sys.argv[1], 0).table_hashes for n in DATASE
 
 
 def _hashes_in_subprocess(tier: str, cache: Path, hash_seed: str) -> dict[str, dict[str, str]]:
-    env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PROFILER_BENCH_CACHE": str(cache)}
+    env = {
+        **os.environ,
+        "PYTHONHASHSEED": hash_seed,
+        "PROFILER_BENCH_CACHE": str(cache),
+        "PYTHONPATH": os.pathsep.join(sys.path),
+    }
     out = subprocess.run([sys.executable, "-c", _HASHES, tier], env=env, check=True, capture_output=True, text=True)
     result: dict[str, dict[str, str]] = json.loads(out.stdout)
     return result
@@ -121,6 +126,17 @@ def test_fingerprint_includes_library_versions(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(registry, "version", lambda package: "0.0.0" if package == "pyarrow" else "1")
     assert DATASETS["numeric"].fingerprint() != before
     assert set(registry.FINGERPRINT_PACKAGES) == {"numpy", "pandas", "pyarrow", "pyspark"}
+
+
+def _installed_version(package: str) -> str:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        if package != "pyspark":
+            raise
+        import pyspark  # noqa: PLC0415
+
+        return str(pyspark.__version__)
 
 
 def test_xs_s_m_fingerprints_match_base_commit() -> None:
