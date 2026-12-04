@@ -10,6 +10,7 @@ catalog popularity stay shared while fact rows are new.
 
 from __future__ import annotations
 
+import errno
 import json
 import shutil
 import tempfile
@@ -25,7 +26,6 @@ from profiler_bench.catalog.manifest import ForeignKey, Manifest, Table
 from profiler_bench.catalog.real import PARTS
 from profiler_bench.catalog.registry import DEFAULT_TIER, TIERS, generate
 from profiler_bench.catalog.store import (
-    META_FILE,
     Materialized,
     get,
     is_intact,
@@ -40,6 +40,10 @@ PARTS_VERSION = 3
 CEILING_SAMPLE_OFFSET = 1
 HOLDOUT_SAMPLE_OFFSET = 2
 SPLIT_REPORT = "split_report.json"
+# Written last into the staging dir before rename so readers never trust a half-published cache entry.
+# Concurrent writers on Volume/DBFS-like FS hit ENOTEMPTY/EEXIST on rename; first complete winner wins.
+COMPLETE_MARKER = "COMPLETE"
+_RENAME_EXISTS_ERRNOS = frozenset({errno.EEXIST, errno.ENOTEMPTY})
 
 
 @dataclass(frozen=True)
@@ -103,7 +107,7 @@ def materialize_part(
         raise KeyError(f"unknown tier {tier!r} or part {part!r}; expected {sorted(TIERS)} and {list(PARTS)}")
     sample = seed if sample_seed is None else sample_seed
     target = part_dir(name, tier, part, seed, sample, root)
-    if (target / META_FILE).exists():
+    if _is_published(target):
         if is_intact(target, check_hash):
             return read_instance(target)
         shutil.rmtree(target)
@@ -211,6 +215,8 @@ def _materialize_all(name: str, tier: str, seed: int, sample_seed: int, root: Pa
     (base / SPLIT_REPORT).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for part_name, part_tables in parts.items():
         target = part_dir(name, tier, part_name, seed, sample_seed, root)
+        if _is_published(target):
+            continue
         shutil.rmtree(target, ignore_errors=True)
         part_manifest = manifest.model_copy(
             update={"tables": tuple(_with_rows(spec, part_tables[spec.name]) for spec in manifest.tables)}
@@ -291,8 +297,15 @@ def _with_rows(spec: Table, table: pa.Table) -> Table:
     return spec.model_copy(update={"row_count": table.num_rows, "files": max(1, min(spec.files, table.num_rows))})
 
 
+def _is_published(path: Path) -> bool:
+    """Returns whether `path` is a fully published privacy-part cache directory."""
+    return (path / COMPLETE_MARKER).is_file()
+
+
 def _write(target: Path, tables: Mapping[str, pa.Table], truth: Manifest, sample_seed: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    if _is_published(target):
+        return
     staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=".tmp-"))
     try:
         write_instance(
@@ -306,7 +319,16 @@ def _write(target: Path, tables: Mapping[str, pa.Table], truth: Manifest, sample
                 "ceiling_sample_offset": CEILING_SAMPLE_OFFSET,
             },
         )
-        staging.rename(target)
+        # Marker last in staging so a published dir is never readable as complete mid-write.
+        (staging / COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+        try:
+            staging.rename(target)
+        except OSError as exc:
+            # Volume/DBFS-like FS: renaming onto a non-empty dir fails; first complete writer wins.
+            if exc.errno in _RENAME_EXISTS_ERRNOS and _is_published(target):
+                shutil.rmtree(staging, ignore_errors=True)
+                return
+            raise
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
