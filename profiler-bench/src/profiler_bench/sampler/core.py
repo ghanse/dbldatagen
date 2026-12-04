@@ -359,9 +359,11 @@ def _ordered_values(
     report.add(path, "used", "numeric.top_values")
 
     remaining = count - len(atoms)
-    remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
     atom_set = set(atoms)
-    residual = _ordered_residual(column, remaining, rng, report, path, remaining_uniforms, top_values)
+    # Build the complete empirical inverse CDF, then assign its ordered values
+    # by copula-uniform rank. This keeps exact atom counts without disconnecting
+    # atom rows from the dependence model.
+    residual = _ordered_residual(column, remaining, rng, report, path, None, top_values)
     if len(residual) < remaining:
         atom_counts = _largest_remainder_counts(top_values, count)
         atoms = [
@@ -379,8 +381,11 @@ def _ordered_values(
             pool = [unique[index] for index in positions]
             residual = [*pool, *[pool[int(index)] for index in rng.integers(0, len(pool), len(residual) - target)]]
         report.add(path, "used", "distinct_count")
-    result = [*atoms, *residual]
-    rng.shuffle(result)
+    ordered = sorted([*atoms, *residual])
+    assignment_uniforms = rng.random(count) if uniforms is None else uniforms
+    result = ordered.copy()
+    for index, value in zip(np.argsort(assignment_uniforms, kind="stable"), ordered, strict=True):
+        result[int(index)] = value
     return result
 
 
