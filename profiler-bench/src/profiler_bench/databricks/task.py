@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import gc
 import hashlib
 import importlib
@@ -28,6 +29,7 @@ import pyarrow.parquet as pq
 
 
 TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
+EXECUTOR_ARTIFACT_ROOT = Path("/local_disk0/profiler-bench-executor-artifacts")
 INSTALLED_ROLE_ENV = "PROFILER_BENCH_INSTALLED_ROLE"
 INSTALLED_PROFILER_SHA_ENV = "PROFILER_BENCH_INSTALLED_PROFILER_SHA256"
 
@@ -98,6 +100,59 @@ def _verify_wheel_hashes(
     mismatches = {path: (expected[path], digest) for path, digest in actual.items() if digest != expected[path]}
     if mismatches:
         raise RuntimeError(f"wheel SHA-256 mismatch: {mismatches}")
+
+
+def _ship_task_wheels(spark: Any, profiler_wheel: str, harness_wheel: str) -> None:
+    """Add verified task wheels as content-addressed executor pyfiles and verify their package hashes."""
+    from profiler_bench.databricks.executor_wheels import package_hash, verify_executor_imports
+
+    if not os.environ.get(TASK_SITE_ENV):
+        raise RuntimeError("task package target was not activated")
+    EXECUTOR_ARTIFACT_ROOT.mkdir(parents=True, exist_ok=True)
+    wheels = {
+        "dbldatagen_profiler": profiler_wheel,
+        "profiler_bench": harness_wheel,
+    }
+    expected: dict[str, str] = {}
+    artifacts: list[str] = []
+    for module_name, wheel in wheels.items():
+        wheel_hash = _sha256(wheel)
+        artifact_path = EXECUTOR_ARTIFACT_ROOT / f"{module_name}-{wheel_hash}.zip"
+        if not artifact_path.is_file():
+            handle, staged = tempfile.mkstemp(dir=EXECUTOR_ARTIFACT_ROOT, suffix=".partial")
+            os.close(handle)
+            shutil.copyfile(wheel, staged)
+            os.replace(staged, artifact_path)
+        if _sha256(str(artifact_path)) != wheel_hash:
+            raise RuntimeError(f"executor artifact does not match its wheel: {artifact_path}")
+        expected[module_name] = package_hash(artifact_path, module_name)
+        artifacts.append(str(artifact_path))
+    try:
+        context = spark.sparkContext
+    except Exception:
+        spark.addArtifacts(*artifacts, pyfile=True)
+    else:
+        for artifact_path_text in artifacts:
+            context.addPyFile(artifact_path_text)
+    schema = "module string, expected_hash string, actual_hash string, archive string"
+    verify = functools.partial(verify_executor_imports, expected=expected)
+    rows = spark.range(1).mapInPandas(verify, schema=schema).collect()
+    received = {row["module"]: row for row in rows}
+    if set(received) != set(expected):
+        raise RuntimeError(f"executor wheel verification returned wrong modules: {sorted(received)}")
+    mismatches = {
+        module_name: (expected_hash, received[module_name]["actual_hash"])
+        for module_name, expected_hash in expected.items()
+        if received[module_name]["actual_hash"] != expected_hash
+    }
+    if mismatches:
+        raise RuntimeError(f"executor package hash mismatch: {mismatches}")
+    for module_name in sorted(expected):
+        print(
+            f"phase=executor-wheel-verified module={module_name} "
+            f"package_hash={expected[module_name]} archive={received[module_name]['archive']}",
+            flush=True,
+        )
 
 
 def speed_order(experiment_id: str) -> list[str]:
@@ -782,6 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     _verify_wheel_hashes(profiler_wheel, profiler_wheel_sha256, args.harness_wheel, args.harness_wheel_sha256)
     _verify_task_wheels(profiler_wheel, args.harness_wheel)
     spark = _spark()
+    _ship_task_wheels(spark, profiler_wheel, args.harness_wheel)
     from profiler_bench.databricks.environment import configure_session
 
     configure_session(spark)

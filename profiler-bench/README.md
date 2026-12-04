@@ -458,7 +458,12 @@ uses that lane's cluster, so baseline and candidate measurements share hardware 
 different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on
 one lane; baseline and candidate cells may overlap. After fidelity finishes,
 baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
-Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
+Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Python
+UDFs run on executors, so each task also ships its verified wheels there as content-addressed pyfile archives in
+`/local_disk0/profiler-bench-executor-artifacts`
+(`SparkContext.addPyFile` on classic clusters, `addArtifacts(..., pyfile=True)` on Spark Connect) without installing
+anything cluster-wide. A one-row executor probe re-imports both packages and fails the task unless each package's
+hash matches the verified wheel; the driver logs `phase=executor-wheel-verified` per package. Each
 cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
 task boundaries, then scores one fidelity seed on the cluster's active Spark session.
 Session timezone, ANSI mode, and Arrow are
