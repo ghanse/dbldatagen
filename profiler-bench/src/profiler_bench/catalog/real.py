@@ -45,12 +45,12 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import pyarrow as pa
@@ -85,6 +85,31 @@ _NULL = "\0"
 _SEPARATOR = "\x1f"
 REAL_CACHE_ENV = "PROFILER_BENCH_REAL_CACHE"
 PARTS = ("profiled", "holdout", "ceiling")
+
+
+class SplitTable(Protocol):
+    """Table metadata needed by `split`: a name and optional primary key."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def primary_key(self) -> Sequence[str]: ...
+
+
+class SplitDataset(Protocol):
+    """Dataset metadata needed by `split`: tables, foreign keys, and optional root entities."""
+
+    @property
+    def tables(self) -> Sequence[SplitTable]: ...
+
+    @property
+    def foreign_keys(self) -> Sequence[ForeignKey]: ...
+
+    @property
+    def split_roots(self) -> Sequence[str]: ...
+
+
 SPLIT: dict[str, Any] = {
     "version": 2,
     "parts": list(PARTS),
@@ -378,17 +403,17 @@ def load_part(
     }
 
 
-def split(dataset: RealDataset, tables: Mapping[str, pa.Table]) -> dict[str, dict[str, pa.Table]]:
+def split(dataset: SplitDataset, tables: Mapping[str, pa.Table]) -> dict[str, dict[str, pa.Table]]:
     """Returns the benchmark parts of `tables` by part name, each closed under the declared foreign keys.
 
     Args:
-        dataset: Real dataset the tables belong to.
+        dataset: Dataset metadata (real or catalog) the tables belong to.
         tables: Full tables by name.
     """
     return _parts(tables, _assign(dataset, tables)[1])
 
 
-def split_report(dataset: RealDataset, tables: Mapping[str, pa.Table]) -> dict[str, dict[str, dict[str, Any]]]:
+def split_report(dataset: SplitDataset, tables: Mapping[str, pa.Table]) -> dict[str, dict[str, dict[str, Any]]]:
     """Returns, by table and part, the rows, their share of the export, and how many are copies homed elsewhere."""
     return _report(*_assign(dataset, tables))
 
@@ -397,7 +422,7 @@ SPLIT_REPORT = "split_report.json"
 
 
 def _assign(
-    dataset: RealDataset, tables: Mapping[str, pa.Table]
+    dataset: SplitDataset, tables: Mapping[str, pa.Table]
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Returns each row's home part index and each table's membership mask of shape (parts, rows)."""
     specs = {t.name: t for t in dataset.tables}
@@ -436,7 +461,7 @@ def _assign(
     return home, members
 
 
-def _fks(dataset: RealDataset, child: str) -> list[ForeignKey]:
+def _fks(dataset: SplitDataset, child: str) -> list[ForeignKey]:
     return [fk for fk in dataset.foreign_keys if fk.child_table == child]
 
 
@@ -503,7 +528,7 @@ def subset(dataset: RealDataset, tables: Mapping[str, pa.Table], cap: int) -> di
     return {name: kept[name] for name in specs}
 
 
-def _key_text(table: pa.Table, columns: tuple[str, ...] | list[str]) -> pa.ChunkedArray:
+def _key_text(table: pa.Table, columns: Sequence[str]) -> pa.ChunkedArray:
     text = [pc.fill_null(pc.cast(table.column(c), pa.string()), _NULL) for c in columns]
     return text[0] if len(text) == 1 else pc.binary_join_element_wise(*text, _SEPARATOR)
 

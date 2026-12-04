@@ -70,6 +70,20 @@ def build_summary(
             values = [float(row[name]) for row in rows if row.get(name) is not None]
             if values:
                 fidelity[f"{role}/{dataset}"][f"{name}_mean"] = sum(values) / len(values)
+        attacks = _attack_summary(rows)
+        if attacks:
+            fidelity[f"{role}/{dataset}"]["privacy_attacks"] = attacks
+            failed = any(a["failed"] for a in attacks.values())
+            unmeasured = any(a["unmeasured"] for a in attacks.values())
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_status"] = (
+                "fail" if failed else "unmeasured" if unmeasured else "pass"
+            )
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_unmeasured_count"] = sum(
+                int(row.get("privacy_attacks_unmeasured_count") or 0) for row in rows
+            )
+            by_table = _merge_attack_table_status(rows)
+            if by_table:
+                fidelity[f"{role}/{dataset}"]["privacy_attacks_by_table"] = by_table
 
     summary: dict[str, Any] = {
         "experiment_id": run.get("experiment_id"),
@@ -85,6 +99,53 @@ def build_summary(
         record.get("subset") is not None for record in fidelity_records
     ):
         summary["input_fractions"] = _input_fraction_summary(fidelity_records)
+    return summary
+
+
+def _merge_attack_table_status(rows: list[dict[str, Any]]) -> dict[str, str]:
+    """Merges per-seed `privacy_attacks_by_table` maps; `fail` beats `unmeasured` beats `pass`."""
+    by_table: dict[str, str] = {}
+    for row in rows:
+        for table, status in (row.get("privacy_attacks_by_table") or {}).items():
+            prior = by_table.get(table)
+            if prior == "fail" or status == "fail":
+                by_table[table] = "fail"
+            elif prior == "unmeasured" or status == "unmeasured":
+                by_table[table] = "unmeasured"
+            else:
+                by_table[table] = status
+    return by_table
+
+
+def _attack_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Returns, per simulated attack, over the seeds: how many measured, unmeasured, and failed, and the worst value
+    and CI low of the measured ones."""
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        for name, result in (row.get("privacy_attacks") or {}).items():
+            by_name[name].append(result)
+    summary: dict[str, Any] = {}
+    for name, results in sorted(by_name.items()):
+        measured = [r for r in results if r.get("measured")]
+        entry: dict[str, Any] = {
+            "n": len(results),
+            "measured": len(measured),
+            "unmeasured": len(results) - len(measured),
+            "failed": sum(1 for r in measured if not r.get("passed")),
+            "max_value": max((float(r["value"]) for r in measured), default=None),
+            "max_ci_low": max((float(r["ci_low"]) for r in measured if r.get("ci_low") is not None), default=None),
+        }
+        if any("reference_auc" in r for r in measured):
+            entry["max_reference_auc"] = max(
+                (float(r["reference_auc"]) for r in measured if r.get("reference_auc") is not None), default=None
+            )
+            entry["max_excess"] = max(
+                (float(r["excess"]) for r in measured if r.get("excess") is not None), default=None
+            )
+            entry["max_excess_ci_low"] = max(
+                (float(r["excess_ci_low"]) for r in measured if r.get("excess_ci_low") is not None), default=None
+            )
+        summary[name] = entry
     return summary
 
 

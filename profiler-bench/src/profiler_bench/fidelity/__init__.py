@@ -2,9 +2,9 @@
 
 `score_reconstruction` compares synthetic tables with the real ones, `score_structure` compares a profile with the
 dataset's ground-truth manifest, and `score_privacy` checks that neither the profile nor the synthetic data gives away
-real rows or sensitive values. `ceiling` scores two catalog seeds against each other: the best achievable
-reconstruction score. Every score is in [0, 1], JSON-serializable, and stamped with the hash of the metrics
-configuration that produced it.
+real rows or sensitive values. `ceiling` scores the profiled privacy part against the ceiling stand-in of the same
+catalog sample: the best achievable reconstruction score. Every score is in [0, 1], JSON-serializable, and stamped
+with the hash of the metrics configuration that produced it.
 """
 
 from profiler_bench.fidelity.config import MetricsConfig, load_config

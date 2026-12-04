@@ -1,7 +1,9 @@
 """Privacy guard: whether a profile or the synthetic data generated from it gives away real rows or sensitive values.
 
-Data checks compare the synth with a real holdout: another row sample of the same dataset structure. The holdout
-never reached the profiler, so the rate at which it matches the real data is the rate expected by chance.
+Data checks compare the synth with a real holdout the profiler never saw (catalog privacy holdout: an additional
+sample that reuses sequence-keyed dimension catalogs and aligned FK usage ranks from the profiled rows, or a
+real-dataset holdout part). The holdout never reached the profiler, so the rate at which it matches the real data is
+the rate expected by chance.
 Every check is pass/fail against a threshold of the metrics configuration; values themselves are never reported.
 
 Real datasets (no planted truth) pass a `holdout` of rows absent from `real` (see `independent_rows`), a `chance`
@@ -26,6 +28,14 @@ still run on those tables.
 
 The profile scans skip only canonical structural strings verified against the real schema and the model (see
 `_structural_paths`); a sensitive value found in the profile counts once per profile string that holds it.
+
+Every non-calendar table also runs the simulated attacks of `attacks` (checks `<table>.attack.*`) on the same bounded
+`privacy_rows` samples as the distance to closest record, with keys left out: real as train, the holdout as control.
+The manifest gives the attacker's knowledge: quasi-identifier sets are the linkability views and up to
+`privacy_attacks.max_secrets` secret, direct-identifier, then free-text columns are the inference targets; a table
+without them reports those attacks unmeasured. A `reference` sample (by default the catalog ceiling stand-in) is the
+null synthesizer for membership inference: the synth is judged by its excess AUC over that reference (paired
+bootstrap); the absolute AUC bound applies only while the reference is at chance.
 """
 
 from __future__ import annotations
@@ -96,16 +106,11 @@ from dbldatagen_profiler.model import (
 )
 from dbldatagen_profiler.model.profile import _DATE, _DECIMAL_RE, _TIME
 from profiler_bench.catalog.manifest import Manifest, Table
-from profiler_bench.fidelity import regex, stats
+from profiler_bench.fidelity import attacks, regex, stats
 from profiler_bench.fidelity.config import MetricsConfig, load_config
 from profiler_bench.fidelity.frames import ROW_FRAME, bounded, collect, identifier, leaf_kind, require_utc
 from profiler_bench.fidelity.scores import GuardCheck, PrivacyScore
-from profiler_bench.fidelity.truth import (
-    VALUE_LEAK_CATEGORIES,
-    load_instance,
-    quasi_identifier_sets,
-    sensitive_columns,
-)
+from profiler_bench.fidelity.truth import VALUE_LEAK_CATEGORIES, quasi_identifier_sets, sensitive_columns
 
 
 def score_privacy(
@@ -120,6 +125,7 @@ def score_privacy(
     config: MetricsConfig | None = None,
     chance: Mapping[str, DataFrame] | None = None,
     min_independent_rows: int | None = None,
+    reference: Mapping[str, DataFrame] | None = None,
 ) -> PrivacyScore:
     """Runs the privacy guard on a profile and the synthetic data generated from it.
 
@@ -128,16 +134,21 @@ def score_privacy(
         synth: Synthetic DataFrames by table name.
         profile: Profile of the real data.
         manifest: Ground-truth manifest of the real data.
-        holdout: Real holdout DataFrames; defaults to the catalog dataset at the manifest's structure seed and sample
-            seed `sample_seed + sampling.holdout_sample_offset`.
-        sample_seed: Catalog sample seed of `real`, used to pick the holdout; defaults to the structure seed, which is
-            the catalog's default sample seed.
+        holdout: Real holdout DataFrames; defaults to the catalog privacy `holdout` part (additional sample that
+            reuses sequence-keyed catalogs and aligned usage ranks from `real`; see
+            `profiler_bench.catalog.privacy_parts`), with rows that
+            also appear in `real` dropped.
+        sample_seed: Catalog sample seed of `real`, used to pick the privacy parts; defaults to the structure seed.
         seed: Seed of the distance-to-closest-record samples.
         config: Metrics configuration; defaults to the packaged one.
         chance: Rows at the chance level of copying for tables with no non-key columns in the real-dataset mode,
             e.g. `real` with each column shuffled (`shuffled_columns`); None uses `holdout`.
         min_independent_rows: Turns on the real-dataset mode (membership copy checks, see the module docstring); a
             table whose baseline has fewer rows makes those checks unmeasured instead of passed or failed.
+        reference: Real rows independent of `real` and `holdout`, the null synthesizer for membership inference (see
+            `attacks`); with `holdout` None, defaults to the catalog privacy `ceiling` part (additional sample with
+            shared catalogs and aligned usage ranks), with rows that also appear in `real` dropped. None skips the
+            reference and uses only the absolute AUC rule.
 
     Raises:
         ValueError: If the Spark session time zone is not UTC.
@@ -146,14 +157,17 @@ def score_privacy(
     require_utc(list(real.values()))
     session = next(iter(real.values())).sparkSession
     if holdout is None:
-        holdout = load_instance(
-            manifest.dataset,
-            manifest.tier,
-            structure_seed=manifest.structure_seed,
-            sample_seed=(manifest.structure_seed if sample_seed is None else sample_seed)
-            + config.sampling.holdout_sample_offset,
-            spark=session,
+        from profiler_bench.catalog.privacy_parts import load_part  # noqa: PLC0415
+
+        base = manifest.structure_seed if sample_seed is None else sample_seed
+        holdout_raw = load_part(
+            manifest.dataset, manifest.tier, "holdout", session, seed=manifest.structure_seed, sample_seed=base
         )
+        reference_raw = load_part(
+            manifest.dataset, manifest.tier, "ceiling", session, seed=manifest.structure_seed, sample_seed=base
+        )
+        holdout = {name: independent_rows(frame, real[name]) for name, frame in holdout_raw.items()}
+        reference = {name: independent_rows(frame, real[name]) for name, frame in reference_raw.items()}
     limits = config.privacy
     checks: list[GuardCheck] = []
     skipped_calendar_tables = [
@@ -179,6 +193,7 @@ def score_privacy(
             chance=None if chance is None else chance[table.name],
             min_rows=min_independent_rows,
             skip_row_copy=table.privacy_role == "calendar",
+            reference=None if reference is None else reference.get(table.name),
         )
     sensitive = {
         (table.name, path)
@@ -318,6 +333,7 @@ def _table_checks(
     chance: DataFrame | None = None,
     min_rows: int | None = None,
     skip_row_copy: bool = False,
+    reference: DataFrame | None = None,
 ) -> list[GuardCheck]:
     limits = config.privacy
     holdout_short = _short(holdout, min_rows)
@@ -343,8 +359,10 @@ def _table_checks(
             # columns do not collapse the bounded sample to distinct value tuples.
             if holdout_short is not None:
                 checks.append(_too_few_rows(f"{truth.name}.dcr_ratio", limits.min_dcr_ratio, holdout_short))
+                checks.append(_too_few_rows(f"{truth.name}.attack", config.privacy_attacks.max_risk, holdout_short))
             else:
                 checks.append(_dcr(truth, real, synth, holdout, seed, config, shared=shared))
+                checks += _attack_checks(truth, real, synth, holdout, keys, shared, seed, config, reference)
     for path, category in sensitive_columns(truth).items():
         if category not in VALUE_LEAK_CATEGORIES:
             continue
@@ -679,6 +697,47 @@ def _dcr(
             "synth_zero_share": float((synth_distances == 0).mean()),
             "holdout_zero_share": float((holdout_distances == 0).mean()),
         },
+    )
+
+
+SECRET_PRIORITY = ("secret", "direct_identifier", "free_text")
+
+
+def _attack_checks(
+    truth: Table,
+    real: DataFrame,
+    synth: DataFrame,
+    holdout: DataFrame,
+    keys: set[str],
+    shared: Sequence[str],
+    seed: int,
+    config: MetricsConfig,
+    reference: DataFrame | None = None,
+) -> list[GuardCheck]:
+    """Returns the simulated attack checks of one table on bounded samples of its non-key row-level leaves."""
+    cap = config.sampling.privacy_rows
+    leaves, frames = collect(real, truth, real.count(), cap, seed)
+    train = frames[ROW_FRAME]
+    synth_frame = collect(synth, truth, synth.count(), cap, seed)[1][ROW_FRAME]
+    control = collect(holdout, truth, holdout.count(), cap, seed)[1][ROW_FRAME]
+    null = None if reference is None else collect(reference, truth, reference.count(), cap, seed)[1][ROW_FRAME]
+    kinds = {
+        leaf.path: _encoder_kind(leaf_kind(leaf, train[leaf.path], config.marginal.categorical_max_distinct))
+        for leaf in leaves
+        if leaf.frame == ROW_FRAME
+        and leaf.root in shared
+        and leaf.root not in keys
+        and leaf.path in synth_frame.columns
+        and leaf.path in control.columns
+        and (null is None or leaf.path in null.columns)
+    }
+    kinds = {path: "numeric" if kind == "numeric" else "categorical" for path, kind in kinds.items()}
+    categories = sensitive_columns(truth)
+    sensitive = [path for path, category in categories.items() if category in VALUE_LEAK_CATEGORIES]
+    secrets = sorted(sensitive, key=lambda path: (SECRET_PRIORITY.index(categories[path]), path))
+    data = attacks.encode(train, synth_frame, control, kinds, null)
+    return attacks.attack_checks(
+        truth.name, data, quasi_identifier_sets(truth), secrets, sensitive, seed, config.privacy_attacks
     )
 
 

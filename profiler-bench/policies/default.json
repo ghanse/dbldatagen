@@ -1,5 +1,5 @@
 {
-  "version": "3.1.0",
+  "version": "3.2.0",
   "bootstrap": {
     "samples": 2000,
     "seed": 0,
@@ -57,7 +57,7 @@
   },
   "privacy": {
     "hard_guard": true,
-    "note": "Privacy cannot be disabled; every candidate dataset x seed must set privacy_passed=true."
+    "note": "Privacy cannot be disabled; every candidate dataset x seed must set privacy_passed=true. From metrics config 2.7.0 privacy_passed includes the simulated attacks (privacy_attacks), soft-gated in phase 1: a risk above 0.05 with CI low above 0, or a membership AUC exceeding the independent stand-in by a paired CI low above 0.05 (and, while the stand-in is at chance, a membership AUC CI low above 0.55). Catalog profiled rows are the ordinary tier sample; holdout/stand-in are additional samples that reuse sequence-keyed dimension catalogs and align child FK usage ranks to the profiled draw. Unmeasured attacks never flip privacy_passed, appear per table with a summary count, and yield the informational verdict reason privacy_attacks_unmeasured (never a pass of the attack gate)."
   },
   "not_measured": [
     "Spark executor / JVM heap and RSS (driver process RSS only)",

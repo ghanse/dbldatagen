@@ -65,7 +65,6 @@ from profiler_bench.fidelity.scores import (
     mean,
     weighted,
 )
-from profiler_bench.fidelity.truth import load_instance, manifest_of
 from profiler_bench.runner.phase_timing import timed
 
 
@@ -133,26 +132,34 @@ def ceiling(
     seed: int = 0,
     config: MetricsConfig | None = None,
 ) -> ReconstructionScore:
-    """Scores two row samples of one dataset structure against each other: the best reconstruction score achievable.
+    """Scores the ordinary profiled catalog sample against the ceiling privacy stand-in.
 
-    The stand-in synthetic data shares the structure seed (parameters and vocabularies) and uses sample seed
-    `sample_seed + sampling.ceiling_sample_offset`.
+    The profiled side is `store.materialize` / `generate` at the tier size. The stand-in is the ceiling privacy
+    part (additional sample with shared sequence catalogs and aligned usage ranks; see
+    `profiler_bench.catalog.privacy_parts`).
 
     Args:
         name: Dataset name.
         tier: Scale tier.
         spark: Spark session.
         structure_seed: Catalog structure seed of both sides.
-        sample_seed: Catalog sample seed of the real side.
+        sample_seed: Catalog sample seed of the profiled instance (and of the privacy parts).
         seed: Seed of the metric's sampling.
         config: Metrics configuration; defaults to the packaged one.
     """
+    from profiler_bench.catalog.privacy_parts import load_part  # noqa: PLC0415
+    from profiler_bench.catalog.store import materialize, spark_fs_path  # noqa: PLC0415
+
     config = config or load_config()
-    other = sample_seed + config.sampling.ceiling_sample_offset
-    real = load_instance(name, tier, structure_seed=structure_seed, sample_seed=sample_seed, spark=spark)
-    stand_in = load_instance(name, tier, structure_seed=structure_seed, sample_seed=other, spark=spark)
-    manifest = manifest_of(name, tier, structure_seed=structure_seed)
-    return score_reconstruction(real, stand_in, manifest, seed=seed, config=config)
+    instance = materialize(name, tier, structure_seed, sample_seed=sample_seed)
+    real = {
+        table.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+            spark_fs_path(instance.table_path(table.name))
+        )
+        for table in instance.manifest.tables
+    }
+    stand_in = load_part(name, tier, "ceiling", spark, seed=structure_seed, sample_seed=sample_seed)
+    return score_reconstruction(real, stand_in, instance.manifest, seed=seed, config=config)
 
 
 def _score_table(

@@ -50,23 +50,12 @@ class Sampling(_Model):
         discriminator_rows: Rows per side used by the discriminator, half to train and half to test.
         privacy_rows: Rows per side used for distance to closest record.
         pattern_samples: Strings generated per regex when testing pattern equivalence.
-        ceiling_sample_offset: Sample seed offset of the stand-in synthetic data of the ceiling.
-        holdout_sample_offset: Sample seed offset of the real holdout used as the privacy baseline; must differ from
-            `ceiling_sample_offset`.
     """
 
     max_rows: int = Field(gt=0)
     discriminator_rows: int = Field(gt=0)
     privacy_rows: int = Field(gt=0)
     pattern_samples: int = Field(gt=0)
-    ceiling_sample_offset: int = Field(gt=0)
-    holdout_sample_offset: int = Field(gt=0)
-
-    @model_validator(mode="after")
-    def _check_offsets(self) -> Sampling:
-        if self.ceiling_sample_offset == self.holdout_sample_offset:
-            raise ValueError("the ceiling and the privacy holdout need different sample seeds")
-        return self
 
 
 class Marginal(_Model):
@@ -168,6 +157,39 @@ class PrivacyThresholds(_Model):
     partial_copy_pairs: int = Field(gt=0)
 
 
+class AttackSettings(_Model):
+    """Settings and soft thresholds of the simulated privacy attacks (see `attacks`).
+
+    Attributes:
+        attacks: Attacks per side and attack: predicates for singling out, target rows for linkability and inference.
+        min_attacks: Fewest attacks for a measured risk; an attack with fewer (e.g. too few singling-out predicates
+            single out a synthetic row) is unmeasured.
+        query_tries: Batches of `attacks` candidate predicates drawn at most while collecting singling-out predicates.
+        multivariate_columns: Columns per multivariate singling-out predicate.
+        max_secrets: Most inference targets per table.
+        numeric_tolerance: Largest relative error of a successful numeric inference guess.
+        bootstrap_samples: Bootstrap resamples of every confidence interval.
+        confidence: Level of every confidence interval.
+        max_risk: An attack fails when its risk exceeds this and the lower bound of its interval is above zero.
+        max_membership_auc: Membership inference fails when the lower bound of its AUC interval exceeds this, while the
+            reference AUC is at chance (within 0.5 +/- this - 0.5).
+        max_membership_auc_excess: Membership inference fails when the lower bound of the paired interval of the
+            synth AUC minus the reference AUC exceeds this.
+    """
+
+    attacks: int = Field(gt=0)
+    min_attacks: int = Field(gt=0)
+    query_tries: int = Field(gt=0)
+    multivariate_columns: int = Field(gt=1)
+    max_secrets: int = Field(gt=0)
+    numeric_tolerance: float = Field(ge=0.0)
+    bootstrap_samples: int = Field(gt=0)
+    confidence: float = Field(gt=0.0, lt=1.0)
+    max_risk: float = Field(ge=0.0, le=1.0)
+    max_membership_auc: float = Field(ge=0.5, le=1.0)
+    max_membership_auc_excess: float = Field(ge=0.0, le=0.5)
+
+
 class MetricsConfig(_Model):
     """Configuration of every fidelity metric.
 
@@ -181,6 +203,7 @@ class MetricsConfig(_Model):
         structure_weights: Weight of each structure category in a table score.
         structure_tolerances: Tolerances of structure recovery.
         privacy: Privacy guard thresholds.
+        privacy_attacks: Simulated privacy attack settings.
     """
 
     version: str
@@ -192,6 +215,7 @@ class MetricsConfig(_Model):
     structure_weights: dict[str, float]
     structure_tolerances: StructureTolerances
     privacy: PrivacyThresholds
+    privacy_attacks: AttackSettings
 
     @model_validator(mode="after")
     def _check_weights(self) -> MetricsConfig:

@@ -162,14 +162,17 @@ def test_too_few_independent_rows_are_unmeasured_not_failed(
     assert (score.status, score.passed) == ("unmeasured", False)
 
 
-def test_the_synthetic_suite_status_is_pass_or_fail(
-    spark: SparkSession, real: dict[str, DataFrame], profile: Profile, manifest: Manifest
-) -> None:
+def test_the_synthetic_suite_status_is_pass_or_fail(spark: SparkSession) -> None:
+    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+
+    real = load_part("retail", "xs", "profiled", spark, seed=0, sample_seed=0)
+    manifest = materialize_part("retail", "xs", "profiled", seed=0, sample_seed=0).manifest
+    profile = profile_tables(real, detect_pii=False)
     independent = score_privacy(real, load("retail", "xs", 0, spark, sample_seed=3), profile, manifest)
     copied = score_privacy(real, real, profile, manifest)
     assert (independent.status, independent.passed) == ("pass", True)
     assert (copied.status, copied.passed) == ("fail", False)
-    assert all(c.measured for c in [*independent.checks, *copied.checks])
+    assert all(c.measured for c in [*independent.checks, *copied.checks] if ".attack" not in c.name)
 
 
 def _shuffled(real: dict[str, DataFrame], seed: int = 0) -> dict[str, DataFrame]:

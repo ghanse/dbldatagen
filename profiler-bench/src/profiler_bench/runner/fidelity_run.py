@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from profiler_bench.runner.measure import rotate_order
-from profiler_bench.runner.scorer import FidelityScores, Scorer
+from profiler_bench.runner.scorer import FidelityScores, Scorer, attack_status
 
 
 def paired_seeds(k: int, *, start: int = 0) -> list[int]:
@@ -116,6 +116,10 @@ def score_one_seed(
             **applicability,
             "privacy_passed": scores.privacy_passed,
             "privacy_unmeasured": scores.privacy_unmeasured,
+            "privacy_attacks": scores.privacy_attacks,
+            "privacy_attacks_status": attack_status(scores.privacy_attacks),
+            "privacy_attacks_by_table": scores.privacy_attacks_by_table,
+            "privacy_attacks_unmeasured_count": scores.privacy_attacks_unmeasured_count,
             "ceiling": scores.ceiling,
             "relative_reconstruction": scores.relative_reconstruction,
             "discriminator_gap": scores.discriminator_gap,

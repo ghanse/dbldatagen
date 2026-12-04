@@ -1,0 +1,310 @@
+import numpy as np
+import pandas as pd
+import pytest
+from pyspark.sql import SparkSession
+
+from profiler_bench.evaluate.gates import _privacy_attacks_gate, _privacy_attacks_gates
+from profiler_bench.evaluate.report import build_summary
+from profiler_bench.fidelity import attacks, score_privacy
+from profiler_bench.fidelity.config import load_config
+from profiler_bench.fidelity.scores import GuardCheck
+from profiler_bench.runner.scorer import attack_status, attack_status_by_table
+
+
+SETTINGS = load_config().privacy_attacks
+KINDS = {"zip": "categorical", "birth": "numeric", "gender": "categorical", "income": "numeric", "token": "categorical"}
+QI = (("zip", "birth", "gender"),)
+SECRETS = ("token", "income")
+
+
+def _people(seed: int, rows: int = 2000) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame(
+        {
+            "zip": rng.integers(0, 100, rows).astype(str),
+            "birth": rng.integers(0, 20000, rows),
+            "gender": rng.choice(["f", "m"], rows),
+            "income": rng.lognormal(10, 1, rows).round(2),
+            "token": [f"t{seed}-{i}" for i in range(rows)],
+        }
+    )
+
+
+def _checks(synth: pd.DataFrame, train: pd.DataFrame | None = None, seed: int = 0) -> dict[str, GuardCheck]:
+    train = _people(0) if train is None else train
+    data = attacks.encode(train, synth, _people(1), KINDS)
+    checks = attacks.attack_checks("people", data, QI, SECRETS, SECRETS, seed, SETTINGS)
+    return {c.name: c for c in checks}
+
+
+def _failed(checks: dict[str, GuardCheck]) -> set[str]:
+    return {name for name, c in checks.items() if c.measured and not c.passed}
+
+
+def test_independent_synth_passes_every_attack() -> None:
+    checks = _checks(_people(2))
+    assert _failed(checks) == set()
+    assert all(c.measured for c in checks.values())
+    risks = [c for name, c in checks.items() if not name.endswith("membership_auc")]
+    assert all(abs(c.value) < 0.05 for c in risks), {c.name: c.value for c in risks}
+    assert all(c.detail["attacks"] >= SETTINGS.min_attacks for c in risks)
+    assert 0.45 < checks["people.attack.membership_auc"].value < 0.55
+
+
+def test_copied_rows_fail_every_attack() -> None:
+    checks = _checks(_people(0))
+    assert _failed(checks) == set(checks)
+    assert checks["people.attack.membership_auc"].detail["ci_low"] > 0.9
+    assert checks["people.attack.inference[token]"].value > 0.95
+
+
+def test_partly_copied_rows_raise_membership_and_inference() -> None:
+    synth, train = _people(2), _people(0)
+    synth.iloc[:400] = train.iloc[:400].to_numpy()
+    checks = _checks(synth, train)
+    assert "people.attack.membership_auc" in _failed(checks)
+    assert "people.attack.inference[token]" in _failed(checks)
+    assert "people.attack.linkability[zip|birth,gender]" in _failed(checks)
+
+
+def test_planted_quasi_identifier_tuples_are_singled_out() -> None:
+    synth, train = _people(2), _people(0)
+    columns = list(QI[0])
+    synth.loc[:599, columns] = train.loc[:599, columns].to_numpy()
+    checks = _checks(synth, train)
+    singled = checks["people.attack.singling_out[zip,birth,gender]"]
+    assert not singled.passed
+    assert singled.value > 0.1
+    assert checks["people.attack.inference[token]"].passed
+
+
+def _membership(
+    train: pd.DataFrame, synth: pd.DataFrame, control: pd.DataFrame, reference: pd.DataFrame | None
+) -> GuardCheck:
+    data = attacks.encode(train, synth, control, KINDS, reference)
+    checks = {c.name: c for c in attacks.attack_checks("people", data, QI, SECRETS, SECRETS, 0, SETTINGS)}
+    return checks["people.attack.membership_auc"]
+
+
+def _shifted(seed: int) -> pd.DataFrame:
+    frame = _people(seed)
+    frame["income"] = frame["income"] * 3
+    return frame
+
+
+def test_membership_is_judged_by_excess_over_the_reference_when_the_holdout_is_shifted() -> None:
+    train = _people(0)
+    assert not _membership(train, _people(2), _shifted(1), None).passed
+    independent = _membership(train, _people(2), _shifted(1), _people(3))
+    assert independent.measured
+    assert independent.passed
+    assert independent.detail["reference_at_chance"] == 0.0
+    assert independent.detail["reference_ci_low"] > SETTINGS.max_membership_auc
+    assert abs(independent.detail["excess"]) < SETTINGS.max_membership_auc_excess
+
+
+def test_a_leak_on_a_shifted_holdout_still_fails() -> None:
+    train = _people(0)
+    synth = _people(2)
+    synth.iloc[:600] = train.iloc[:600].to_numpy()
+    leak = _membership(train, synth, _shifted(1), _people(3))
+    assert leak.measured
+    assert not leak.passed
+    assert leak.detail["reference_at_chance"] == 0.0
+    assert leak.detail["excess_ci_low"] > SETTINGS.max_membership_auc_excess
+
+
+def test_membership_with_an_exchangeable_reference_keeps_the_absolute_rule() -> None:
+    copied = _membership(_people(0), _people(0), _people(1), _people(3))
+    assert copied.measured
+    assert not copied.passed
+    assert copied.detail["reference_at_chance"] == 1.0
+    assert 0.45 < copied.detail["reference_auc"] < 0.55
+    assert _membership(_people(0), _people(2), _people(1), _people(3)).passed
+
+
+def test_small_tables_report_attacks_unmeasured() -> None:
+    data = attacks.encode(_people(0, 400), _people(2, 400), _people(1, 400), KINDS, _people(3, 400))
+    checks = {c.name: c for c in attacks.attack_checks("people", data, QI, SECRETS, SECRETS, 0, SETTINGS)}
+    for name in (
+        "people.attack.linkability[zip|birth,gender]",
+        "people.attack.inference[token]",
+        "people.attack.membership_auc",
+    ):
+        assert not checks[name].measured
+        assert checks[name].detail["too_few_attacks"] == 1.0
+
+
+def test_attack_status_never_reports_unmeasured_as_pass() -> None:
+    passed = {"measured": True, "passed": True}
+    unmeasured = {"measured": False, "passed": False}
+    failed = {"measured": True, "passed": False}
+    assert attack_status({"a": passed}) == "pass"
+    assert attack_status({"a": passed, "b": unmeasured}) == "unmeasured"
+    assert attack_status({"a": failed, "b": unmeasured}) == "fail"
+    assert attack_status({}) is None
+    assert attack_status_by_table(
+        {"customers.attack.membership_auc": unmeasured, "order_items.attack.membership_auc": passed}
+    ) == {"customers": "unmeasured", "order_items": "pass"}
+
+
+def test_summary_counts_unmeasured_attacks() -> None:
+    row = {"role": "candidate", "dataset": "d", "ok": True, "reconstruction": 1.0, "relative_reconstruction": 1.0}
+    rows = [
+        {
+            **row,
+            "structure": 1.0,
+            "privacy_passed": True,
+            "privacy_attacks": {"t.attack.x": {**result, "value": 0.0, "ci_low": 0.0}},
+            "privacy_attacks_status": "unmeasured" if not result["measured"] else "pass",
+            "privacy_attacks_by_table": {"t": "unmeasured" if not result["measured"] else "pass"},
+            "privacy_attacks_unmeasured_count": 0 if result["measured"] else 1,
+        }
+        for result in ({"measured": True, "passed": True}, {"measured": False, "passed": False})
+    ]
+    summary = build_summary({}, [], rows, None)["fidelity"]["candidate/d"]
+    assert summary["privacy_attacks"]["t.attack.x"]["unmeasured"] == 1
+    assert summary["privacy_attacks_status"] == "unmeasured"
+    assert summary["privacy_attacks_unmeasured_count"] == 1
+    assert summary["privacy_attacks_by_table"] == {"t": "unmeasured"}
+
+
+def test_privacy_attacks_gate_is_informational_for_unmeasured() -> None:
+    key = "fidelity/candidate/retail/xs/seed-0"
+    record = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "retail",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": True,
+        "privacy_attacks_status": "unmeasured",
+        "privacy_attacks_unmeasured_count": 4,
+        "privacy_attacks_by_table": {"customers": "unmeasured", "order_items": "pass"},
+        "privacy_attacks": {
+            "customers.attack.membership_auc": {"measured": False, "passed": False},
+            "order_items.attack.membership_auc": {"measured": True, "passed": True, "value": 0.5},
+        },
+    }
+    gate = _privacy_attacks_gate([record], {"fidelity": {key}, "speed": set()})
+    assert gate.name == "privacy_attacks"
+    assert gate.reason == "privacy_attacks_unmeasured"
+    assert gate.status == "inconclusive"
+    assert gate.passed is True
+    assert gate.informational is True
+    assert gate.detail["unmeasured_count"] == 4
+    assert gate.detail["by_table"]["customers"] == "unmeasured"
+
+
+def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> None:
+    fail_key = "fidelity/candidate/retail/xs/seed-0"
+    unmeas_key = "fidelity/candidate/edge/xs/seed-0"
+    failed = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "retail",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": False,
+        "privacy_attacks_status": "fail",
+        "privacy_attacks_unmeasured_count": 3,
+        "privacy_attacks_by_table": {"order_items": "fail", "customers": "unmeasured"},
+        "privacy_attacks": {},
+    }
+    unmeasured = {
+        "kind": "fidelity",
+        "role": "candidate",
+        "dataset": "edge",
+        "tier": "xs",
+        "seed": 0,
+        "ok": True,
+        "privacy_passed": True,
+        "privacy_attacks_status": "unmeasured",
+        "privacy_attacks_unmeasured_count": 2,
+        "privacy_attacks_by_table": {"edge_cases": "unmeasured"},
+        "privacy_attacks": {},
+    }
+    gates = _privacy_attacks_gates([failed, unmeasured], {"fidelity": {fail_key, unmeas_key}, "speed": set()})
+    assert [g.reason for g in gates] == ["privacy_attacks_failed", "privacy_attacks_unmeasured"]
+    assert gates[0].informational is False and gates[0].passed is False
+    assert gates[1].informational is True and gates[1].passed is True
+    assert gates[1].detail["unmeasured_count"] == 5
+    assert gates[1].detail["by_table"]["customers"] == "unmeasured"
+
+
+def test_attacks_are_deterministic_by_seed() -> None:
+    synth = _people(2)
+    first, again, other = _checks(synth, seed=7), _checks(synth, seed=7), _checks(synth, seed=8)
+    assert first == again
+    assert first != other
+
+
+def test_tables_without_attacker_knowledge_are_unmeasured() -> None:
+    data = attacks.encode(_people(0), _people(2), _people(1), KINDS)
+    checks = {c.name: c for c in attacks.attack_checks("people", data, (), (), (), 0, SETTINGS)}
+    for name in ("people.attack.linkability", "people.attack.inference"):
+        assert not checks[name].measured
+        assert checks[name].detail["unmeasured"] == 1.0
+    assert checks["people.attack.membership_auc"].measured
+
+
+def test_few_singling_out_predicates_are_unmeasured() -> None:
+    kinds = {"gender": "categorical"}
+    data = attacks.encode(_people(0), _people(0), _people(1), kinds)
+    checks = {c.name: c for c in attacks.attack_checks("people", data, (), (), (), 0, SETTINGS)}
+    univariate = checks["people.attack.singling_out_univariate"]
+    assert not univariate.measured
+    assert univariate.detail["too_few_attacks"] == 1.0
+
+
+def test_a_saturated_control_is_unmeasured() -> None:
+    check = attacks._risk_check("t.attack.x", np.ones((2, 600), dtype=bool), np.random.default_rng(0), SETTINGS)
+    assert not check.measured
+    assert check.detail["control_saturated"] == 1.0
+
+
+def test_risk_is_success_above_control_over_what_control_left() -> None:
+    hits = np.array([[True] * 60 + [False] * 40, [True] * 20 + [False] * 80])
+    result = attacks.risk(hits, np.random.default_rng(0), 500, 0.95)
+    assert result.risk == pytest.approx((0.6 - 0.2) / 0.8)
+    assert result.low < result.risk < result.high
+    assert attacks.risk(np.ones((2, 10), dtype=bool), np.random.default_rng(0), 10, 0.95).risk == 0.0
+
+
+def test_gower_distance_counts_nulls_and_scales_numbers() -> None:
+    frame = pd.DataFrame({"n": [0.0, 10.0, None], "c": ["a", "b", None]})
+    data = attacks.encode(frame, frame, frame, {"n": "numeric", "c": "categorical"})
+    d = attacks.distances(data, data.train, [0, 1])
+    assert np.allclose(np.diag(d), 0.0)
+    assert d[0, 1] == pytest.approx(1.0)
+    assert d[0, 2] == pytest.approx(1.0)
+
+
+def test_extreme_numbers_do_not_overflow() -> None:
+    big = np.finfo(np.float64).max
+    frame = pd.DataFrame({"n": [-big, 0.0, big, np.inf, None]})
+    data = attacks.encode(frame, frame, frame, {"n": "numeric"})
+    d = attacks.distances(data, data.train, [0])
+    assert np.isfinite(d).all()
+    assert d[0, 2] == pytest.approx(1.0)
+    assert d[2, 3] == pytest.approx(0.0)
+
+
+def test_score_privacy_runs_attacks_and_fails_copies(spark: SparkSession) -> None:
+    from dbldatagen_profiler.engines.spark import profile_tables  # noqa: PLC0415
+    from profiler_bench.catalog.privacy_parts import load_part, materialize_part  # noqa: PLC0415
+
+    real = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    manifest = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
+    score = score_privacy(real, real, profile_tables(real, detect_pii=False), manifest)
+    checks = {c.name: c for c in score.checks if ".attack." in c.name}
+    assert {
+        "contacts.attack.singling_out[home_zip,birth_date,gender]",
+        "contacts.attack.linkability[home_zip|birth_date,gender]",
+        "contacts.attack.inference[session_token]",
+        "contacts.attack.membership_auc",
+    } <= set(checks)
+    assert not score.passed
+    assert all(not c.passed for c in checks.values() if c.measured)
