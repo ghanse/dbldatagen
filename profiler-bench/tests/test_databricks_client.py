@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -35,8 +36,41 @@ def test_start_quotes_comma_separated_parameter(monkeypatch: pytest.MonkeyPatch,
         return CompletedProcess(command, 0, stdout="Run URL: https://example.test/jobs/1/runs/42\n", stderr="")
 
     monkeypatch.setattr(client.subprocess, "run", run)
-    assert client.start(tmp_path, "benchmark", {"tier": "s", "seeds": "0,1,2,3,4"}) == 42
+    assert client.start(tmp_path, 2, "benchmark", {"tier": "s", "seeds": "0,1,2,3,4"}) == 42
     assert captured[captured.index("--params") + 1] == 'tier=s,"seeds=0,1,2,3,4"'
+    assert captured[captured.index("-t") + 1] == "lane-2"
+
+
+def test_deploy_targets_one_lane_with_its_own_source_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(client, "_run", lambda command, **_: commands.append(command))
+
+    client.deploy(tmp_path, 3, "smoke-1", {"harness_wheel": "/w.whl"})
+
+    assert [command[2] for command in commands] == ["validate", "deploy"]
+    for command in commands:
+        assert command[command.index("-t") + 1] == "lane-3"
+        assert "deploy_id=smoke-1" in command
+        assert "harness_wheel=/w.whl" in command
+
+
+def test_bundle_defines_isolated_target_per_lane() -> None:
+    root = Path(client.__file__).resolve().parents[3]
+    bundle = (root / "databricks.yml").read_text()
+    jobs = (root / "resources" / "jobs.yml").read_text()
+
+    for lane in range(1, client.DEFAULT_LANES + 1):
+        assert re.search(rf"^  {client.bundle_target(lane)}:", bundle, re.MULTILINE)
+    assert "root_path:" not in bundle
+    assert "file_path: ${workspace.root_path}/files/${var.deploy_id}" in bundle
+    assert re.findall(r"^    (\w+):$", jobs, re.MULTILINE) == ["profiler_lane", "benchmark", "tests", "tests_fast"]
+    assert re.findall(r"name: (\S+)$", jobs, re.MULTILINE) == [
+        "profiler-bench-${bundle.target}",
+        "dbldatagen-profiler-benchmark-${bundle.target}",
+        "dbldatagen-profiler-tests-${bundle.target}",
+        "dbldatagen-profiler-tests-fast-${bundle.target}",
+    ]
+    assert "/Workspace" not in jobs
 
 
 def test_existing_experiment_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,17 +141,16 @@ def test_busy_lanes_scopes_active_runs_to_lane_jobs(monkeypatch: pytest.MonkeyPa
             [
                 {
                     "job_id": 11,
-                    "settings": {"name": "dbldatagen-profiler-benchmark-lane-1-gh-workspace-001-lanes"},
+                    "settings": {"name": "dbldatagen-profiler-benchmark-lane-1"},
                 },
                 {
                     "job_id": 22,
-                    "settings": {
-                        "name": "[dev gregory_hansen] dbldatagen-profiler-tests-fast-lane-2-gh-workspace-001-lanes"
-                    },
+                    "settings": {"name": "[dev gregory_hansen] dbldatagen-profiler-tests-fast-lane-2"},
                 },
+                {"job_id": 33, "settings": {"name": "dbldatagen-profiler-tests-lane-3-gh-workspace-001-lanes"}},
                 {"job_id": 99, "settings": {"name": "unrelated-active-job"}},
             ],
-            [{"job_id": 22}, {"job_id": 99}],
+            [{"job_id": 22}, {"job_id": 33}, {"job_id": 99}],
         ]
     )
     monkeypatch.setattr(client, "_run", lambda *_args, **_kwargs: next(responses))
