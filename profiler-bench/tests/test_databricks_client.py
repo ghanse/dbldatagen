@@ -54,6 +54,29 @@ def test_deploy_targets_one_lane_with_its_own_source_directory(monkeypatch: pyte
         assert "harness_wheel=/w.whl" in command
 
 
+def test_wheel_paths_are_content_addressed(tmp_path: Path) -> None:
+    first, second, copy = tmp_path / "a" / "w-1.whl", tmp_path / "b" / "w-1.whl", tmp_path / "c" / "w-1.whl"
+    for path, content in ((first, b"one"), (second, b"two"), (copy, b"one")):
+        path.parent.mkdir()
+        path.write_bytes(content)
+
+    assert client.wheel_path(first) != client.wheel_path(second)
+    assert client.wheel_path(first) == client.wheel_path(copy)
+    assert client.wheel_path(first).endswith(f"/wheels/sha256/{client._sha256(first)}/w-1.whl")
+
+
+def test_upload_never_overwrites(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    wheel = tmp_path / "w-1.whl"
+    wheel.write_bytes(b"one")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(client, "_run", lambda command, **_: commands.append(command))
+
+    assert client._upload(wheel) == client.wheel_path(wheel)
+    assert [command[2] for command in commands] == ["mkdir", "cp"]
+    assert commands[1][4] == f"dbfs:{client.wheel_path(wheel)}"
+    assert all("--overwrite" not in command for command in commands)
+
+
 def test_bundle_defines_isolated_target_per_lane() -> None:
     root = Path(client.__file__).resolve().parents[3]
     bundle = (root / "databricks.yml").read_text()

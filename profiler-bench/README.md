@@ -505,8 +505,10 @@ Each lane is its own bundle target, `lane-1`, `lane-2`, or `lane-3`, with one cl
 `tests`, and `tests_fast` jobs (`max_concurrent_runs: 1`). A target has its own root
 (`~/.bundle/dbldatagen-profiler-bench/lane-N`) and deploy state, so deploying one lane never touches another
 lane's cluster, jobs, or files. Within a lane, each deploy syncs sources to `files/<deploy_id>`; the launcher
-uses the experiment id, so a redeploy never rewrites files an earlier run of that lane is still reading. Old
-`files/<deploy_id>` directories are not cleaned up automatically.
+uses the experiment id plus a random suffix, so a redeploy never rewrites files an earlier run of that lane is
+still reading. Wheels are uploaded once to content-addressed paths, `wheels/sha256/<sha256>/<name>.whl`, and never
+overwritten, so a run's wheels cannot change under it. Old `files/<deploy_id>` directories and wheels are not
+cleaned up automatically.
 
 Every task in a run uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
 different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on

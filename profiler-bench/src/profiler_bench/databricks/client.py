@@ -52,10 +52,16 @@ def build_wheels(worktree: Path, destination: Path) -> dict[str, Path]:
     return built
 
 
-def _upload(local: Path, remote: str) -> str:
-    parent = remote.rsplit("/", 1)[0]
-    _run([CLI, "fs", "mkdir", f"dbfs:{parent}", "--profile", PROFILE])
-    _run([CLI, "fs", "cp", str(local), f"dbfs:{remote}", "--overwrite", "--profile", PROFILE])
+def wheel_path(wheel: Path) -> str:
+    """Returns the immutable, content-addressed Volume path for a wheel."""
+    return f"{VOLUME_ROOT}/wheels/sha256/{_sha256(wheel)}/{wheel.name}"
+
+
+def _upload(local: Path) -> str:
+    """Uploads a wheel to its content-addressed path; the CLI skips, never replaces, an existing file."""
+    remote = wheel_path(local)
+    _run([CLI, "fs", "mkdir", f"dbfs:{remote.rsplit('/', 1)[0]}", "--profile", PROFILE])
+    _run([CLI, "fs", "cp", str(local), f"dbfs:{remote}", "--profile", PROFILE])
     return remote
 
 
@@ -252,17 +258,16 @@ def main() -> int:
         temporary_path = Path(temporary)
         baseline = build_wheels(args.baseline_worktree.resolve(), temporary_path / "baseline")
         candidate = build_wheels(args.candidate_worktree.resolve(), temporary_path / "candidate")
-        remote_root = f"{VOLUME_ROOT}/wheels/{args.experiment_id}"
-        baseline_profiler = _upload(baseline["profiler"], f"{remote_root}/baseline/{baseline['profiler'].name}")
-        candidate_profiler = _upload(candidate["profiler"], f"{remote_root}/candidate/{candidate['profiler'].name}")
-        harness = _upload(baseline["harness"], f"{remote_root}/harness/{baseline['harness'].name}")
+        baseline_profiler = _upload(baseline["profiler"])
+        candidate_profiler = _upload(candidate["profiler"])
+        harness = _upload(baseline["harness"])
         baseline_sha = _sha256(baseline["profiler"])
         candidate_sha = _sha256(candidate["profiler"])
         harness_sha = _sha256(baseline["harness"])
         deploy(
             bundle_root,
             lane,
-            args.experiment_id,
+            f"{args.experiment_id}-{uuid.uuid4().hex[:8]}",
             {
                 "baseline_profiler_wheel": baseline_profiler,
                 "candidate_profiler_wheel": candidate_profiler,
