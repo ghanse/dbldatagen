@@ -1,14 +1,15 @@
 """Catalog privacy parts: profiled equals generate; holdout/ceiling share sequence catalogs."""
 
-import errno
 import hashlib
+import json
 import math
+import shutil
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from unittest.mock import patch
 
 import pyarrow as pa
-import pytest
 from pytest import MonkeyPatch
 
 from profiler_bench.catalog import privacy_parts as privacy_parts_mod
@@ -17,15 +18,16 @@ from profiler_bench.catalog.manifest import Column, Manifest, Table
 from profiler_bench.catalog.privacy_parts import (
     COMPLETE_MARKER,
     HOLDOUT_SAMPLE_OFFSET,
+    _complete_writers,
     _is_published,
-    _write,
     materialize_part,
+    parts_dir,
     pool_rows,
     sequence_catalogs,
     share_sequence_catalogs,
 )
 from profiler_bench.catalog.registry import TIERS, generate
-from profiler_bench.catalog.store import META_FILE, materialize, write_instance
+from profiler_bench.catalog.store import META_FILE, is_intact, materialize, write_instance
 
 
 def _table_digest(table: pa.Table) -> str:
@@ -125,73 +127,57 @@ def test_share_sequence_catalogs_detects_retail_products() -> None:
     assert _product_usage_rank(shared["order_items"])[:20] == _product_usage_rank(tables["order_items"])[:20]
 
 
-def _tiny_part() -> tuple[dict[str, pa.Table], Manifest]:
-    tables = {"t": pa.table({"id": [1, 2, 3]})}
-    truth = Manifest(
-        dataset="tiny",
-        tier="xs",
-        structure_seed=0,
-        description="race fixture",
-        tables=(Table(name="t", row_count=3, columns=(Column(name="id", type="bigint"),), primary_key=("id",)),),
-    )
-    return tables, truth
+def test_concurrent_writers_publish_identical_readable_parts(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Several writers race on the same hash; readers see identical content and no exceptions."""
+    writers = 6
+    barrier = threading.Barrier(writers)
+    real_materialize = privacy_parts_mod._materialize_all
+
+    def synced(name: str, tier: str, seed: int, sample_seed: int, root: Path | None) -> None:
+        barrier.wait(timeout=120)
+        real_materialize(name, tier, seed, sample_seed, root)
+
+    monkeypatch.setattr(privacy_parts_mod, "_materialize_all", synced)
+    errors: list[BaseException] = []
+
+    def race() -> None:
+        try:
+            privacy_parts_mod._materialize_all("strings", "xs", 0, 0, tmp_path)
+        except BaseException as exc:
+            errors.append(exc)
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        futures = [pool.submit(race) for _ in range(writers)]
+        for future in as_completed(futures, timeout=180):
+            future.result()
+
+    assert errors == []
+    base = parts_dir("strings", "xs", 0, 0, tmp_path)
+    complete = _complete_writers(base)
+    assert len(complete) == writers, "each racing writer must keep its own complete subdirectory"
+    hashes = []
+    for _ in range(writers):
+        inst = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0, root=tmp_path)
+        hashes.append(dict(inst.table_hashes))
+        assert _is_published(inst.path)
+    assert all(item == hashes[0] for item in hashes)
+    assert len(_complete_writers(base)) == writers, "complete writer dirs must not be deleted"
 
 
-@pytest.mark.parametrize("rename_errno", [errno.ENOTEMPTY, errno.EEXIST])
-def test_write_reuses_published_dir_when_rename_conflicts(tmp_path: Path, rename_errno: int) -> None:
-    """Losing concurrent writer: rename hits ENOTEMPTY/EEXIST, discards tmp, keeps the winner."""
-    tables, truth = _tiny_part()
-    target = tmp_path / "holdout"
-    _write(target, tables, truth, sample_seed=0)
-    assert _is_published(target)
-    winner_meta = (target / META_FILE).read_text(encoding="utf-8")
+def test_reader_ignores_writer_subdir_without_complete_marker(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Readers must not trust a writer subdirectory that never received the COMPLETE marker."""
+    good = materialize_part("strings", "xs", "holdout", seed=0, sample_seed=0, root=tmp_path)
+    base = parts_dir("strings", "xs", 0, 0, tmp_path)
+    incomplete = base / "w-incomplete-no-marker"
+    shutil.copytree(good.path.parent, incomplete)
+    (incomplete / COMPLETE_MARKER).unlink()
+    assert (incomplete / "holdout" / META_FILE).is_file()
+    assert not _is_published(incomplete)
+    assert not _is_published(incomplete / "holdout")
 
-    seen_published = {"n": 0}
-    real_published = _is_published
-
-    def publish_check(path: Path) -> bool:
-        # First check (start of _write) pretends the winner is not visible yet; after the failed
-        # rename the published marker is visible and the loser reuses it.
-        seen_published["n"] += 1
-        return False if seen_published["n"] == 1 else real_published(path)
-
-    def boom(self: Path, dest: Path | str) -> Path:
-        raise OSError(rename_errno, "Directory not empty" if rename_errno == errno.ENOTEMPTY else "File exists")
-
-    with (
-        patch("profiler_bench.catalog.privacy_parts._is_published", side_effect=publish_check),
-        patch.object(Path, "rename", boom),
-    ):
-        _write(target, tables, truth, sample_seed=0)
-
-    assert _is_published(target)
-    assert (target / META_FILE).read_text(encoding="utf-8") == winner_meta
-    assert not any(tmp_path.glob(".tmp-*"))
-
-
-def test_write_raises_when_rename_conflicts_and_target_incomplete(tmp_path: Path) -> None:
-    tables, truth = _tiny_part()
-    target = tmp_path / "holdout"
-    target.mkdir()
-    (target / "partial.parquet").mkdir()
-
-    def boom(self: Path, dest: Path | str) -> Path:
-        raise OSError(errno.ENOTEMPTY, "Directory not empty")
-
-    with patch.object(Path, "rename", boom), pytest.raises(OSError, match="Directory not empty"):
-        _write(target, tables, truth, sample_seed=0)
-    assert not _is_published(target)
-    assert not any(tmp_path.glob(".tmp-*"))
-
-
-def test_materialize_part_skips_dir_without_complete_marker(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    """Readers must not trust a half-written privacy-part dir (meta present, marker absent)."""
-    incomplete = materialize_part("retail", "xs", "holdout", seed=0, sample_seed=0, root=tmp_path)
-    marker = incomplete.path / COMPLETE_MARKER
-    assert marker.is_file()
-    marker.unlink()
-    assert not _is_published(incomplete.path)
-    assert (incomplete.path / META_FILE).is_file()
+    # Remove the only complete writer so materialize must regenerate rather than reuse it.
+    for writer in _complete_writers(base):
+        shutil.rmtree(writer)
 
     calls = 0
     original = privacy_parts_mod._materialize_all
@@ -202,17 +188,47 @@ def test_materialize_part_skips_dir_without_complete_marker(tmp_path: Path, monk
         original(name, tier, seed, sample_seed, root)
 
     monkeypatch.setattr(privacy_parts_mod, "_materialize_all", spy)
-    restored = materialize_part("retail", "xs", "holdout", seed=0, sample_seed=0, root=tmp_path)
-    assert calls == 1, "incomplete cache without COMPLETE must trigger regeneration"
+    restored = materialize_part("strings", "xs", "holdout", seed=0, sample_seed=0, root=tmp_path)
+    assert calls == 1, "incomplete writer without COMPLETE must trigger regeneration"
     assert _is_published(restored.path)
+    assert incomplete.is_dir(), "incomplete writer dirs must not be deleted"
+    assert not (incomplete / COMPLETE_MARKER).is_file()
+
+
+def test_failed_integrity_does_not_delete_complete_writer(tmp_path: Path) -> None:
+    """Integrity failures leave the published writer in place and publish a fresh sibling copy."""
+    first = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0, root=tmp_path)
+    writer = first.path.parent
+    assert (writer / COMPLETE_MARKER).is_file()
+    meta_path = first.path / META_FILE
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["content_hash"] = "0" * 64
+    meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    assert not is_intact(first.path, False)
+
+    restored = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0, root=tmp_path, check_hash=False)
+    assert (writer / COMPLETE_MARKER).is_file(), "complete writer must not be rmtree'd on integrity failure"
+    assert restored.path != first.path
+    assert is_intact(restored.path, False)
+    assert len(_complete_writers(parts_dir("strings", "xs", 0, 0, tmp_path))) >= 2
 
 
 def test_is_published_requires_complete_marker(tmp_path: Path) -> None:
-    tables, truth = _tiny_part()
-    target = tmp_path / "profiled"
-    target.mkdir()
+    tables = {"t": pa.table({"id": [1, 2, 3]})}
+    truth = Manifest(
+        dataset="tiny",
+        tier="xs",
+        structure_seed=0,
+        description="publish fixture",
+        tables=(Table(name="t", row_count=3, columns=(Column(name="id", type="bigint"),), primary_key=("id",)),),
+    )
+    writer = tmp_path / "w-fixture"
+    target = writer / "profiled"
+    target.mkdir(parents=True)
     write_instance(target, tables, truth, sample_seed=0)
     assert (target / META_FILE).is_file()
+    assert not _is_published(writer)
     assert not _is_published(target)
-    (target / COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+    (writer / COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
+    assert _is_published(writer)
     assert _is_published(target)
