@@ -303,7 +303,7 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
                 distribution=Distribution(family=Family.POISSON, params={"lam": QUANTITY_LAM, "shift": 1}),
             ),
             Column(name="unit_price", note="Copied from products.unit_price."),
-            Column(name="line_total", privacy="secret", note="unit_price * quantity, exact."),
+            Column(name="line_total", note="unit_price * quantity, exact."),
         ),
         quasi_identifiers=(
             QuasiIdentifierSet(

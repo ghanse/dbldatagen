@@ -14,7 +14,6 @@ from profiler_bench.catalog.manifest import (
     ExpressionCheck,
     Family,
     FunctionalDependency,
-    QuasiIdentifierSet,
     RangeCheck,
     Table,
 )
@@ -107,7 +106,7 @@ def _truth(n: int) -> Table:
                 name="local_ts", monotonic="increasing", note=f"event_ts as UTC-{LOCAL_OFFSET_HOURS:02d}:00 wall clock."
             ),
             Column(name="event_date", monotonic="increasing", note="UTC date of event_ts."),
-            Column(name="due_date", privacy="secret", note=f"event_date plus 0..{DUE_DAYS} days, uniform."),
+            Column(name="due_date", note=f"event_date plus 0..{DUE_DAYS} days, uniform."),
             Column(
                 name="arrival_ts",
                 unique=True,
@@ -117,21 +116,12 @@ def _truth(n: int) -> Table:
             ),
             Column(
                 name="created_ntz",
-                privacy="quasi_identifier",
                 null_rate=CREATED_NULL_RATE,
                 distribution=Distribution(family=Family.UNIFORM, params={"low": CREATED[0], "high": CREATED[1]}),
             ),
             Column(
                 name="birth_date",
-                privacy="quasi_identifier",
                 distribution=Distribution(family=Family.UNIFORM, params={"low": BIRTH[0], "high": BIRTH[1]}),
-            ),
-        ),
-        quasi_identifiers=(
-            QuasiIdentifierSet(
-                columns=("birth_date", "created_ntz"),
-                unique_fraction=0.0,
-                mechanism="birth and account dates; split into disjoint linkability views",
             ),
         ),
         checks=(

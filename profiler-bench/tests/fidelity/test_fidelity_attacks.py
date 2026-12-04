@@ -157,6 +157,37 @@ def test_attack_status_never_reports_unmeasured_as_pass() -> None:
     }
 
 
+def test_underpowered_table_attack_rolls_up_as_all() -> None:
+    result = {"measured": False, "passed": False, "value": 0.0, "ci_low": None}
+    expected = {
+        "all": {
+            "measured": 0,
+            "unmeasured": 1,
+            "failed": 0,
+            "total": 1,
+            "measured_share": 0.0,
+            "status": "unmeasured",
+        }
+    }
+    assert attack_coverage({"events.attack": result}) == expected
+
+    row = {
+        "role": "candidate",
+        "dataset": "d",
+        "ok": True,
+        "reconstruction": 1.0,
+        "relative_reconstruction": 1.0,
+        "structure": 1.0,
+        "privacy_passed": True,
+        "privacy_attacks": {"events.attack": result},
+        "privacy_attacks_unmeasured_count": 1,
+    }
+    summary = build_summary({}, [], [row], None)["fidelity"]["candidate/d"]
+    assert summary["privacy_attacks_coverage"] == {
+        "all": {key: value for key, value in expected["all"].items() if key != "status"}
+    }
+
+
 def test_summary_counts_unmeasured_attacks() -> None:
     row = {"role": "candidate", "dataset": "d", "ok": True, "reconstruction": 1.0, "relative_reconstruction": 1.0}
     rows = [

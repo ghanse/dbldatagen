@@ -131,7 +131,7 @@ def attack_coverage(results: dict[str, dict[str, Any]]) -> dict[str, dict[str, A
     """Returns measurement coverage and outcomes per attack type, across tables."""
     by_attack: dict[str, list[dict[str, Any]]] = {}
     for name, result in results.items():
-        attack = name.split(".attack.", 1)[1].split("[", 1)[0]
+        attack = name.partition(".attack.")[2].split("[", 1)[0] or "all"
         by_attack.setdefault(attack, []).append(result)
     coverage = {}
     for attack, checks in sorted(by_attack.items()):

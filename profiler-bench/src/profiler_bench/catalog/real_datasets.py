@@ -312,7 +312,6 @@ WANDERBRICKS = RealDataset(
             privacy={
                 "device_type": "quasi_identifier",
                 "timestamp": "quasi_identifier",
-                "referrer": "secret",
             },
             quasi_identifiers=(("device_type", "timestamp"),),
         ),
@@ -344,7 +343,7 @@ WANDERBRICKS = RealDataset(
                 "created_at": "quasi_identifier",
                 "base_price": "secret",
             },
-            quasi_identifiers=(("property_latitude", "property_longitude", "created_at"),),
+            quasi_identifiers=(("created_at", "property_latitude", "property_longitude"),),
         ),
         RealTable(
             "property_amenities",
@@ -368,11 +367,8 @@ WANDERBRICKS = RealDataset(
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
             privacy={
                 "comment": "free_text",
-                "created_at": "quasi_identifier",
-                "is_deleted": "quasi_identifier",
                 "rating": "secret",
             },
-            quasi_identifiers=(("created_at", "is_deleted"),),
         ),
         RealTable(
             "users",

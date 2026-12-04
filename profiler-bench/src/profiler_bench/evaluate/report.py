@@ -104,7 +104,7 @@ def _attack_coverage(attacks: dict[str, dict[str, Any]]) -> dict[str, dict[str, 
     """Aggregates named check counts into measured shares and outcomes per attack type."""
     totals: dict[str, dict[str, int]] = defaultdict(lambda: {"measured": 0, "unmeasured": 0, "failed": 0})
     for name, result in attacks.items():
-        attack = name.split(".attack.", 1)[1].split("[", 1)[0]
+        attack = name.partition(".attack.")[2].split("[", 1)[0] or "all"
         totals[attack]["measured"] += int(result["measured"])
         totals[attack]["unmeasured"] += int(result["unmeasured"])
         totals[attack]["failed"] += int(result["failed"])

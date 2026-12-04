@@ -153,8 +153,7 @@ def test_strings_dataset_plants_privacy_classes_and_a_quasi_identifier_set() -> 
     [
         ("retail", "customers", ("country", "signup_date"), {"segment"}),
         ("retail", "orders", ("order_date", "ship_date"), {"status"}),
-        ("retail", "order_items", ("product_id", "quantity"), {"line_total"}),
-        ("temporal", "events", ("birth_date", "created_ntz"), {"due_date"}),
+        ("retail", "order_items", ("product_id", "quantity"), set()),
     ],
 )
 def test_attack_declarations_load(dataset: str, table: str, qi: tuple[str, ...], secrets: set[str]) -> None:
@@ -163,6 +162,13 @@ def test_attack_declarations_load(dataset: str, table: str, qi: tuple[str, ...],
     assert manifest_table.quasi_identifiers[0].columns == qi
     assert {column.name for column in manifest_table.columns if column.privacy == "secret"} == secrets
     assert all(manifest_table.column(name).privacy == "quasi_identifier" for name in qi)
+
+
+def test_temporal_date_time_table_has_no_attack_declarations() -> None:
+    _, truth = generate(DATASETS["temporal"], "xs", 0)
+    events = truth.table("events")
+    assert not events.quasi_identifiers
+    assert not any(column.privacy == "secret" for column in events.columns)
 
 
 def test_table_rejects_quasi_identifiers_on_unknown_columns() -> None:
