@@ -150,7 +150,7 @@ def test_xs_s_m_fingerprints_match_base_commit() -> None:
             digest.update(Path(str(source)).read_bytes())
         digest.update(base)
         for package in registry.FINGERPRINT_PACKAGES:
-            digest.update(f"{package}=={version(package)}\n".encode())
+            digest.update(f"{package}=={_installed_version(package)}\n".encode())
         return digest.hexdigest()[:16]
 
     for dataset in DATASETS.values():
