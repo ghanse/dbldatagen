@@ -1,8 +1,9 @@
 """Privacy guard: whether a profile or the synthetic data generated from it gives away real rows or sensitive values.
 
 Data checks compare the synth with a real holdout the profiler never saw (catalog privacy holdout: an additional
-sample that reuses sequence-keyed dimension catalogs from the profiled rows, or a real-dataset holdout part). The
-holdout never reached the profiler, so the rate at which it matches the real data is the rate expected by chance.
+sample that reuses sequence-keyed dimension catalogs and aligned FK usage ranks from the profiled rows, or a
+real-dataset holdout part). The holdout never reached the profiler, so the rate at which it matches the real data is
+the rate expected by chance.
 Every check is pass/fail against a threshold of the metrics configuration; values themselves are never reported.
 
 Real datasets (no planted truth) pass a `holdout` of rows absent from `real` (see `independent_rows`), a `chance`
@@ -134,7 +135,8 @@ def score_privacy(
         profile: Profile of the real data.
         manifest: Ground-truth manifest of the real data.
         holdout: Real holdout DataFrames; defaults to the catalog privacy `holdout` part (additional sample that
-            reuses sequence-keyed catalogs from `real`; see `profiler_bench.catalog.privacy_parts`), with rows that
+            reuses sequence-keyed catalogs and aligned usage ranks from `real`; see
+            `profiler_bench.catalog.privacy_parts`), with rows that
             also appear in `real` dropped.
         sample_seed: Catalog sample seed of `real`, used to pick the privacy parts; defaults to the structure seed.
         seed: Seed of the distance-to-closest-record samples.
@@ -145,8 +147,8 @@ def score_privacy(
             table whose baseline has fewer rows makes those checks unmeasured instead of passed or failed.
         reference: Real rows independent of `real` and `holdout`, the null synthesizer for membership inference (see
             `attacks`); with `holdout` None, defaults to the catalog privacy `ceiling` part (additional sample with
-            shared catalogs), with rows that also appear in `real` dropped. None skips the reference and uses only
-            the absolute AUC rule.
+            shared catalogs and aligned usage ranks), with rows that also appear in `real` dropped. None skips the
+            reference and uses only the absolute AUC rule.
 
     Raises:
         ValueError: If the Spark session time zone is not UTC.

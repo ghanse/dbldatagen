@@ -174,8 +174,8 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
         "structure": 7,
         "profile_sample": 9,
         "privacy_parts": ["profiled", "holdout", "ceiling"],
-        "privacy_holdout": "additional sample with shared sequence catalogs; rows not in profiled",
-        "privacy_reference": "additional ceiling sample with shared sequence catalogs; rows not in profiled",
+        "privacy_holdout": "additional sample with shared sequence catalogs and aligned usage ranks; rows not in profiled",
+        "privacy_reference": "additional ceiling sample with shared sequence catalogs and aligned usage ranks; rows not in profiled",
     }
 
 

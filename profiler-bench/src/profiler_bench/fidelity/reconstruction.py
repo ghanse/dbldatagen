@@ -135,7 +135,8 @@ def ceiling(
     """Scores the ordinary profiled catalog sample against the ceiling privacy stand-in.
 
     The profiled side is `store.materialize` / `generate` at the tier size. The stand-in is the ceiling privacy
-    part (additional sample with shared sequence catalogs; see `profiler_bench.catalog.privacy_parts`).
+    part (additional sample with shared sequence catalogs and aligned usage ranks; see
+    `profiler_bench.catalog.privacy_parts`).
 
     Args:
         name: Dataset name.

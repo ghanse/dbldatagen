@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+from collections import Counter
 
 import pyarrow as pa
 
@@ -86,6 +87,24 @@ def test_retail_holdout_reuses_profiled_product_prices(tmp_path) -> None:  # noq
         assert unit_price == prices[product_id]
 
 
+def _product_usage_rank(table: pa.Table) -> list[object]:
+    counts = Counter(table.column("product_id").to_pylist())
+    return sorted(counts, key=lambda pid: (-counts[pid], pid))
+
+
+def test_retail_holdout_aligns_product_usage_ranks_to_profiled(tmp_path) -> None:  # noqa: ANN001
+    """Holdout keeps new fact rows but the Zipf popularity order of products matches the profiled draw."""
+    profiled = materialize_part("retail", "xs", "profiled", seed=0, sample_seed=0, root=tmp_path)
+    holdout = materialize_part("retail", "xs", "holdout", seed=0, sample_seed=0, root=tmp_path)
+    profiled_items = pa.parquet.read_table(profiled.table_path("order_items"))
+    holdout_items = pa.parquet.read_table(holdout.table_path("order_items"))
+    # Tail frequency ties can reshuffle rare ids; the mass-bearing head must match the profiled draw.
+    assert _product_usage_rank(holdout_items)[:20] == _product_usage_rank(profiled_items)[:20]
+    raw_holdout, _ = generate(DATASETS["retail"], "xs", 0, HOLDOUT_SAMPLE_OFFSET)
+    assert _product_usage_rank(raw_holdout["order_items"])[:20] != _product_usage_rank(profiled_items)[:20]
+    assert not holdout_items.equals(profiled_items)
+
+
 def test_share_sequence_catalogs_detects_retail_products() -> None:
     tables, manifest = generate(DATASETS["retail"], "xs", 0, 0)
     assert sequence_catalogs(manifest, tables) == frozenset({"products"})
@@ -93,3 +112,4 @@ def test_share_sequence_catalogs_detects_retail_products() -> None:
     shared = share_sequence_catalogs(manifest, tables, other)
     assert shared["products"].equals(tables["products"])
     assert not other["products"].equals(tables["products"])
+    assert _product_usage_rank(shared["order_items"])[:20] == _product_usage_rank(tables["order_items"])[:20]

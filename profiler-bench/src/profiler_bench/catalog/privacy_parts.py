@@ -2,8 +2,10 @@
 
 The profiled part is the ordinary catalog sample (`generate` / `store.materialize` at `TIERS[tier]`), so accuracy
 and profiling inputs stay byte-identical to pre-privacy-parts runs. Holdout and ceiling are *additional* samples at
-the same size (legacy sample-seed offsets), with sequence-keyed dimension catalogs (e.g. retail `products`) copied
-from the profiled sample and denormalized child columns repaired, so prices stay shared while fact rows are new.
+the same size (legacy sample-seed offsets). Sequence-keyed dimension catalogs (e.g. retail `products`) are copied
+from the profiled sample, child FK *usage ranks* are aligned to the profiled draw (Zipf permutations otherwise
+redraw per sample seed and break exchangeability), and denormalized child columns are repaired — so prices and
+catalog popularity stay shared while fact rows are new.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +35,7 @@ from profiler_bench.catalog.store import (
 )
 
 
-PARTS_VERSION = 2
+PARTS_VERSION = 3
 # Same offsets as metrics config ≤2.7.0: additional samples, not a split of the profiled rows.
 CEILING_SAMPLE_OFFSET = 1
 HOLDOUT_SAMPLE_OFFSET = 2
@@ -138,15 +141,26 @@ def split_catalog(
 def share_sequence_catalogs(
     manifest: Manifest, profiled: Mapping[str, pa.Table], other: Mapping[str, pa.Table]
 ) -> dict[str, pa.Table]:
-    """Returns `other` with sequence-keyed FK parent catalogs replaced by `profiled`'s and child copies repaired."""
+    """Returns `other` with sequence-keyed catalogs, usage ranks, and denormalized copies taken from `profiled`.
+
+    Copying the catalog table alone is not enough: generators redraw Zipf rank permutations per sample seed, so the
+    most popular product (and its price mass) differs between profiled and holdout even when `products` bytes match.
+    Aligning child FK usage ranks to the profiled draw keeps the stand-in exchangeable for membership inference.
+    """
     catalogs = sequence_catalogs(manifest, profiled)
     tables = dict(other)
     for name in catalogs:
         if name in profiled and name in tables and profiled[name].num_rows == tables[name].num_rows:
             tables[name] = profiled[name]
     for fk in manifest.foreign_keys:
-        if fk.parent_table not in catalogs or fk.child_table not in tables:
+        if fk.parent_table not in catalogs or fk.child_table not in tables or fk.child_table not in profiled:
             continue
+        if len(fk.child_columns) != 1 or len(fk.parent_columns) != 1:
+            tables[fk.child_table] = _overlay_parent_columns(tables[fk.child_table], tables[fk.parent_table], fk)
+            continue
+        tables[fk.child_table] = _align_parent_usage(
+            profiled[fk.child_table], tables[fk.child_table], fk.child_columns[0]
+        )
         tables[fk.child_table] = _overlay_parent_columns(tables[fk.child_table], tables[fk.parent_table], fk)
     return tables
 
@@ -209,6 +223,28 @@ def _part_report(
 ) -> dict[str, dict[str, object]]:
     catalogs = sequence_catalogs(manifest, profiled)
     return {name: {"rows": frame.num_rows, "shared_catalog": name in catalogs} for name, frame in part.items()}
+
+
+def _align_parent_usage(profiled_child: pa.Table, other_child: pa.Table, column: str) -> pa.Table:
+    """Remaps `other_child[column]` so parent-id usage ranks match `profiled_child` (most-used first)."""
+    if column not in profiled_child.column_names or column not in other_child.column_names:
+        return other_child
+    profiled_rank = _usage_rank(profiled_child.column(column).to_pylist())
+    other_rank = _usage_rank(other_child.column(column).to_pylist())
+    if not profiled_rank or not other_rank:
+        return other_child
+    mapping = {other: profiled_rank[index] for index, other in enumerate(other_rank) if index < len(profiled_rank)}
+    if not mapping or all(src == dst for src, dst in mapping.items()):
+        return other_child
+    columns = {name: other_child.column(name).to_pylist() for name in other_child.column_names}
+    columns[column] = [mapping.get(value, value) for value in columns[column]]
+    return pa.table(columns, schema=other_child.schema)
+
+
+def _usage_rank(values: Sequence[object]) -> list[object]:
+    """Returns distinct values ordered by descending frequency, ties broken by the value itself."""
+    counts = Counter(value for value in values if value is not None)
+    return sorted(counts, key=lambda value: (-counts[value], value))
 
 
 def _overlay_parent_columns(child: pa.Table, parent: pa.Table, fk: ForeignKey) -> pa.Table:
