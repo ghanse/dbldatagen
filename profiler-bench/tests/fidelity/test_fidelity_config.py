@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from dbldatagen_profiler.engines.spark.engine import _MAX_COPY_RATE_EXCESS
 from profiler_bench.fidelity import MetricsConfig, load_config
 from profiler_bench.fidelity.config import DEFAULT_CONFIG
 
@@ -24,6 +25,10 @@ def test_hash_ignores_formatting_but_not_values(tmp_path: Path) -> None:
     changed = tmp_path / "changed.json"
     changed.write_text(json.dumps(data))
     assert load_config(changed).hash() != load_config().hash()
+
+
+def test_copy_rate_threshold_covers_profiler_pairwise_guard() -> None:
+    assert load_config().privacy.max_copy_rate_excess >= float(_MAX_COPY_RATE_EXCESS)
 
 
 @pytest.mark.parametrize("key", ["reconstruction_weights", "structure_weights"])

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from itertools import combinations
 from math import isfinite, sqrt
 from typing import Any, cast
@@ -95,6 +96,22 @@ _MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
 _MIN_CATEGORICAL_COVERAGE_DENOMINATOR = 10
 _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
+# categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
+# pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
+# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
+_CATEGORICAL_STRUCTURE = "categorical_structure"
+_MAX_PAIRWISE_STRING_COLUMNS = 50
+_MAX_COPY_RATE_EXCESS = Fraction(1, 100)
+_MAX_PAIRWISE_SUB_K_MASS = _MAX_COPY_RATE_EXCESS / 2
+_PAIR_COUNT_PAIRS_PER_CHUNK = 300
+# Each wide-level candidate is counted against at most this many partners that its marginals cannot prove safe;
+# a candidate with more is not admitted. Pair counting per level is bounded by 50 * 49 / 2 + 50 * 16 = 2,025 pairs,
+# at most seven 300-pair scans of the cached level frame.
+_MAX_PARTNERS_PER_CANDIDATE = 16
+_MAX_CRAMERS_PAIRS = 32
+_MIN_CRAMERS_V = 0.1
+_RESIDUAL = object()
+
 # Spark 4.1 ApproxTopK is exact when every observed distinct value fits in the
 # tracked set. Null is an item, so reserve one slot beyond the 64-value ceiling.
 _APPROX_TOP_K_VERSION = (4, 1)
@@ -157,6 +174,7 @@ def profile_tables(
     if max_top_values < 1:
         raise ValueError("max_top_values must be at least 1")
     features = normalize_features(features)
+    categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -172,6 +190,7 @@ def profile_tables(
                 pii_policy,
                 emit_string_values=detect_pii,
                 max_top_values=max_top_values,
+                categorical_structure=categorical_structure,
             )
             for name, frame in tables.items()
         ]
@@ -268,6 +287,7 @@ def _profile_table(
     emit_string_values: bool = True,
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    categorical_structure: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -275,7 +295,10 @@ def _profile_table(
     include_string_counts = (
         emit_string_values
         and privacy.enumerations != ValueTreatment.SUPPRESSED
-        and sum(isinstance(field.dataType, _string_types()) for field in fields) <= _MAX_LITERAL_STRING_COLUMNS
+        and (
+            categorical_structure
+            or sum(isinstance(field.dataType, _string_types()) for field in fields) <= _MAX_LITERAL_STRING_COLUMNS
+        )
     )
     string_targets = [
         (path, expr)
@@ -297,6 +320,7 @@ def _profile_table(
         privacy,
         include_strings=emit_string_values,
         max_top_values=max_top_values,
+        categorical_structure=categorical_structure,
     )
     support = [values[f"c{index}_non_null"] for index in range(len(fields))]
     values.update(
@@ -331,6 +355,7 @@ def _profile_table(
             quantile_width=quantile_width,
             emit_string_values=emit_string_values,
             max_top_values=max_top_values,
+            categorical_structure=categorical_structure,
         )
         for index, field in enumerate(df.schema.fields)
     ]
@@ -357,6 +382,11 @@ def _profile_table(
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
     ]
     dependencies = _dependencies_from_aggregate(pairs, values, privacy)
+    if categorical_structure:
+        categorical = _cramers_pairs(df, values, name, semantics, pii_policy, quasi_sets, max_top_values)
+        dependencies += _cramers_dependencies(
+            categorical, _pair_counts(df, categorical), protected, row_count, privacy.min_value_count
+        )
     return TableProfile(
         name=name,
         row_count=row_count,
@@ -890,6 +920,181 @@ def _dependencies_from_aggregate(
     return dependencies
 
 
+def _cramers_pairs(
+    df: DataFrame,
+    values: Mapping[str, Any],
+    table: str,
+    semantics: Mapping[str, Any],
+    pii_policy: PiiPolicy | None,
+    quasi_sets: list[tuple[list[str], float, int]],
+    max_distinct: int,
+) -> list[tuple[str, str]]:
+    """Returns a deterministic, bounded set of low-cardinality categorical column pairs.
+
+    Eligible columns are top-level strings and booleans with 2 to `max_distinct` distinct values that are not
+    key-like, not detected as direct identifiers, secrets, or free text, and not covered by a non-keep PII rule.
+    A pair is skipped when it is a detected two-column quasi-identifier set or both columns are detected
+    quasi-identifiers. Each pair puts the column with more distinct values first. Pairs are ordered by schema
+    distance and then left schema index.
+    """
+    quasi_pairs = {frozenset(names) for names, _, _ in quasi_sets if len(names) == 2}
+    quasi_columns = {
+        path for path, semantic in semantics.items() if semantic.sensitivity == Sensitivity.QUASI_IDENTIFIER
+    }
+    eligible = [
+        (index, field.name, int(values[f"c{index}_distinct"]))
+        for index, field in enumerate(df.schema.fields)
+        if isinstance(field.dataType, (*_string_types(), T.BooleanType))
+        and 2 <= values[f"c{index}_distinct"] <= max_distinct
+        and not _key_like_name(field.name)
+        and not _withheld_from_dependence(field.name, table, semantics, pii_policy)
+    ]
+    ordered = sorted(
+        (right[0] - left[0], left[0], left, right)
+        for position, left in enumerate(eligible)
+        for right in eligible[position + 1 :]
+        if frozenset((left[1], right[1])) not in quasi_pairs and not {left[1], right[1]} <= quasi_columns
+    )
+    return [
+        (left[1], right[1]) if left[2] >= right[2] else (right[1], left[1])
+        for _, _, left, right in ordered[:_MAX_CRAMERS_PAIRS]
+    ]
+
+
+def _withheld_from_dependence(
+    name: str, table: str, semantics: Mapping[str, Any], pii_policy: PiiPolicy | None
+) -> bool:
+    semantic = semantics.get(name)
+    if semantic is not None and semantic.sensitivity.value in _LITERAL_SENSITIVITIES:
+        return True
+    if pii_policy is None:
+        return False
+    reference = f"{table}.{name}"
+    rule = pii_policy.resolve(reference, semantic)[0] if semantic is not None else pii_policy.columns.get(reference)
+    return rule is not None and rule.action != PiiAction.KEEP
+
+
+def _pair_counts(df: DataFrame, pairs: list[tuple[str, str]]) -> list[dict[tuple[str | None, str | None], int]]:
+    """Counts each pair's (left, right) cells, nulls included, in one grouped job."""
+    if not pairs:
+        return []
+    entries = F.explode(
+        F.array(
+            *(
+                F.struct(
+                    F.lit(index).alias("p"), df[left].cast("string").alias("l"), df[right].cast("string").alias("r")
+                )
+                for index, (left, right) in enumerate(pairs)
+            )
+        )
+    )
+    rows = df.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count()
+    counts: list[dict[tuple[str | None, str | None], int]] = [{} for _ in pairs]
+    for row in rows.collect():
+        counts[row["p"]][(row["l"], row["r"])] = row["count"]
+    return counts
+
+
+def _cramers_dependencies(
+    pairs: list[tuple[str, str]],
+    counts: list[dict[tuple[str | None, str | None], int]],
+    columns: list[ColumnProfile],
+    row_count: int,
+    k: int,
+) -> list[Dependency]:
+    """Returns the strongest k-safe pairs whose bias-corrected Cramér's V reaches the floor, one pair per column.
+
+    V uses only non-null cells with at least k rows. A pair is emitted only when its worst-case coupled mass on real
+    cells below k, under the sampler's view of each column (emitted top values or booleans, a residual bucket, and
+    null), stays within `_MAX_PAIRWISE_SUB_K_MASS`.
+    """
+    by_name = {column.name: column for column in columns}
+    measured = []
+    for index, cells in enumerate(counts):
+        value = _cramers_v({(a, b): n for (a, b), n in cells.items() if a is not None and b is not None and n >= k})
+        if value is None or value < _MIN_CRAMERS_V:
+            continue
+        left, right = (by_name[name] for name in pairs[index])
+        if _cramers_sub_k_mass(cells, left, right, row_count, k, Fraction(value)) <= _MAX_PAIRWISE_SUB_K_MASS:
+            measured.append((value, index))
+    used: set[str] = set()
+    chosen = []
+    for value, index in sorted(measured, key=lambda item: (-item[0], item[1])):
+        if used.isdisjoint(pairs[index]):
+            used.update(pairs[index])
+            chosen.append((index, value))
+    return [
+        Dependency(columns=pairs[index], method=DependenceMethod.CRAMERS_V, value=value)
+        for index, value in sorted(chosen)
+    ]
+
+
+def _cramers_sub_k_mass(
+    cells: Mapping[tuple[str | None, str | None], int],
+    left: ColumnProfile,
+    right: ColumnProfile,
+    row_count: int,
+    k: int,
+    coupling: Fraction,
+) -> Fraction:
+    """Bounds a Cramér's V pair's worst-case sampled mass on real cells below k in the sampler's buckets.
+
+    Zero-count cells do not count: mass the coupling moves onto a combination absent from the real data copies nothing.
+    """
+
+    def emitted(column: ColumnProfile) -> set[str]:
+        if column.boolean is not None:
+            return {"true", "false"}
+        top_values = column.string.top_values if column.string is not None else None
+        return {item.value for item in top_values or []}
+
+    left_values, right_values = emitted(left), emitted(right)
+
+    def bucket(value: str | None, known: set[str]) -> object:
+        return value if value is None or value in known else _RESIDUAL
+
+    bucketed: dict[tuple[object, object], int] = {}
+    left_counts: dict[object, int] = {}
+    right_counts: dict[object, int] = {}
+    for (left_value, right_value), count in cells.items():
+        cell = (bucket(left_value, left_values), bucket(right_value, right_values))
+        bucketed[cell] = bucketed.get(cell, 0) + count
+        left_counts[cell[0]] = left_counts.get(cell[0], 0) + count
+        right_counts[cell[1]] = right_counts.get(cell[1], 0) + count
+    return _sub_k_mass(
+        ({name: Fraction(count, row_count) for name, count in left_counts.items()}, _RESIDUAL),
+        ({name: Fraction(count, row_count) for name, count in right_counts.items()}, _RESIDUAL),
+        bucketed,
+        k,
+        coupling,
+        count_unseen=False,
+    )
+
+
+def _cramers_v(cells: Mapping[tuple[str, str], int]) -> float | None:
+    """Returns Bergsma's bias-corrected Cramér's V of a contingency table, or None below a 2x2 table."""
+    rows: dict[str, int] = {}
+    columns: dict[str, int] = {}
+    for (left, right), count in sorted(cells.items()):
+        rows[left] = rows.get(left, 0) + count
+        columns[right] = columns.get(right, 0) + count
+    total = sum(rows.values())
+    if len(rows) < 2 or len(columns) < 2 or total < 2:
+        return None
+    chi2 = sum(
+        (cells.get((left, right), 0) - expected) ** 2 / expected
+        for left, row in sorted(rows.items())
+        for right, column in sorted(columns.items())
+        for expected in [row * column / total]
+    )
+    r, c = len(rows), len(columns)
+    phi2 = max(0.0, chi2 / total - (r - 1) * (c - 1) / (total - 1))
+    r_corrected = r - (r - 1) ** 2 / (total - 1)
+    c_corrected = c - (c - 1) ** 2 / (total - 1)
+    denominator = min(r_corrected, c_corrected) - 1
+    return min(1.0, (phi2 / denominator) ** 0.5) if denominator > 0 else None
+
+
 def _with_string_patterns(
     table: str,
     columns: list[ColumnProfile],
@@ -1161,6 +1366,7 @@ def _column_from_aggregate(
     emit_string_values: bool,
     quantile_width: float = 0.0,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    categorical_structure: bool = False,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -1192,7 +1398,9 @@ def _column_from_aggregate(
         attributes["collection_length"] = _length_stats(values, prefix, include_stddev=True)
     if isinstance(field.dataType, (T.StructType, T.ArrayType, T.MapType)):
         nested_df = df if nested else df.select(df[field.name].alias(_VALUE))
-        attributes["children"] = _profile_children(nested_df, field, privacy, emit_string_values, max_top_values)
+        attributes["children"] = _profile_children(
+            nested_df, field, privacy, emit_string_values, max_top_values, categorical_structure
+        )
     return ColumnProfile(**attributes)
 
 
@@ -1202,6 +1410,7 @@ def _profile_children(
     privacy: PrivacyPolicy,
     emit_string_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    categorical_structure: bool = False,
 ) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
@@ -1210,7 +1419,7 @@ def _profile_children(
             (T.StructField(child.name, child.dataType, child.nullable), value.getField(child.name))
             for child in data_type.fields
         ]
-        return _profile_nested_fields(df, fields, privacy, emit_string_values, max_top_values)
+        return _profile_nested_fields(df, fields, privacy, emit_string_values, max_top_values, categorical_structure)
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
         return _profile_nested_fields(
@@ -1219,6 +1428,7 @@ def _profile_children(
             privacy,
             emit_string_values,
             max_top_values,
+            categorical_structure,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -1232,6 +1442,7 @@ def _profile_children(
         privacy,
         emit_string_values,
         max_top_values,
+        categorical_structure,
     )
 
 
@@ -1241,13 +1452,17 @@ def _profile_nested_fields(
     privacy: PrivacyPolicy,
     emit_string_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    categorical_structure: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
     include_string_counts = (
         emit_string_values
         and privacy.enumerations != ValueTreatment.SUPPRESSED
-        and sum(isinstance(field.dataType, _string_types()) for field, _ in children) <= _MAX_LITERAL_STRING_COLUMNS
+        and (
+            categorical_structure
+            or sum(isinstance(field.dataType, _string_types()) for field, _ in children) <= _MAX_LITERAL_STRING_COLUMNS
+        )
     )
     expressions: list[Column] = [F.count(F.lit(1)).alias("__row_count")]
     for index, (field, column) in enumerate(children):
@@ -1268,6 +1483,7 @@ def _profile_nested_fields(
         privacy,
         include_strings=emit_string_values,
         max_top_values=max_top_values,
+        categorical_structure=categorical_structure,
     )
     values.update(
         _collect_order_sensitive_aggregates(
@@ -1290,6 +1506,7 @@ def _profile_nested_fields(
             df=df.select(column.alias(_VALUE)),
             emit_string_values=emit_string_values,
             max_top_values=max_top_values,
+            categorical_structure=categorical_structure,
         )
         for index, (field, column) in enumerate(children)
     ]
@@ -1375,6 +1592,7 @@ def _with_value_counts(
     *,
     include_strings: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+    categorical_structure: bool = False,
 ) -> dict[str, Any]:
     """Adds bounded exact value counts for histogram and frequent-string statistics.
 
@@ -1418,20 +1636,67 @@ def _with_value_counts(
         and isinstance(data_type, _string_types())
         and int(values[f"{prefix}_distinct"]) <= max_top_values
     ]
-    if len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
-        string_columns = []
-    if string_columns and fold_value_counts:
+    if not string_columns or (not categorical_structure and len(string_columns) > _MAX_LITERAL_STRING_COLUMNS):
+        return result
+    found = _string_top_value_counts(df, string_columns, values, privacy, fold_value_counts, max_top_values)
+    if categorical_structure and len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
+        pair_counts = None
+        checked: dict[str, list[str]] = {}
+        if len(string_columns) <= _MAX_PAIRWISE_STRING_COLUMNS:
+            partners = eligible + [
+                (prefix, column) for prefix, column, data_type in columns if isinstance(data_type, T.BooleanType)
+            ]
+            marginals = {prefix: result.get(f"{prefix}_value_counts") for prefix, _ in partners}
+            checked = {
+                prefix: _unproven_partners(prefix, found, values, marginals, privacy.min_value_count)
+                for prefix, *_ in _top_value_candidates(found, values)
+            }
+            found = {
+                prefix: pairs
+                for prefix, pairs in found.items()
+                if len(checked.get(prefix, [])) <= _MAX_PARTNERS_PER_CANDIDATE
+            }
+            pair_counts = _collect_string_pair_counts(df, string_columns, found, values, dict(partners), checked)
+        found = _select_linkage_safe_top_values(
+            found,
+            values,
+            privacy.min_value_count,
+            level_string_columns=len(string_columns),
+            pair_counts=pair_counts,
+            partners=checked,
+        )
+    result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in found.items()})
+    return result
+
+
+def _string_top_value_counts(
+    df: DataFrame,
+    string_columns: list[tuple[str, Column]],
+    values: Mapping[str, Any],
+    privacy: PrivacyPolicy,
+    fold_value_counts: bool,
+    max_top_values: int,
+) -> dict[str, list[tuple[str, int]]]:
+    """Returns each string column's k-safe top values from folded counts or chunked grouped counts.
+
+    Folded columns whose sketch does not hold every distinct value are left out.
+    """
+    if fold_value_counts:
+        folded: dict[str, list[tuple[str, int]]] = {}
         for prefix, _ in string_columns:
             pairs = _value_counts_from_top_k(values.get(f"{prefix}_top_k"))
-            distinct = int(values[f"{prefix}_distinct"])
-            if pairs is None or len(pairs) != distinct:
+            if pairs is None or len(pairs) != int(values[f"{prefix}_distinct"]):
                 continue
             k_safe = [(str(value), count) for value, count in pairs if count >= privacy.min_value_count]
             k_safe.sort(key=lambda pair: (-pair[1], pair[0]))
-            result[f"{prefix}_top_value_counts"] = k_safe[:max_top_values]
-    elif string_columns:
+            folded[prefix] = k_safe[:max_top_values]
+        return folded
+    rank = Window.partitionBy("p").orderBy(F.desc("count"), F.asc("v"))
+    string_rows: list[Any] = []
+    for start in range(0, len(string_columns), _AGGREGATE_COLUMNS_PER_CHUNK):
+        chunk = string_columns[start : start + _AGGREGATE_COLUMNS_PER_CHUNK]
         entries = F.explode(
-            F.array(*(F.struct(F.lit(prefix).alias("p"), column.alias("v")) for prefix, column in string_columns))
+            F.array(*(F.struct(F.lit(prefix).alias("p"), column.alias("v")) for prefix, column in chunk))
         )
         string_counts = (
             df.select(entries.alias("e"))
@@ -1441,24 +1706,263 @@ def _with_value_counts(
             .count()
             .where(F.col("count") >= privacy.min_value_count)
         )
-        rank = Window.partitionBy("p").orderBy(F.desc("count"), F.asc("v"))
-        string_rows = (
+        string_rows.extend(
             string_counts.withColumn("rank", F.row_number().over(rank)).where(F.col("rank") <= max_top_values).collect()
         )
-        found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
-        for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
-            found[row["p"]].append((row["v"], row["count"]))
-        result.update({f"{prefix}_top_value_counts": pairs for prefix, pairs in found.items()})
+    found: dict[str, list[tuple[str, int]]] = {prefix: [] for prefix, _ in string_columns}
+    for row in sorted(string_rows, key=lambda row: (row["p"], row["rank"])):
+        found[row["p"]].append((row["v"], row["count"]))
+    return found
+
+
+def _select_linkage_safe_top_values(
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    k: int,
+    *,
+    level_string_columns: int,
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[Any, Any], int]] | None = None,
+    partners: Mapping[str, Sequence[str]] | None = None,
+) -> dict[str, list[tuple[str, int]]]:
+    """Selects a wide level's categorical marginals under the pairwise rule, or the product budget above 50 columns.
+
+    Columns are ranked by emitted cardinality (residual and null buckets included), then by coverage, then by schema
+    position. Up to 50 eligible columns, a column is admitted when its pair with every admitted column, and with each
+    of its `partners` (the discrete columns the sampler reproduces exactly that its marginals cannot prove safe, see
+    `_unproven_partners`), assigns at most `_MAX_PAIRWISE_SUB_K_MASS` independently sampled mass to cells below k.
+    Callers drop candidates with more than `_MAX_PARTNERS_PER_CANDIDATE` such partners. Wider levels admit columns
+    while the product of their cardinalities stays within `row_count // k`.
+    """
+    candidates = _top_value_candidates(found, values)
+    candidates.sort(key=lambda item: (item[2], -Fraction(item[3], item[4]), int(item[0][1:])))
+    if level_string_columns <= _MAX_PAIRWISE_STRING_COLUMNS:
+        if pair_counts is None:
+            raise ValueError("pair counts are required for wide categorical admission")
+        selected: dict[str, list[tuple[str, int]]] = {}
+        for prefix, pairs, _, _, _ in candidates:
+            if all(
+                _pairwise_sub_k_mass(prefix, admitted, found, values, pair_counts, k) <= _MAX_PAIRWISE_SUB_K_MASS
+                for admitted in selected
+            ) and all(
+                _partner_sub_k_mass(prefix, partner, found, values, pair_counts, k) <= _MAX_PAIRWISE_SUB_K_MASS
+                for partner in (partners or {}).get(prefix, [])
+            ):
+                selected[prefix] = pairs
+        return selected
+    budget = int(values["__row_count"]) // k
+    product = 1
+    fallback: dict[str, list[tuple[str, int]]] = {}
+    for prefix, pairs, cardinality, _, _ in candidates:
+        if product * cardinality <= budget:
+            fallback[prefix] = pairs
+            product *= cardinality
+    return fallback
+
+
+def _top_value_candidates(
+    found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]
+) -> list[tuple[str, list[tuple[str, int]], int, int, int]]:
+    """Returns (prefix, values, emitted cardinality, covered count, non-null count) for columns that emit top values."""
+    row_count = int(values["__row_count"])
+    candidates = []
+    for prefix, pairs in found.items():
+        non_null = int(values[f"{prefix}_non_null"])
+        if not _meets_top_value_coverage(pairs, non_null):
+            continue
+        covered = sum(count for _, count in pairs)
+        cardinality = len(pairs) + (covered < non_null) + (non_null < row_count)
+        candidates.append((prefix, pairs, cardinality, covered, non_null))
+    return candidates
+
+
+def _emitted_bucket_shares(
+    prefix: str, found: Mapping[str, list[tuple[str, int]]], values: Mapping[str, Any]
+) -> tuple[dict[int, Fraction], int | None]:
+    """Returns the sampler's unconditional bucket shares (values, then residual, then null) and the residual bucket."""
+    row_count = int(values["__row_count"])
+    non_null = int(values[f"{prefix}_non_null"])
+    pairs = found[prefix]
+    shares = {index: Fraction(count, row_count) for index, (_, count) in enumerate(pairs)}
+    emitted = sum(count for _, count in pairs)
+    residual = len(pairs) if emitted < non_null else None
+    if residual is not None:
+        shares[residual] = Fraction(non_null - emitted, row_count)
+    if non_null < row_count:
+        shares[len(pairs) + (residual is not None)] = Fraction(row_count - non_null, row_count)
+    return shares, residual
+
+
+def _sub_k_mass(
+    left: tuple[Mapping[Any, Fraction], Any],
+    right: tuple[Mapping[Any, Fraction], Any],
+    counts: Mapping[tuple[Any, Any], int],
+    k: int,
+    coupling: Fraction = Fraction(0),
+    *,
+    count_unseen: bool = True,
+) -> Fraction:
+    """Bounds sampled mass on real pair cells below k: `p_a * p_b + coupling * min(p_a, p_b)` per such cell.
+
+    A cell is below k when its real count is below k or when either side is a residual bucket, whose exact joint count
+    is hidden while patterns can regenerate a real tail value. Zero-count cells count only with `count_unseen`.
+    """
+    (left_shares, left_residual), (right_shares, right_residual) = left, right
+    return sum(
+        (
+            left_share * right_share + coupling * min(left_share, right_share)
+            for left_bucket, left_share in left_shares.items()
+            for right_bucket, right_share in right_shares.items()
+            for count in [counts.get((left_bucket, right_bucket), 0)]
+            if (count_unseen or count > 0)
+            and (left_bucket == left_residual or right_bucket == right_residual or count < k)
+        ),
+        start=Fraction(0),
+    )
+
+
+def _pairwise_sub_k_mass(
+    left: str,
+    right: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[Any, Any], int]],
+    k: int,
+) -> Fraction:
+    """Bounds independently sampled mass on a column pair's real cells below k."""
+    if int(left[1:]) > int(right[1:]):
+        left, right = right, left
+    return _sub_k_mass(
+        _emitted_bucket_shares(left, found, values),
+        _emitted_bucket_shares(right, found, values),
+        pair_counts[(left, right)],
+        k,
+    )
+
+
+def _unproven_partners(
+    prefix: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    marginals: Mapping[str, list[tuple[int, int]] | None],
+    k: int,
+) -> list[str]:
+    """Returns the partners whose pair with a candidate its marginals cannot prove safe, in schema order.
+
+    A cell holds at least `n_a + n_v - row_count` real rows, so it is certainly k-safe when that reaches k and the
+    candidate bucket is not residual. A pair is proven safe when the independently sampled mass on every other cell
+    stays within `_MAX_PAIRWISE_SUB_K_MASS`. Partners without exact value counts (booleans, or integers whose counts
+    are incomplete) are never proven safe.
+    """
+    row_count = int(values["__row_count"])
+    shares, residual = _emitted_bucket_shares(prefix, found, values)
+    unproven = []
+    for partner, counts in marginals.items():
+        if counts is None:
+            unproven.append(partner)
+            continue
+        null = row_count - int(values[f"{partner}_non_null"])
+        partner_counts = [count for _, count in counts] + ([null] if null else [])
+        mass = sum(
+            (
+                share * Fraction(count, row_count)
+                for bucket, share in shares.items()
+                for count in partner_counts
+                if bucket == residual or share * row_count + count - row_count < k
+            ),
+            start=Fraction(0),
+        )
+        if mass > _MAX_PAIRWISE_SUB_K_MASS:
+            unproven.append(partner)
+    return sorted(unproven, key=lambda name: int(name[1:]))
+
+
+def _partner_sub_k_mass(
+    prefix: str,
+    partner: str,
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    pair_counts: Mapping[tuple[str, str], Mapping[tuple[Any, Any], int]],
+    k: int,
+) -> Fraction:
+    """Bounds independently sampled mass on a candidate's real cells below k with an exactly reproduced partner."""
+    counts = pair_counts[(prefix, partner)]
+    row_count = int(values["__row_count"])
+    marginal: dict[Any, int] = {}
+    for (_, value), count in counts.items():
+        marginal[value] = marginal.get(value, 0) + count
+    partner_shares = {value: Fraction(count, row_count) for value, count in marginal.items()}
+    return _sub_k_mass(_emitted_bucket_shares(prefix, found, values), (partner_shares, _RESIDUAL), counts, k)
+
+
+def _collect_string_pair_counts(
+    df: DataFrame,
+    string_columns: list[tuple[str, Column]],
+    found: Mapping[str, list[tuple[str, int]]],
+    values: Mapping[str, Any],
+    partners: Mapping[str, Column] | None = None,
+    checked: Mapping[str, Sequence[str]] | None = None,
+) -> dict[tuple[str, str], dict[tuple[Any, Any], int]]:
+    """Counts a level's pair cells in one stream of 300-pair grouped scans over the cached level frame.
+
+    Pairs are every two top-value candidates, then each candidate with its `checked` partners. Candidates are
+    bucketed (values, then residual, then null); partners keep their raw values cast to string.
+    """
+    columns_by_prefix = dict(string_columns)
+    candidates = [prefix for prefix, *_ in _top_value_candidates(found, values)]
+    buckets: dict[str, Column] = {}
+    for prefix in candidates:
+        column = columns_by_prefix[prefix]
+        _, residual = _emitted_bucket_shares(prefix, found, values)
+        pairs = found[prefix]
+        null_bucket = len(pairs) + (residual is not None)
+        bucket = F.when(column.isNull(), F.lit(null_bucket))
+        for index, (value, _) in enumerate(pairs):
+            bucket = bucket.when(column == F.lit(value), F.lit(index))
+        buckets[prefix] = bucket.otherwise(F.lit(null_bucket if residual is None else residual))
+    plan = [((left, right), buckets[right].cast("string"), True) for left, right in combinations(candidates, 2)]
+    plan += [
+        ((prefix, partner), (partners or {})[partner].cast("string"), False)
+        for prefix in candidates
+        for partner in (checked or {}).get(prefix, [])
+    ]
+    result: dict[tuple[str, str], dict[tuple[Any, Any], int]] = {name: {} for name, _, _ in plan}
+    if not plan:
+        return result
+    cached = df.persist()
+    try:
+        for start in range(0, len(plan), _PAIR_COUNT_PAIRS_PER_CHUNK):
+            chunk = plan[start : start + _PAIR_COUNT_PAIRS_PER_CHUNK]
+            entries = F.explode(
+                F.array(
+                    *(
+                        F.struct(F.lit(index).alias("p"), buckets[name[0]].alias("l"), right.alias("r"))
+                        for index, (name, right, _) in enumerate(chunk)
+                    )
+                )
+            )
+            for row in cached.select(entries.alias("e")).select("e.*").groupBy("p", "l", "r").count().collect():
+                name, _, bucketed = chunk[int(row["p"])]
+                right_value = int(row["r"]) if bucketed else row["r"]
+                result[name][(int(row["l"]), right_value)] = int(row["count"])
+    finally:
+        cached.unpersist()
     return result
+
+
+def _meets_top_value_coverage(counts: list[tuple[str, int]] | None, non_null: int) -> bool:
+    """Returns whether k-safe counts cover at least 90% of the non-null population."""
+    return bool(
+        counts
+        and non_null > 0
+        and sum(count for _, count in counts) * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR
+        >= non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR
+    )
 
 
 def _top_values(values: Mapping[str, Any], prefix: str, non_null: int) -> list[ValueFrequency] | None:
     """Builds deterministic values only when k-safe atoms cover at least 90% of a categorical column."""
     counts = values.get(f"{prefix}_top_value_counts")
-    if not counts or non_null <= 0:
-        return None
-    covered = sum(count for _, count in counts)
-    if covered * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR < non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR:
+    if not counts or not _meets_top_value_coverage(counts, non_null):
         return None
     return [ValueFrequency(value=value, frequency=count / non_null) for value, count in counts]
 

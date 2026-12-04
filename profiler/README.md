@@ -66,6 +66,9 @@ With a group off, profile output is byte-identical to a build without that group
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
 behaviour kept) or the group is discarded (code deleted).
 
+`categorical_structure` adds categorical pairs and wide categorical levels (see
+[Categorical structure](#categorical-structure-categorical_structure-flag)).
+
 `identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
 have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
 values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
@@ -94,6 +97,38 @@ Values are omitted when enumerations are suppressed or PII detection is disabled
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
 high-dimensional combinations of individually frequent literals from recreating rare row pairs.
+
+### Categorical structure (`categorical_structure` flag)
+
+With the flag on, two changes apply. Both use the `max_top_values` cap for eligibility.
+
+- **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
+  emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
+  position. Up to 50 eligible columns, a column is admitted only when, for every already admitted column and for every
+  integer column with 2 to 64 distinct values or boolean column in the same level (the sampler reproduces those values
+  exactly), independent sampling of the two would put at most 0.005 of its mass on real cells with fewer than
+  `privacy.min_value_count` rows.
+  Zero-count cells count as below k, which rejects duplicate columns and other structural zeros. Every cell involving a
+  residual bucket also counts as below k, because patterns can regenerate a real tail value while the bucket hides its
+  exact joint count. Above 50 columns, columns are admitted while the product of their cardinalities stays within
+  `row_count // privacy.min_value_count`. A candidate's pair with a partner is skipped when marginals alone prove it
+  safe (a cell holds at least `n_a + n_v - row_count` rows). A candidate with more than 16 partners that cannot be
+  proven safe this way, booleans included, is not admitted. All of a level's remaining pairs, at most
+  `50 * 49 / 2 + 50 * 16 = 2,025`, are counted in one stream of 300-pair grouped scans over the cached level frame,
+  so at most seven scans. On small tables this admits little: at 500 rows, `nested.wide` admits no extra column.
+- **Categorical pairs.** The engine measures bias-corrected Cramér's V for at most 32 pairs of top-level string or
+  boolean columns with 2 to `max_top_values` distinct values, chosen in schema-distance order and counted in one
+  grouped job per table. ID/key-named columns, detected direct identifiers, secrets, and free text, columns covered by
+  a non-`keep` PII rule, detected two-column quasi-identifier sets, and pairs of two detected quasi-identifiers are not
+  candidates. V uses only non-null cells with at least `privacy.min_value_count` rows; pairs with V below 0.1 are
+  omitted, and each column joins at most one emitted pair, the strongest. A pair is emitted only when its worst-case
+  coupled mass `p_a * p_b + V * min(p_a, p_b)`, summed over its below-k cells in the sampler's buckets (emitted top
+  values or booleans, a residual bucket, and null), stays within 0.005. Here, unlike wide-level admission, zero-count
+  cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
+  `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
+  can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+
+The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 
 ### String patterns
 
