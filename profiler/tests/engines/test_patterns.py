@@ -62,7 +62,7 @@ def test_literal_free_patterns_keep_only_structural_punctuation_literal() -> Non
     assert all(_is_generalized_pattern(p.regex) and DIALECT.fullmatch(p.regex) for p in emitted)
 
 
-@pytest.mark.parametrize("token", sorted("@.-_/:+()"))
+@pytest.mark.parametrize("token", sorted("@.-_/:+(),"))
 def test_each_structural_character_stays_literal_on_literal_free_columns(token: str) -> None:
     (pattern,) = patterns_for([Shape(FINE, f"9{token}9", (4, 1, 4), (4, 1, 4), 50)], 50, 10, literal_free=True) or []
 
