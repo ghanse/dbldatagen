@@ -527,7 +527,7 @@ the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests`
 so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
 skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
 continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout, except
-`pytest_bench` (90 minutes; it has taken about 55), and each job has a hard cap (3 hours for `tests`).
+`pytest_bench` (90 minutes; it has taken up to about 70), and each job has a hard cap (3 hours for `tests`).
 
 Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
 profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
