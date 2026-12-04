@@ -6,14 +6,16 @@ import argparse
 import hashlib
 import importlib
 import sys
+import zipfile
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from profiler_bench.catalog import registry
-from profiler_bench.databricks import bundle_entry, task
+from profiler_bench.databricks import bundle_entry, executor_wheels, task
 from profiler_bench.databricks.task import _shared_profile_root, _verify_wheel_hashes, speed_order
 from profiler_bench.evaluate.gates import _sample_completeness, expected_sample_keys, identical_profiler_builds
 
@@ -33,6 +35,195 @@ def test_wheel_hashes_reject_overwritten_same_name(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
         _verify_wheel_hashes(str(profiler), submitted_profiler, str(harness), submitted_harness)
+
+
+def _wheel(path: Path, module_name: str, source: bytes) -> None:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{module_name}/__init__.py", source)
+
+
+def test_package_hash_covers_package_paths_and_contents(tmp_path: Path) -> None:
+    first = tmp_path / "first.whl"
+    second = tmp_path / "second.whl"
+    _wheel(first, "dbldatagen_profiler", b"build = 1")
+    _wheel(second, "dbldatagen_profiler", b"build = 2")
+
+    assert executor_wheels.package_hash(first, "dbldatagen_profiler") != executor_wheels.package_hash(
+        second, "dbldatagen_profiler"
+    )
+
+
+def test_verify_executor_imports_hashes_the_loaded_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    archive = tmp_path / "p17c_probe-abc.zip"
+    _wheel(archive, "p17c_probe", b"build = 1")
+    monkeypatch.syspath_prepend(str(archive))
+    expected = executor_wheels.package_hash(archive, "p17c_probe")
+
+    try:
+        frames = list(
+            executor_wheels.verify_executor_imports(iter([pd.DataFrame()]), expected={"p17c_probe": expected})
+        )
+    finally:
+        sys.modules.pop("p17c_probe", None)
+
+    assert frames[0].to_dict("records") == [
+        {"module": "p17c_probe", "expected_hash": expected, "actual_hash": expected, "archive": archive.name}
+    ]
+
+
+def test_verify_executor_imports_rejects_module_outside_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    package = tmp_path / "p17c_loose" / "__init__.py"
+    package.parent.mkdir()
+    package.write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    try:
+        with pytest.raises(RuntimeError, match="did not load from a task artifact"):
+            list(executor_wheels.verify_executor_imports(iter([pd.DataFrame()]), expected={"p17c_loose": "x"}))
+    finally:
+        sys.modules.pop("p17c_loose", None)
+
+
+class _VerificationFrame:
+    def __init__(self, rows: list[dict[str, str]]) -> None:
+        self.rows = rows
+
+    def mapInPandas(self, function: object, *, schema: str) -> _VerificationFrame:
+        assert callable(function)
+        assert "actual_hash" in schema
+        return self
+
+    def collect(self) -> list[dict[str, str]]:
+        return self.rows
+
+
+class _ClassicSpark:
+    def __init__(self, rows: list[dict[str, str]]) -> None:
+        self.added: list[str] = []
+        self.rows = rows
+        self.sparkContext = SimpleNamespace(addPyFile=self.added.append)
+
+    def range(self, _count: int) -> _VerificationFrame:
+        return _VerificationFrame(self.rows)
+
+
+def test_ship_task_wheels_reuses_content_addressed_classic_pyfiles(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    profiler = tmp_path / "profiler.whl"
+    harness = tmp_path / "harness.whl"
+    _wheel(profiler, "dbldatagen_profiler", b"profiler")
+    _wheel(harness, "profiler_bench", b"harness")
+    environment = tmp_path / "site"
+    environment.mkdir()
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(environment))
+    monkeypatch.setattr(task, "EXECUTOR_ARTIFACT_ROOT", tmp_path / "artifacts")
+    expected = {
+        "dbldatagen_profiler": executor_wheels.package_hash(profiler, "dbldatagen_profiler"),
+        "profiler_bench": executor_wheels.package_hash(harness, "profiler_bench"),
+    }
+    rows = [
+        {"module": module, "expected_hash": digest, "actual_hash": digest, "archive": f"{module}.zip"}
+        for module, digest in expected.items()
+    ]
+    spark = _ClassicSpark(rows)
+
+    task._ship_task_wheels(spark, str(profiler), str(harness))
+
+    assert len(spark.added) == 2
+    assert all(path.endswith(".zip") for path in spark.added)
+    assert _digest(profiler) in Path(spark.added[0]).name
+    assert _digest(harness) in Path(spark.added[1]).name
+
+    other_task = _ClassicSpark(rows)
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(tmp_path / "other-site"))
+    task._ship_task_wheels(other_task, str(profiler), str(harness))
+
+    assert other_task.added == spark.added
+
+
+def test_ship_task_wheels_separates_distinct_builds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    baseline = tmp_path / "baseline.whl"
+    candidate = tmp_path / "candidate.whl"
+    harness = tmp_path / "harness.whl"
+    _wheel(baseline, "dbldatagen_profiler", b"build = 'baseline'")
+    _wheel(candidate, "dbldatagen_profiler", b"build = 'candidate'")
+    _wheel(harness, "profiler_bench", b"harness")
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(tmp_path / "site"))
+    monkeypatch.setattr(task, "EXECUTOR_ARTIFACT_ROOT", tmp_path / "artifacts")
+    added: dict[str, list[str]] = {}
+    for role, profiler in (("baseline", baseline), ("candidate", candidate)):
+        rows = [
+            {"module": module, "actual_hash": executor_wheels.package_hash(wheel, module), "archive": ""}
+            for module, wheel in (("dbldatagen_profiler", profiler), ("profiler_bench", harness))
+        ]
+        spark = _ClassicSpark(rows)
+        task._ship_task_wheels(spark, str(profiler), str(harness))
+        added[role] = spark.added
+
+    assert added["baseline"][0] != added["candidate"][0]
+    assert Path(added["baseline"][0]).name == f"dbldatagen_profiler-{_digest(baseline)}.zip"
+    assert Path(added["candidate"][0]).name == f"dbldatagen_profiler-{_digest(candidate)}.zip"
+    assert added["baseline"][1] == added["candidate"][1]
+    for role, profiler in (("baseline", baseline), ("candidate", candidate)):
+        assert Path(added[role][0]).read_bytes() == profiler.read_bytes()
+
+
+class _ConnectSpark:
+    def __init__(self, rows: list[dict[str, str]]) -> None:
+        self.added: tuple[tuple[str, ...], bool] | None = None
+        self.rows = rows
+
+    def addArtifacts(self, *paths: str, pyfile: bool) -> None:
+        self.added = (paths, pyfile)
+
+    def range(self, _count: int) -> _VerificationFrame:
+        return _VerificationFrame(self.rows)
+
+
+def test_ship_task_wheels_uses_connect_pyfile_artifacts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    profiler = tmp_path / "profiler.whl"
+    harness = tmp_path / "harness.whl"
+    _wheel(profiler, "dbldatagen_profiler", b"profiler")
+    _wheel(harness, "profiler_bench", b"harness")
+    environment = tmp_path / "site"
+    environment.mkdir()
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(environment))
+    monkeypatch.setattr(task, "EXECUTOR_ARTIFACT_ROOT", tmp_path / "artifacts")
+    expected = {
+        "dbldatagen_profiler": executor_wheels.package_hash(profiler, "dbldatagen_profiler"),
+        "profiler_bench": executor_wheels.package_hash(harness, "profiler_bench"),
+    }
+    rows = [
+        {"module": module, "actual_hash": digest, "archive": f"{module}.zip"} for module, digest in expected.items()
+    ]
+    spark = _ConnectSpark(rows)
+
+    task._ship_task_wheels(spark, str(profiler), str(harness))
+
+    assert spark.added is not None
+    assert spark.added[1] is True
+    assert len(spark.added[0]) == 2
+
+
+def test_ship_task_wheels_rejects_executor_hash_mismatch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    profiler = tmp_path / "profiler.whl"
+    harness = tmp_path / "harness.whl"
+    _wheel(profiler, "dbldatagen_profiler", b"profiler")
+    _wheel(harness, "profiler_bench", b"harness")
+    environment = tmp_path / "site"
+    environment.mkdir()
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(environment))
+    monkeypatch.setattr(task, "EXECUTOR_ARTIFACT_ROOT", tmp_path / "artifacts")
+    rows = [
+        {"module": module, "actual_hash": "wrong", "archive": f"{module}.zip"}
+        for module in ("dbldatagen_profiler", "profiler_bench")
+    ]
+
+    with pytest.raises(RuntimeError, match="executor package hash mismatch"):
+        task._ship_task_wheels(_ClassicSpark(rows), str(profiler), str(harness))
 
 
 def test_shared_profiles_are_keyed_by_build_hash(tmp_path: Path) -> None:
