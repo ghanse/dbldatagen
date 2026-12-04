@@ -499,10 +499,18 @@ harness. Official runs use the Databricks Asset Bundle in this directory. The bu
 all-purpose cluster lanes running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Job Compute policy,
 spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
 and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
-`Standard_E32ds_v5`; `lanes` documents the deployed lane count and defaults to **3**.
+`Standard_E32ds_v5`.
 
-Each lane has its own `benchmark_lane_N` and `tests_lane_N` jobs with `max_concurrent_runs: 1`. Every task in a run
-uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
+Each lane is its own bundle target, `lane-1`, `lane-2`, or `lane-3`, with one cluster and its own `benchmark`,
+`tests`, and `tests_fast` jobs (`max_concurrent_runs: 1`). A target has its own root
+(`~/.bundle/dbldatagen-profiler-bench/lane-N`) and deploy state, so deploying one lane never touches another
+lane's cluster, jobs, or files. Within a lane, each deploy syncs sources to `files/<deploy_id>`; the launcher
+uses the experiment id plus a random suffix, so a redeploy never rewrites files an earlier run of that lane is
+still reading. Wheels are uploaded once to content-addressed paths, `wheels/sha256/<sha256>/<name>.whl`, and never
+overwritten, so a run's wheels cannot change under it. Old `files/<deploy_id>` directories and wheels are not
+cleaned up automatically.
+
+Every task in a run uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
 different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on
 one lane; baseline and candidate cells may overlap. After fidelity finishes,
 baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
@@ -520,8 +528,8 @@ written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experim
 the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` independently on the same cluster,
 so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
 skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
-continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout and each job
-has a hard cap.
+continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout, except
+`pytest_bench` (90 minutes; it has taken up to about 70), and each job has a hard cap (3 hours for `tests`).
 
 Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
 profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
@@ -545,7 +553,7 @@ The local launcher only builds and uploads wheels, deploys the bundle, starts a 
 polls it (including transient authorization failures), and downloads benchmark results:
 
 ```bash
-profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 7200
+profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 10800
 profiler-bench-databricks tests --candidate-worktree .. --lane 3 --fast-only --timeout 7200
 profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 10800
 ```
@@ -553,8 +561,8 @@ profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --
 Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather
 than queued. The launcher prints the Jobs run URL as soon as submission succeeds. Benchmark `run.json` records the
 lane and actual cluster ID; speed isolation checks active runs only against that cluster.
-The lane resources use the isolated `gh-workspace-001-lanes` bundle target, so deploying them does not mutate the
-legacy single-cluster target or any run already active there.
+Lane targets are separate from the legacy single-cluster `gh-workspace-001` target and the retired shared
+`gh-workspace-001-lanes` target, so deploying a lane mutates neither, nor any run already active there.
 
 Speed samples retain the warmup, counts, and recorded A/B rotation. All measurements on this cluster shape form a
 new baseline and are not comparable with the former local-Spark baseline. Each result includes the full

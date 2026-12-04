@@ -19,7 +19,6 @@ from typing import Any, cast
 
 CLI = "/opt/homebrew/bin/databricks"
 PROFILE = "gh-workspace-001"
-TARGET = "gh-workspace-001-lanes"
 VOLUME_ROOT = "/Volumes/gh_workspace_001/profiler_bench"
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR", "BLOCKED"}
 DEFAULT_LANES = 3
@@ -53,10 +52,16 @@ def build_wheels(worktree: Path, destination: Path) -> dict[str, Path]:
     return built
 
 
-def _upload(local: Path, remote: str) -> str:
-    parent = remote.rsplit("/", 1)[0]
-    _run([CLI, "fs", "mkdir", f"dbfs:{parent}", "--profile", PROFILE])
-    _run([CLI, "fs", "cp", str(local), f"dbfs:{remote}", "--overwrite", "--profile", PROFILE])
+def wheel_path(wheel: Path) -> str:
+    """Returns the immutable, content-addressed Volume path for a wheel."""
+    return f"{VOLUME_ROOT}/wheels/sha256/{_sha256(wheel)}/{wheel.name}"
+
+
+def _upload(local: Path) -> str:
+    """Uploads a wheel to its content-addressed path; the CLI skips, never replaces, an existing file."""
+    remote = wheel_path(local)
+    _run([CLI, "fs", "mkdir", f"dbfs:{remote.rsplit('/', 1)[0]}", "--profile", PROFILE])
+    _run([CLI, "fs", "cp", str(local), f"dbfs:{remote}", "--profile", PROFILE])
     return remote
 
 
@@ -85,10 +90,18 @@ def ensure_new_experiment(experiment_id: str) -> None:
         raise RuntimeError(f"failed to check experiment path: {completed.stderr.strip() or completed.stdout.strip()}")
 
 
-def deploy(bundle_root: Path, variables: dict[str, str]) -> None:
-    flags = [flag for name, value in variables.items() for flag in ("--var", f"{name}={value}")]
-    _run([CLI, "bundle", "validate", "-t", TARGET, "--profile", PROFILE, *flags], cwd=bundle_root)
-    _run([CLI, "bundle", "deploy", "-t", TARGET, "--profile", PROFILE, *flags], cwd=bundle_root)
+def bundle_target(lane: int) -> str:
+    """Returns the bundle target that owns one lane's cluster, jobs, state, and files."""
+    return f"lane-{lane}"
+
+
+def deploy(bundle_root: Path, lane: int, deploy_id: str, variables: dict[str, str]) -> None:
+    """Deploys one lane, syncing sources to a directory no other lane or deploy shares."""
+    pairs = {**variables, "deploy_id": deploy_id}
+    flags = [flag for name, value in pairs.items() for flag in ("--var", f"{name}={value}")]
+    target = bundle_target(lane)
+    _run([CLI, "bundle", "validate", "-t", target, "--profile", PROFILE, *flags], cwd=bundle_root)
+    _run([CLI, "bundle", "deploy", "-t", target, "--profile", PROFILE, *flags], cwd=bundle_root)
 
 
 def _lane_job_ids() -> dict[int, set[int]]:
@@ -98,7 +111,7 @@ def _lane_job_ids() -> dict[int, set[int]]:
     jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
     for job in jobs:
         name = str((job.get("settings") or {}).get("name", ""))
-        match = re.search(rf"dbldatagen-profiler-(?:benchmark|tests(?:-fast)?)-lane-([1-3])-{re.escape(TARGET)}$", name)
+        match = re.search(r"dbldatagen-profiler-(?:benchmark|tests(?:-fast)?)-lane-([1-3])$", name)
         if match is not None:
             lanes[int(match.group(1))].add(int(job["job_id"]))
     return lanes
@@ -134,12 +147,12 @@ def select_lane(requested: int | None) -> int:
     return available
 
 
-def start(bundle_root: Path, job: str, parameters: dict[str, str]) -> int:
+def start(bundle_root: Path, lane: int, job: str, parameters: dict[str, str]) -> int:
     stream = io.StringIO()
     csv.writer(stream, lineterminator="").writerow(f"{name}={value}" for name, value in parameters.items())
     pairs = stream.getvalue()
     completed = subprocess.run(
-        [CLI, "bundle", "run", "-t", TARGET, "--profile", PROFILE, job, "--no-wait", "--params", pairs],
+        [CLI, "bundle", "run", "-t", bundle_target(lane), "--profile", PROFILE, job, "--no-wait", "--params", pairs],
         cwd=bundle_root,
         env=_environment(),
         check=True,
@@ -245,15 +258,16 @@ def main() -> int:
         temporary_path = Path(temporary)
         baseline = build_wheels(args.baseline_worktree.resolve(), temporary_path / "baseline")
         candidate = build_wheels(args.candidate_worktree.resolve(), temporary_path / "candidate")
-        remote_root = f"{VOLUME_ROOT}/wheels/{args.experiment_id}"
-        baseline_profiler = _upload(baseline["profiler"], f"{remote_root}/baseline/{baseline['profiler'].name}")
-        candidate_profiler = _upload(candidate["profiler"], f"{remote_root}/candidate/{candidate['profiler'].name}")
-        harness = _upload(baseline["harness"], f"{remote_root}/harness/{baseline['harness'].name}")
+        baseline_profiler = _upload(baseline["profiler"])
+        candidate_profiler = _upload(candidate["profiler"])
+        harness = _upload(baseline["harness"])
         baseline_sha = _sha256(baseline["profiler"])
         candidate_sha = _sha256(candidate["profiler"])
         harness_sha = _sha256(baseline["harness"])
         deploy(
             bundle_root,
+            lane,
+            f"{args.experiment_id}-{uuid.uuid4().hex[:8]}",
             {
                 "baseline_profiler_wheel": baseline_profiler,
                 "candidate_profiler_wheel": candidate_profiler,
@@ -261,7 +275,6 @@ def main() -> int:
                 "baseline_profiler_wheel_sha256": baseline_sha,
                 "candidate_profiler_wheel_sha256": candidate_sha,
                 "harness_wheel_sha256": harness_sha,
-                "lanes": str(DEFAULT_LANES),
             },
         )
         parameters = (
@@ -290,7 +303,7 @@ def main() -> int:
             }
         )
         job = "tests_fast" if args.fast_only else args.job
-        run_id = start(bundle_root, f"{job}_lane_{lane}", parameters)
+        run_id = start(bundle_root, lane, job, parameters)
         poll(run_id, args.timeout)
         if args.job == "benchmark":
             download(args.experiment_id, args.output / args.experiment_id)
