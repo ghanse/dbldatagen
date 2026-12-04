@@ -959,15 +959,46 @@ def test_relationship_key_suppression_removes_numeric_atoms(spark: SparkSession)
     profile = profile_tables(
         {
             "products": spark.range(4).selectExpr("id AS product_id"),
-            "orders": spark.range(100).selectExpr("id AS order_id", "id % 4 AS product_id"),
+            "orders": spark.range(100).selectExpr(
+                "id AS order_id", "id % 4 AS product_id", "CAST(id % 4 AS INT) AS bucket"
+            ),
         },
         detect_pii=False,
+        features=["numeric_fidelity"],
     )
     orders = next(table for table in profile.tables if table.name == "orders")
     product_id = next(column for column in orders.columns if column.name == "product_id")
+    bucket = next(column for column in orders.columns if column.name == "bucket")
 
     assert product_id.numeric is not None
     assert product_id.numeric.top_values is None
+    assert bucket.numeric is not None
+    assert bucket.numeric.top_values is not None
+
+
+def test_nested_numeric_atoms_require_numeric_fidelity_feature(spark: SparkSession) -> None:
+    frame = spark.range(100).selectExpr(
+        "array(CAST(id % 4 AS INT)) AS items",
+        "named_struct('a', CAST(id % 3 AS INT)) AS pair",
+    )
+    off = profile_dataframe("nested", frame, detect_pii=False)
+    on = profile_dataframe("nested", frame, detect_pii=False, features=["numeric_fidelity"])
+
+    assert off.tables[0].columns[0].children is not None
+    assert off.tables[0].columns[1].children is not None
+    assert off.tables[0].columns[0].children[0].numeric is not None
+    assert off.tables[0].columns[1].children[0].numeric is not None
+    assert off.tables[0].columns[0].children[0].numeric.top_values is None
+    assert off.tables[0].columns[1].children[0].numeric.top_values is None
+
+    assert on.tables[0].columns[0].children is not None
+    assert on.tables[0].columns[1].children is not None
+    items = on.tables[0].columns[0].children[0].numeric
+    field_a = on.tables[0].columns[1].children[0].numeric
+    assert items is not None and items.top_values is not None
+    assert field_a is not None and field_a.top_values is not None
+    assert {entry.value for entry in items.top_values} == {0, 1, 2, 3}
+    assert {entry.value for entry in field_a.top_values} == {0, 1, 2}
 
 
 def test_nested_integer_children_get_histograms(spark: SparkSession) -> None:
