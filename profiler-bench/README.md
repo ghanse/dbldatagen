@@ -428,7 +428,7 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
 5. **Structural generalization (sensitive columns).** Columns the manifest marks `direct_identifier`, `secret`, or
    `free_text` may only carry generalized patterns (spec 0.2.0). After dropping group syntax and anchors, and folding
    single-character and case-only classes such as `[jJ]` into literals, the pattern must not contain a literal letter
-   or digit, a literal outside the structural punctuation set `@ . - _ / : + ( )` and space, an alternation, or a
+   or digit, a literal outside the structural punctuation set `@ . - _ / : + ( ) ,` and space, an alternation, or a
    back-reference. Allowed atoms are character classes with at least two distinct case-folded members, `.`, `\d` /
    `\w` / `\s`, and their negations, with any quantifier, plus those structural punctuation literals (including the
    escaped and class spellings `\.`, `\+`, `\(`, `\)`, `\-`, `[@]`, `[ ]`). A violation fails both profile checks with
