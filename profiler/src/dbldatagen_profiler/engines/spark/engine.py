@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Context, Decimal
 from fractions import Fraction
 from itertools import combinations
 from math import isfinite, sqrt
@@ -100,6 +100,10 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
 # copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
 _CATEGORICAL_STRUCTURE = "categorical_structure"
+_NUMERIC_FIDELITY = "numeric_fidelity"
+# percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
+# wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
+_DOUBLE_EXACT_DIGITS = 15
 _MAX_PAIRWISE_STRING_COLUMNS = 50
 _MAX_COPY_RATE_EXCESS = Fraction(1, 100)
 _MAX_PAIRWISE_SUB_K_MASS = _MAX_COPY_RATE_EXCESS / 2
@@ -175,6 +179,7 @@ def profile_tables(
         raise ValueError("max_top_values must be at least 1")
     features = normalize_features(features)
     categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
+    numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -191,6 +196,7 @@ def profile_tables(
                 emit_string_values=detect_pii,
                 max_top_values=max_top_values,
                 categorical_structure=categorical_structure,
+                numeric_fidelity=numeric_fidelity,
             )
             for name, frame in tables.items()
         ]
@@ -288,6 +294,7 @@ def _profile_table(
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
+    numeric_fidelity: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -327,7 +334,15 @@ def _profile_table(
         _collect_order_sensitive_aggregates(
             df,
             [
-                (support[index], *_order_sensitive_expressions(df[field.name], field.dataType, index))
+                (
+                    support[index],
+                    *_order_sensitive_expressions(
+                        df[field.name],
+                        field.dataType,
+                        index,
+                        _exact_quantile_support(field.dataType, support[index], numeric_fidelity),
+                    ),
+                )
                 for index, field in enumerate(fields)
             ]
             + [
@@ -356,6 +371,7 @@ def _profile_table(
             emit_string_values=emit_string_values,
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
+            numeric_fidelity=numeric_fidelity,
         )
         for index, field in enumerate(df.schema.fields)
     ]
@@ -1326,16 +1342,25 @@ def _approx_top_k(column: Column, prefix: str, items: int) -> Column:
 
 
 def _order_sensitive_expressions(
-    column: Column, data_type: T.DataType, index: int
+    column: Column, data_type: T.DataType, index: int, exact_quantile_support: int | None = None
 ) -> tuple[list[Column], list[Column]]:
-    """Returns a column's order-sensitive aggregates and the orderable inputs they are computed from."""
+    """Returns a column's order-sensitive aggregates and the orderable inputs they are computed from.
+
+    With `exact_quantile_support` (the column's non-null count), numeric quantiles are the exact values at the
+    nearest ranks of `_NUMERIC_QUANTILE_GRID` (see `_exact_quantile_ranks`) instead of a double-valued sketch.
+    """
     prefix = f"c{index}"
     if isinstance(data_type, _NUMERIC_TYPES):
         approximate = column.cast("double")
+        quantiles = (
+            F.percentile_approx(column, list(_NUMERIC_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles")
+            if exact_quantile_support is None
+            else _exact_quantile_values(column, exact_quantile_support).alias(f"{prefix}_exact_quantiles")
+        )
         return [column], [
             F.avg(approximate).alias(f"{prefix}_mean"),
             F.stddev_samp(approximate).alias(f"{prefix}_stddev"),
-            F.percentile_approx(column, list(_NUMERIC_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles"),
+            quantiles,
         ]
     if isinstance(data_type, _string_types()):
         length = F.length(column)
@@ -1354,6 +1379,49 @@ def _order_sensitive_expressions(
     return [], []
 
 
+def _exact_quantile_support(data_type: T.DataType, support: int, numeric_fidelity: bool) -> int | None:
+    """Returns the support to compute exact quantiles over, or None to keep the double-valued sketch.
+
+    Only decimals wider than a double's exact digits qualify, and only on the deterministic single-partition path,
+    whose bound also caps the single-task sort of their values.
+    """
+    if (
+        numeric_fidelity
+        and isinstance(data_type, T.DecimalType)
+        and data_type.precision > _DOUBLE_EXACT_DIGITS
+        and 0 < support <= _DETERMINISTIC_MAX_VALUES
+    ):
+        return support
+    return None
+
+
+def _exact_quantile_ranks(support: int) -> list[int]:
+    """Returns the 1-based nearest rank `max(1, ceil(q * support))` of every `_NUMERIC_QUANTILE_GRID` point."""
+    return [max(1, -(-step * support // _NUMERIC_QUANTILE_STEPS)) for step in range(_NUMERIC_QUANTILE_STEPS + 1)]
+
+
+def _exact_quantile_values(column: Column, support: int) -> Column:
+    """Returns the sorted non-null values at the distinct ranks of `_exact_quantile_ranks`, in rank order."""
+    positions = sorted({rank - 1 for rank in _exact_quantile_ranks(support)})
+    return F.filter(F.sort_array(F.collect_list(column)), lambda _, position: position.isin(positions))
+
+
+def _aligned_exact_quantiles(values: Mapping[str, Any], prefix: str, data_type: T.DecimalType) -> list[Any] | None:
+    """Expands collected exact quantile values to one value per `_NUMERIC_QUANTILE_GRID` point.
+
+    PySpark can return small decimals with extra trailing zeros (`7.00E-10` for scale 10); they are requantized to the
+    column scale, which is exact for values of the column.
+    """
+    exact = values.get(f"{prefix}_exact_quantiles")
+    if exact is None:
+        return None
+    quantum = Decimal(1).scaleb(-data_type.scale)
+    context = Context(prec=data_type.precision)
+    ranks = _exact_quantile_ranks(int(values[f"{prefix}_non_null"]))
+    by_rank = dict(zip(sorted(set(ranks)), (value.quantize(quantum, context=context) for value in exact), strict=True))
+    return [by_rank[rank] for rank in ranks]
+
+
 def _column_from_aggregate(
     field: T.StructField,
     values: Mapping[str, Any],
@@ -1367,6 +1435,7 @@ def _column_from_aggregate(
     quantile_width: float = 0.0,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
+    numeric_fidelity: bool = False,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -1399,7 +1468,7 @@ def _column_from_aggregate(
     if isinstance(field.dataType, (T.StructType, T.ArrayType, T.MapType)):
         nested_df = df if nested else df.select(df[field.name].alias(_VALUE))
         attributes["children"] = _profile_children(
-            nested_df, field, privacy, emit_string_values, max_top_values, categorical_structure
+            nested_df, field, privacy, emit_string_values, max_top_values, categorical_structure, numeric_fidelity
         )
     return ColumnProfile(**attributes)
 
@@ -1411,6 +1480,7 @@ def _profile_children(
     emit_string_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
+    numeric_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
@@ -1419,7 +1489,9 @@ def _profile_children(
             (T.StructField(child.name, child.dataType, child.nullable), value.getField(child.name))
             for child in data_type.fields
         ]
-        return _profile_nested_fields(df, fields, privacy, emit_string_values, max_top_values, categorical_structure)
+        return _profile_nested_fields(
+            df, fields, privacy, emit_string_values, max_top_values, categorical_structure, numeric_fidelity
+        )
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
         return _profile_nested_fields(
@@ -1429,6 +1501,7 @@ def _profile_children(
             emit_string_values,
             max_top_values,
             categorical_structure,
+            numeric_fidelity,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -1443,6 +1516,7 @@ def _profile_children(
         emit_string_values,
         max_top_values,
         categorical_structure,
+        numeric_fidelity,
     )
 
 
@@ -1453,6 +1527,7 @@ def _profile_nested_fields(
     emit_string_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
+    numeric_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
@@ -1489,7 +1564,15 @@ def _profile_nested_fields(
         _collect_order_sensitive_aggregates(
             df,
             [
-                (values[f"c{index}_non_null"], *_order_sensitive_expressions(column, field.dataType, index))
+                (
+                    values[f"c{index}_non_null"],
+                    *_order_sensitive_expressions(
+                        column,
+                        field.dataType,
+                        index,
+                        _exact_quantile_support(field.dataType, values[f"c{index}_non_null"], numeric_fidelity),
+                    ),
+                )
                 for index, (field, column) in enumerate(children)
             ],
         )
@@ -1507,6 +1590,7 @@ def _profile_nested_fields(
             emit_string_values=emit_string_values,
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
+            numeric_fidelity=numeric_fidelity,
         )
         for index, (field, column) in enumerate(children)
     ]
@@ -1976,6 +2060,9 @@ def _numeric_stats(
 ) -> NumericStats:
     include_extremes = privacy.extremes != ValueTreatment.SUPPRESSED
     histogram = _histogram(values.get(f"{prefix}_value_counts"), data_type, privacy)
+    exact = _aligned_exact_quantiles(values, prefix, data_type) if isinstance(data_type, T.DecimalType) else None
+    if exact is not None:
+        values = {**values, f"{prefix}_quantiles": exact}
     raw_quantiles = (
         None if histogram else _supported_quantiles(values, prefix, privacy, _NUMERIC_QUANTILE_GRID, quantile_width)
     )

@@ -58,7 +58,7 @@ names fail loudly. Allowed groups:
 |---|---|
 | `string_fidelity` | String length variance and later string work |
 | `categorical_structure` | Categorical pair dependence and wide categorical levels |
-| `numeric_fidelity` | k-safe numeric atoms |
+| `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
 With a group off, profile output is byte-identical to a build without that group's code. Use
@@ -355,6 +355,12 @@ however they are partitioned or ordered; the cost is a single-task sort of up to
 level, a cap chosen to bound that sort's time and memory on wide tables. Columns and pairs above the threshold share one
 distributed aggregate; their moments and quantiles may vary slightly from run to run. Counts, distinct counts, min, max,
 and histograms are exact and stay in the distributed aggregates.
+
+`percentile_approx` computes through double, which loses digits beyond 15 and overflows at the `decimal(38, s)`
+extremes, so such columns publish no quantiles by default. With `numeric_fidelity`, decimals with precision above 15
+and at most 1,000,000 non-null values take exact quantiles in the same single-task aggregate instead: the value at the
+nearest rank `max(1, ceil(q * non_null))` of their sorted values for every grid point, then the same k thinning and
+extremes suppression. The sort holds the column's non-null values in memory in that one task.
 
 Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles. Spark 4.1+ folds their
 counts into the same chunked aggregate as string counts; older sessions use one grouped fallback job per table or
