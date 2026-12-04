@@ -11,6 +11,7 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from profiler_bench.catalog import registry
@@ -50,6 +51,39 @@ def test_package_hash_covers_package_paths_and_contents(tmp_path: Path) -> None:
     assert executor_wheels.package_hash(first, "dbldatagen_profiler") != executor_wheels.package_hash(
         second, "dbldatagen_profiler"
     )
+
+
+def test_verify_executor_imports_hashes_the_loaded_archive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    archive = tmp_path / "p17c_probe-abc.zip"
+    _wheel(archive, "p17c_probe", b"build = 1")
+    monkeypatch.syspath_prepend(str(archive))
+    expected = executor_wheels.package_hash(archive, "p17c_probe")
+
+    try:
+        frames = list(
+            executor_wheels.verify_executor_imports(iter([pd.DataFrame()]), expected={"p17c_probe": expected})
+        )
+    finally:
+        sys.modules.pop("p17c_probe", None)
+
+    assert frames[0].to_dict("records") == [
+        {"module": "p17c_probe", "expected_hash": expected, "actual_hash": expected, "archive": archive.name}
+    ]
+
+
+def test_verify_executor_imports_rejects_module_outside_archive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    package = tmp_path / "p17c_loose" / "__init__.py"
+    package.parent.mkdir()
+    package.write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    try:
+        with pytest.raises(RuntimeError, match="did not load from a task artifact"):
+            list(executor_wheels.verify_executor_imports(iter([pd.DataFrame()]), expected={"p17c_loose": "x"}))
+    finally:
+        sys.modules.pop("p17c_loose", None)
 
 
 class _VerificationFrame:
@@ -108,6 +142,33 @@ def test_ship_task_wheels_reuses_content_addressed_classic_pyfiles(
     task._ship_task_wheels(other_task, str(profiler), str(harness))
 
     assert other_task.added == spark.added
+
+
+def test_ship_task_wheels_separates_distinct_builds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    baseline = tmp_path / "baseline.whl"
+    candidate = tmp_path / "candidate.whl"
+    harness = tmp_path / "harness.whl"
+    _wheel(baseline, "dbldatagen_profiler", b"build = 'baseline'")
+    _wheel(candidate, "dbldatagen_profiler", b"build = 'candidate'")
+    _wheel(harness, "profiler_bench", b"harness")
+    monkeypatch.setenv(task.TASK_SITE_ENV, str(tmp_path / "site"))
+    monkeypatch.setattr(task, "EXECUTOR_ARTIFACT_ROOT", tmp_path / "artifacts")
+    added: dict[str, list[str]] = {}
+    for role, profiler in (("baseline", baseline), ("candidate", candidate)):
+        rows = [
+            {"module": module, "actual_hash": executor_wheels.package_hash(wheel, module), "archive": ""}
+            for module, wheel in (("dbldatagen_profiler", profiler), ("profiler_bench", harness))
+        ]
+        spark = _ClassicSpark(rows)
+        task._ship_task_wheels(spark, str(profiler), str(harness))
+        added[role] = spark.added
+
+    assert added["baseline"][0] != added["candidate"][0]
+    assert Path(added["baseline"][0]).name == f"dbldatagen_profiler-{_digest(baseline)}.zip"
+    assert Path(added["candidate"][0]).name == f"dbldatagen_profiler-{_digest(candidate)}.zip"
+    assert added["baseline"][1] == added["candidate"][1]
+    for role, profiler in (("baseline", baseline), ("candidate", candidate)):
+        assert Path(added[role][0]).read_bytes() == profiler.read_bytes()
 
 
 class _ConnectSpark:

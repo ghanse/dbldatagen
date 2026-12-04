@@ -129,7 +129,7 @@ def _ship_task_wheels(spark: Any, profiler_wheel: str, harness_wheel: str) -> No
         artifacts.append(str(artifact_path))
     try:
         context = spark.sparkContext
-    except Exception:
+    except AttributeError:
         spark.addArtifacts(*artifacts, pyfile=True)
     else:
         for artifact_path_text in artifacts:
