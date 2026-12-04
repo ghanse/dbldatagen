@@ -7,6 +7,7 @@ import math
 import re
 import string
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -315,22 +316,115 @@ def _apply_repetition(
     while int(maximums.sum()) < count:
         minimums = np.append(minimums, buckets[-1].min)
         maximums = np.append(maximums, buckets[-1].max if buckets[-1].max is not None else count)
+    capacity = _integer_capacity(column)
+    if capacity is not None and len(minimums) > capacity:
+        positions = np.linspace(0, len(minimums) - 1, capacity, dtype=int)
+        minimums, maximums = minimums[positions], maximums[positions]
+        report.add(path, "approximated", "repetition.distinct_count")
     counts = minimums.copy()
+    if int(maximums.sum()) < count:
+        maximums[-1] = count
+        report.add(path, "approximated", "repetition.distinct_count")
     _adjust_variable_counts(counts, count, minimums, maximums, rng)
-    pool: list[Any] = []
-    for index in range(len(counts)):
-        candidate = values[index % len(values)]
-        if candidate in pool:
-            candidate = _unique_value(candidate, index, column, pool)
-            while candidate in pool:
-                candidate = _unique_value(candidate, index + len(pool), column, pool)
-        pool.append(candidate)
+    pool = _distinct_repetition_values(column, len(counts), rng, report, path)
+    if not pool:
+        report.add(path, "unmet", "repetition")
+        return values
+    if len(pool) < len(counts):
+        positions = np.linspace(0, len(counts) - 1, len(pool), dtype=int)
+        counts, minimums, maximums = counts[positions], minimums[positions], maximums[positions]
+        maximums[-1] = count
+        counts = minimums.copy()
+        _adjust_variable_counts(counts, count, minimums, maximums, rng)
+        report.add(path, "approximated", "repetition.distinct_count")
     result = [value for value, repeats in zip(pool, counts, strict=True) for _ in range(int(repeats))]
     rng.shuffle(result)
     report.add(path, "used", "repetition")
     if column.distinct_count is not None:
         report.add(path, "used", "distinct_count")
     return result
+
+
+def _distinct_repetition_values(
+    column: ColumnProfile,
+    target: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[Any]:
+    """Draws distinct repetition atoms from the column's normal value generator."""
+    bounds = _integer_bounds(column)
+    pool: list[Any] = []
+    seen: set[Any] = set()
+
+    def accept(candidates: Iterable[Any]) -> None:
+        for candidate in candidates:
+            if candidate is None or candidate in seen:
+                continue
+            if bounds is not None and not bounds[0] <= candidate <= bounds[1]:
+                continue
+            seen.add(candidate)
+            pool.append(candidate)
+            if len(pool) == target:
+                return
+
+    generator_column = column.model_copy(update={"repetition": None, "distinct_count": None})
+    if bounds is not None and not _has_integer_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
+        accept(bounds[0] + index for index in range(target))
+        return pool
+    stalled = 0
+    while len(pool) < target and stalled < 8:
+        before = len(pool)
+        batch_size = max(32, (target - len(pool)) * 4)
+        if column.logical_type == LogicalType.STRING:
+            candidates = _string_values(generator_column, batch_size, rng, report, path)
+        else:
+            candidates = _ordered_values(generator_column, batch_size, rng, report, path, None)
+        accept(candidates)
+        stalled = stalled + 1 if len(pool) == before else 0
+    if len(pool) < target and bounds is not None and _has_integer_range_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
+        accept(bounds[0] + index for index in range(target))
+    return pool
+
+
+def _has_integer_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(stats and (stats.histogram or stats.quantiles or (stats.min is not None and stats.max is not None)))
+
+
+def _has_integer_range_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(
+        stats and not stats.histogram and not stats.quantiles and stats.min is not None and stats.max is not None
+    )
+
+
+def _integer_capacity(column: ColumnProfile) -> int | None:
+    bounds = _integer_bounds(column)
+    return None if bounds is None else bounds[1] - bounds[0] + 1
+
+
+def _integer_bounds(column: ColumnProfile) -> tuple[int, int] | None:
+    limits = {
+        LogicalType.INT8: (-(2**7), 2**7 - 1),
+        LogicalType.INT16: (-(2**15), 2**15 - 1),
+        LogicalType.INT32: (-(2**31), 2**31 - 1),
+        LogicalType.INT64: (-(2**63), 2**63 - 1),
+        LogicalType.UINT8: (0, 2**8 - 1),
+        LogicalType.UINT16: (0, 2**16 - 1),
+        LogicalType.UINT32: (0, 2**32 - 1),
+        LogicalType.UINT64: (0, 2**64 - 1),
+    }
+    if column.logical_type not in limits:
+        return None
+    low, high = limits[column.logical_type]
+    if column.numeric and column.numeric.min is not None:
+        low = max(low, int(_literal(column.numeric.min, column)))
+    if column.numeric and column.numeric.max is not None:
+        high = min(high, int(_literal(column.numeric.max, column)))
+    return low, high
 
 
 def _ordered_values(

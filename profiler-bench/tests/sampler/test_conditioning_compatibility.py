@@ -19,6 +19,7 @@ def test_unconditioned_sampler_is_byte_identical_to_frozen_p14(
     name: str, spark: SparkSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile = profile_tables(load(name, "xs", 0, spark), detect_pii=False)
+    assert all(column.repetition is None for table in profile.tables for column in table.columns)
     assert all(relationship.conditioning is None for relationship in profile.relationships or [])
     current = core.sample(profile, spark, seed=41)
 
