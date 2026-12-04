@@ -362,6 +362,13 @@ and at most 1,000,000 non-null values take exact quantiles in the same single-ta
 nearest rank `max(1, ceil(q * non_null))` of their sorted values for every grid point, then the same k thinning and
 extremes suppression. The sort holds the column's non-null values in memory in that one task.
 
+With the `numeric_fidelity` feature enabled on Spark 4.1+, numeric columns with 2 to 1,024 exact distinct values also
+use folded `approx_top_k` counts from the existing aggregate. The profiler emits typed `numeric.top_values` only when
+values occurring at least k times cover at least 90% of the non-null rows; remaining mass continues to use the
+column's histogram or quantiles. Under suppressed extremes, exact min and max values are removed before the coverage
+gate. Int64 and decimal atoms use the same lossless string encoding as other numeric literals, and PII-protected
+columns publish no atoms.
+
 Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles. Spark 4.1+ folds their
 counts into the same chunked aggregate as string counts; older sessions use one grouped fallback job per table or
 nested level. Each bin starts as one value and

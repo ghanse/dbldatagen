@@ -34,6 +34,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     NumericStats,
+    NumericValueFrequency,
     Pattern,
     PrivacyPolicy,
     Profile,
@@ -90,6 +91,7 @@ _DENSE_QUANTILE_MAX_COLUMNS = 50
 _WIDE_TABLE_QUANTILE_WIDTH = 0.05
 _QUANTILE_ACCURACY = 10_000
 _HISTOGRAM_MAX_DISTINCT = 64
+_NUMERIC_TOP_VALUES_MAX_DISTINCT = 1024
 DEFAULT_MAX_TOP_VALUES = 100
 _MAX_LITERAL_STRING_COLUMNS = 16
 _MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
@@ -119,6 +121,7 @@ _RESIDUAL = object()
 # Spark 4.1 ApproxTopK is exact when every observed distinct value fits in the
 # tracked set. Null is an item, so reserve one slot beyond the 64-value ceiling.
 _APPROX_TOP_K_VERSION = (4, 1)
+_NUMERIC_APPROX_TOP_K_ITEMS = _NUMERIC_TOP_VALUES_MAX_DISTINCT + 1
 _APPROX_TOP_K_ITEMS = _HISTOGRAM_MAX_DISTINCT + 1
 _FOLD_VALUE_COUNTS_CACHE: dict[int, bool] = {}
 
@@ -194,6 +197,7 @@ def profile_tables(
                 analyses.get(name),
                 pii_policy,
                 emit_string_values=detect_pii,
+                emit_numeric_values=numeric_fidelity,
                 max_top_values=max_top_values,
                 categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
@@ -291,6 +295,7 @@ def _profile_table(
     analysis: tuple[dict[str, Any], list[tuple[list[str], float, int]]] | None,
     pii_policy: PiiPolicy | None,
     emit_string_values: bool = True,
+    emit_numeric_values: bool = False,
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
@@ -322,10 +327,12 @@ def _profile_table(
             df,
             aggregate_columns_per_chunk,
             include_string_counts=include_string_counts,
+            include_numeric_counts=emit_numeric_values,
             max_top_values=max_top_values,
         ),
         privacy,
         include_strings=emit_string_values,
+        include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
         categorical_structure=categorical_structure,
     )
@@ -369,6 +376,7 @@ def _profile_table(
             df=df,
             quantile_width=quantile_width,
             emit_string_values=emit_string_values,
+            emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
@@ -417,6 +425,7 @@ def _collect_column_aggregates(
     columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     *,
     include_string_counts: bool = False,
+    include_numeric_counts: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> dict[str, Any]:
     """Collects bounded aggregate plans in schema order, rescanning ``df`` for each chunk.
@@ -440,6 +449,7 @@ def _collect_column_aggregates(
                 index,
                 fold_value_counts=fold_value_counts,
                 include_string_counts=include_string_counts,
+                include_numeric_counts=include_numeric_counts,
                 max_top_values=max_top_values,
             )
         ]
@@ -764,7 +774,7 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             updates: dict[str, Any] = {}
             if column.numeric is not None:
                 updates["numeric"] = column.numeric.model_copy(
-                    update={"min": None, "max": None, "quantiles": None, "histogram": None}
+                    update={"min": None, "max": None, "quantiles": None, "histogram": None, "top_values": None}
                 )
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
@@ -1218,12 +1228,15 @@ def _protect_column(
     if protect:
         if column.numeric is not None:
             updates["numeric"] = column.numeric.model_copy(
-                update={"min": None, "max": None, "quantiles": None, "histogram": None}
+                update={"min": None, "max": None, "quantiles": None, "histogram": None, "top_values": None}
             )
         if column.temporal is not None:
             updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
     if forbid_literals and column.string is not None:
         updates["string"] = column.string.model_copy(update={"top_values": None})
+    if column.numeric is not None and column.numeric.top_values and (semantic is not None or forbid_literals):
+        numeric = updates.get("numeric", column.numeric)
+        updates["numeric"] = numeric.model_copy(update={"top_values": None})
     if column.children is not None:
         updates["children"] = [
             _protect_column(
@@ -1295,6 +1308,7 @@ def _aggregate_expressions(
     *,
     fold_value_counts: bool = False,
     include_string_counts: bool = False,
+    include_numeric_counts: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> list[Column]:
     prefix = f"c{index}"
@@ -1313,7 +1327,10 @@ def _aggregate_expressions(
     if isinstance(data_type, _NUMERIC_TYPES):
         expressions.extend([F.min(column).alias(f"{prefix}_min"), F.max(column).alias(f"{prefix}_max")])
         if isinstance(data_type, tuple(_INTEGER_BITS)) and fold_value_counts:
-            expressions.append(_approx_top_k(column.cast("long"), prefix, _APPROX_TOP_K_ITEMS))
+            items = _NUMERIC_APPROX_TOP_K_ITEMS if include_numeric_counts else _APPROX_TOP_K_ITEMS
+            expressions.append(_approx_top_k(column.cast("long"), prefix, items))
+        elif fold_value_counts and include_numeric_counts:
+            expressions.append(_approx_top_k(column, prefix, _NUMERIC_APPROX_TOP_K_ITEMS))
     elif isinstance(data_type, _string_types()):
         length = F.length(column)
         expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
@@ -1432,6 +1449,7 @@ def _column_from_aggregate(
     nested: bool,
     df: DataFrame,
     emit_string_values: bool,
+    emit_numeric_values: bool,
     quantile_width: float = 0.0,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
@@ -1468,7 +1486,14 @@ def _column_from_aggregate(
     if isinstance(field.dataType, (T.StructType, T.ArrayType, T.MapType)):
         nested_df = df if nested else df.select(df[field.name].alias(_VALUE))
         attributes["children"] = _profile_children(
-            nested_df, field, privacy, emit_string_values, max_top_values, categorical_structure, numeric_fidelity
+            nested_df,
+            field,
+            privacy,
+            emit_string_values,
+            emit_numeric_values,
+            max_top_values,
+            categorical_structure,
+            numeric_fidelity,
         )
     return ColumnProfile(**attributes)
 
@@ -1478,6 +1503,7 @@ def _profile_children(
     field: T.StructField,
     privacy: PrivacyPolicy,
     emit_string_values: bool,
+    emit_numeric_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
@@ -1490,7 +1516,14 @@ def _profile_children(
             for child in data_type.fields
         ]
         return _profile_nested_fields(
-            df, fields, privacy, emit_string_values, max_top_values, categorical_structure, numeric_fidelity
+            df,
+            fields,
+            privacy,
+            emit_string_values,
+            emit_numeric_values,
+            max_top_values,
+            categorical_structure,
+            numeric_fidelity,
         )
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
@@ -1499,6 +1532,7 @@ def _profile_children(
             [(T.StructField("element", data_type.elementType, data_type.containsNull), child_df[_VALUE])],
             privacy,
             emit_string_values,
+            emit_numeric_values,
             max_top_values,
             categorical_structure,
             numeric_fidelity,
@@ -1514,6 +1548,7 @@ def _profile_children(
         ],
         privacy,
         emit_string_values,
+        emit_numeric_values,
         max_top_values,
         categorical_structure,
         numeric_fidelity,
@@ -1525,6 +1560,7 @@ def _profile_nested_fields(
     children: list[tuple[T.StructField, Column]],
     privacy: PrivacyPolicy,
     emit_string_values: bool,
+    emit_numeric_values: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
@@ -1548,6 +1584,7 @@ def _profile_nested_fields(
                 index,
                 fold_value_counts=fold_value_counts,
                 include_string_counts=include_string_counts,
+                include_numeric_counts=emit_numeric_values,
                 max_top_values=max_top_values,
             )
         )
@@ -1557,6 +1594,7 @@ def _profile_nested_fields(
         _collect_aggregate(df, expressions),
         privacy,
         include_strings=emit_string_values,
+        include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
         categorical_structure=categorical_structure,
     )
@@ -1588,6 +1626,7 @@ def _profile_nested_fields(
             nested=True,
             df=df.select(column.alias(_VALUE)),
             emit_string_values=emit_string_values,
+            emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
@@ -1675,6 +1714,7 @@ def _with_value_counts(
     privacy: PrivacyPolicy,
     *,
     include_strings: bool,
+    include_numeric: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
 ) -> dict[str, Any]:
@@ -1690,14 +1730,40 @@ def _with_value_counts(
     ]
     result = dict(values)
     fold_value_counts = _fold_value_counts(df.sparkSession)
-    if eligible and fold_value_counts:
-        for prefix, _ in eligible:
+    numeric_columns = [
+        (prefix, data_type)
+        for prefix, _, data_type in columns
+        if include_numeric
+        and privacy.enumerations != ValueTreatment.SUPPRESSED
+        and isinstance(data_type, _NUMERIC_TYPES)
+        and 2 <= int(values[f"{prefix}_distinct"]) <= _NUMERIC_TOP_VALUES_MAX_DISTINCT
+    ]
+    if fold_value_counts:
+        numeric_prefixes = {prefix for prefix, _ in numeric_columns}
+        eligible_prefixes = {prefix for prefix, _ in eligible}
+        folded_prefixes = [
+            prefix for prefix, _, _ in columns if prefix in numeric_prefixes or prefix in eligible_prefixes
+        ]
+        exact_counts: dict[str, list[tuple[Any, int]]] = {}
+        for prefix in folded_prefixes:
             pairs = _value_counts_from_top_k(values.get(f"{prefix}_top_k"))
             distinct = int(values[f"{prefix}_distinct"])
             if pairs is not None and len(pairs) == distinct:
-                result[f"{prefix}_value_counts"] = sorted(
-                    ((int(value), count) for value, count in pairs), key=lambda pair: pair[0]
+                exact_counts[prefix] = pairs
+        result.update(
+            {
+                f"{prefix}_numeric_top_value_counts": exact_counts[prefix]
+                for prefix in numeric_prefixes & exact_counts.keys()
+            }
+        )
+        result.update(
+            {
+                f"{prefix}_value_counts": sorted(
+                    ((int(value), count) for value, count in exact_counts[prefix]), key=lambda pair: pair[0]
                 )
+                for prefix in eligible_prefixes & exact_counts.keys()
+            }
+        )
     elif eligible:
         entries = F.explode(
             F.array(
@@ -2059,6 +2125,7 @@ def _numeric_stats(
     quantile_width: float = 0.0,
 ) -> NumericStats:
     include_extremes = privacy.extremes != ValueTreatment.SUPPRESSED
+    top_values = _numeric_top_values(values, prefix, data_type, privacy)
     histogram = _histogram(values.get(f"{prefix}_value_counts"), data_type, privacy)
     exact = _aligned_exact_quantiles(values, prefix, data_type) if isinstance(data_type, T.DecimalType) else None
     if exact is not None:
@@ -2081,7 +2148,43 @@ def _numeric_stats(
             values.get(f"{prefix}_max"),
         ),
         histogram=histogram,
+        top_values=top_values,
     )
+
+
+def _numeric_top_values(
+    values: Mapping[str, Any], prefix: str, data_type: T.DataType, privacy: PrivacyPolicy
+) -> list[NumericValueFrequency] | None:
+    """Returns exact, typed atoms when k-safe numeric values cover at least 90% of non-null rows."""
+    counts = values.get(f"{prefix}_numeric_top_value_counts")
+    non_null = int(values[f"{prefix}_non_null"])
+    if not counts or non_null <= 0:
+        return None
+    minimum, maximum = values.get(f"{prefix}_min"), values.get(f"{prefix}_max")
+    suppress_extremes = privacy.extremes == ValueTreatment.SUPPRESSED
+    safe = []
+    for value, count in counts:
+        encoded = _encode_numeric_atom(value, data_type)
+        if (
+            count >= privacy.min_value_count
+            and encoded is not None
+            and not (suppress_extremes and value in (minimum, maximum))
+        ):
+            safe.append((value, encoded, count))
+    if sum(count for _, _, count in safe) * _MIN_CATEGORICAL_COVERAGE_DENOMINATOR < (
+        non_null * _MIN_CATEGORICAL_COVERAGE_NUMERATOR
+    ):
+        return None
+    safe.sort(key=lambda item: (-item[2], Decimal(str(item[0]))))
+    return [NumericValueFrequency(value=encoded, frequency=count / non_null) for _, encoded, count in safe]
+
+
+def _encode_numeric_atom(value: object, data_type: T.DataType) -> int | float | str | None:
+    """Encodes an exact numeric atom without rounding floating-point values like approximate moments."""
+    if isinstance(data_type, (T.FloatType, T.DoubleType)):
+        atom = float(str(value))
+        return atom if isfinite(atom) else None
+    return _encode_numeric(value, data_type)
 
 
 def _histogram(counts: list[tuple[int, int]] | None, data_type: T.DataType, privacy: PrivacyPolicy) -> Histogram | None:

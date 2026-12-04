@@ -862,6 +862,114 @@ def test_high_cardinality_and_non_integer_columns_keep_quantiles(spark: SparkSes
     assert all(column.numeric is not None and column.numeric.quantiles for column in columns)
 
 
+def test_k_safe_numeric_atoms_cover_integer_decimal_float_and_long_tail(spark: SparkSession) -> None:
+    frame = spark.range(1000).selectExpr(
+        "CAST(id % 76 AS INT) AS zip",
+        "CAST(id % 8 AS DECIMAL(12,2)) AS amount",
+        "CAST(id % 5 AS DOUBLE) AS category",
+        "IF(id < 920, CAST(id % 4 AS DOUBLE) * 0.5, 1000.0 + id) AS fare_amount",
+        "IF(id % 2 = 0, 0.12345678901234566D, 0.9876543210987654D) AS exact_float",
+    )
+    columns = profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns
+    numeric = [column.numeric for column in columns if column.numeric is not None]
+
+    assert [len(stats.top_values or []) for stats in numeric] == [76, 8, 5, 4, 2]
+    assert all(stats.quantiles for stats in numeric)
+    assert {entry.value for entry in numeric[0].top_values or []} == set(range(76))
+    assert {entry.value for entry in numeric[1].top_values or []} == {f"{value}.00" for value in range(8)}
+    assert {entry.value for entry in numeric[3].top_values or []} == {0.0, 0.5, 1.0, 1.5}
+    assert float(sum(entry.frequency for entry in numeric[3].top_values or [])) == pytest.approx(0.92)
+    assert {entry.value for entry in numeric[4].top_values or []} == {0.12345678901234566, 0.9876543210987654}
+    load_profile(
+        dump_profile(profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"])), strict=True
+    )
+
+
+def test_numeric_atoms_require_ninety_percent_coverage_and_respect_suppressed_extremes(
+    spark: SparkSession,
+) -> None:
+    sparse = spark.range(1000).selectExpr("IF(id < 899, CAST(id % 4 AS DOUBLE), 1000.0 + id) AS x")
+    sparse_stats = (
+        profile_dataframe("sparse", sparse, detect_pii=False, features=["numeric_fidelity"])
+        .tables[0]
+        .columns[0]
+        .numeric
+    )
+    assert sparse_stats is not None and sparse_stats.top_values is None
+
+    above_cap = spark.range(10_250).selectExpr("CAST(id % 1025 AS DOUBLE) AS x")
+    cap_stats = (
+        profile_dataframe("above_cap", above_cap, detect_pii=False, features=["numeric_fidelity"])
+        .tables[0]
+        .columns[0]
+        .numeric
+    )
+    assert cap_stats is not None and cap_stats.top_values is None
+
+    private = spark.range(1000).selectExpr(
+        "CAST(CASE WHEN id < 20 THEN 0.0 WHEN id >= 980 THEN 2.0 ELSE 1.0 END AS DOUBLE) AS x"
+    )
+    stats = (
+        profile_dataframe(
+            "private",
+            private,
+            privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED),
+            detect_pii=False,
+            features=["numeric_fidelity"],
+        )
+        .tables[0]
+        .columns[0]
+        .numeric
+    )
+
+    assert stats is not None and stats.top_values is not None
+    assert [(entry.value, entry.frequency) for entry in stats.top_values] == [(1.0, 0.96)]
+    assert stats.quantiles is not None
+    assert all(entry.value not in (0.0, 2.0) for entry in stats.top_values)
+
+
+def test_numeric_atom_counting_adds_no_spark_job(spark: SparkSession, monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = spark.range(1000).selectExpr("CAST(id % 80 AS DOUBLE) AS x")
+
+    def jobs(*, fold: bool) -> int:
+        _patch_value_count_fold(monkeypatch, fold)
+        return _spark_job_count(
+            spark,
+            lambda: profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"]),
+        )
+
+    assert jobs(fold=True) == jobs(fold=False)
+
+
+def test_pii_policy_removes_numeric_atoms(spark: SparkSession) -> None:
+    frame = spark.range(1000).selectExpr("CAST(id % 4 AS DOUBLE) AS amount")
+    policy = PiiPolicy(columns={"t.amount": PiiRule(action=PiiAction.SUBSTITUTE)})
+
+    column = (
+        profile_dataframe("t", frame, detect_pii=False, pii_policy=policy, features=["numeric_fidelity"])
+        .tables[0]
+        .columns[0]
+    )
+
+    assert column.numeric is not None
+    assert column.numeric.top_values is None
+
+
+def test_relationship_key_suppression_removes_numeric_atoms(spark: SparkSession) -> None:
+    profile = profile_tables(
+        {
+            "products": spark.range(4).selectExpr("id AS product_id"),
+            "orders": spark.range(100).selectExpr("id AS order_id", "id % 4 AS product_id"),
+        },
+        detect_pii=False,
+    )
+    orders = next(table for table in profile.tables if table.name == "orders")
+    product_id = next(column for column in orders.columns if column.name == "product_id")
+
+    assert product_id.numeric is not None
+    assert product_id.numeric.top_values is None
+
+
 def test_nested_integer_children_get_histograms(spark: SparkSession) -> None:
     frame = spark.range(100).selectExpr(
         "array(CAST(id % 4 AS INT)) AS items",
@@ -1316,6 +1424,27 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
             update={"created_at": fixed}
         )
         assert profile.model_dump_json() == baseline.model_dump_json()
+    with pytest.raises(ValueError, match="unknown feature group"):
+        normalize_features(["not_a_group"])
+    with pytest.raises(ValueError, match="unknown feature group"):
+        profile_dataframe("t", frame, detect_pii=False, features=["not_a_group"])
+
+
+def test_numeric_atoms_require_numeric_fidelity_feature(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([(index % 4, f"v{index}") for index in range(100)], "x int, label string")
+    fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
+    others = sorted(FEATURE_GROUPS - {"numeric_fidelity", "identifier_statistics"})
+    for features in (None, [], others, ["string_fidelity"]):
+        profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
+            update={"created_at": fixed}
+        )
+        assert profile.model_dump_json() == baseline.model_dump_json()
+    assert baseline.tables[0].columns[0].numeric is not None
+    assert baseline.tables[0].columns[0].numeric.top_values is None
+    enabled = profile_dataframe("t", frame, detect_pii=False, features=["numeric_fidelity"])
+    assert enabled.tables[0].columns[0].numeric is not None
+    assert enabled.tables[0].columns[0].numeric.top_values is not None
     with pytest.raises(ValueError, match="unknown feature group"):
         normalize_features(["not_a_group"])
     with pytest.raises(ValueError, match="unknown feature group"):
