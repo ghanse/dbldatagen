@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from dbldatagen_profiler.engines.spark.patterns import COARSE, FINE, Shape, patterns_for
+from dbldatagen_profiler.engines.spark.patterns import _STRUCTURAL, COARSE, FINE, Shape, patterns_for
 from profiler_bench.fidelity import regex
 from profiler_bench.fidelity.config import load_config
 
@@ -58,7 +58,7 @@ def _emitted() -> list[tuple[str, bool, str]]:
 EMITTED = _emitted()
 
 # Escaped / class spellings accepted as structural punctuation by the privacy guard.
-PASS_ATOMS = [r"\.", r"\+", r"\(", r"\)", r"\-", r"[ ]", r"[@]"]
+PASS_ATOMS = [r"\.", r"\+", r"\(", r"\)", r"\-", r",", r"[ ]", r"[@]", r"[,]"]
 
 # Letter and digit literals must remain value-embedding failures.
 FAIL_CASES = [
@@ -67,6 +67,7 @@ FAIL_CASES = [
     r"\d{3}-555-\d{4}",
     r"[jJ][oO][hH][nN]@x\.com.*",
     r"(?:(j)(o)(h)(n)[@](x)[.](c)(o)(m)|[a-z0-9@.]{10})",
+    r"Smith,[ ]{1,2}[A-Za-z]{2,12}",
 ]
 
 
@@ -96,6 +97,23 @@ def test_pattern_passes_the_frozen_guard_functions(case: str, literal_free: bool
 
 @pytest.mark.parametrize("pattern", PASS_ATOMS)
 def test_structural_punct_atoms_are_generalized(pattern: str) -> None:
+    assert regex.in_dialect(pattern), pattern
+    re.compile(pattern)
+    assert regex.is_generalized(pattern), pattern
+
+
+def test_structural_punct_sets_match_profiler() -> None:
+    assert regex.STRUCTURAL_PUNCT == _STRUCTURAL
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"[A-Za-z]{2,15},[ ]{1,2}[A-Za-z]{2,12}",
+        r"[A-Za-z]{2,15}[,][ ]{1,2}[A-Za-z]{2,12}",
+    ],
+)
+def test_comma_name_patterns_are_generalized(pattern: str) -> None:
     assert regex.in_dialect(pattern), pattern
     re.compile(pattern)
     assert regex.is_generalized(pattern), pattern
