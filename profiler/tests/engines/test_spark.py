@@ -1,5 +1,6 @@
 """Tests for the baseline PySpark profiling engine."""
 
+import math
 import random
 import time
 from collections.abc import Callable
@@ -1036,6 +1037,94 @@ def test_decimal_quantile_interiors_never_round_trip_through_float(spark: SparkS
         (0.75, "6.0000000001"),
         (1.0, "9.0000000000"),
     ]
+
+
+def _wide_decimals(scale: int, count: int) -> list[Decimal]:
+    rng = random.Random(scale)
+    digits = 38 - scale
+    return [
+        Decimal(f"{rng.choice(['', '-'])}{rng.randrange(1, 10 ** rng.randint(1, digits))}E-{scale}")
+        for _ in range(count)
+    ]
+
+
+@pytest.mark.parametrize("scale", [0, 10])
+def test_numeric_fidelity_takes_exact_nearest_rank_decimal38_quantiles(spark: SparkSession, scale: int) -> None:
+    values = _wide_decimals(scale, 600)
+    frame = spark.createDataFrame([(value,) for value in values], f"value decimal(38,{scale})").repartition(3)
+
+    baseline = profile_dataframe("wide", frame, detect_pii=False).tables[0].columns[0].numeric
+    stats = profile_dataframe("wide", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns[0]
+    assert baseline is not None and stats.numeric is not None
+    assert baseline.quantiles is None or any(
+        Decimal(item.value) not in set(values) for item in baseline.quantiles[1:-1]
+    )
+    quantiles = stats.numeric.quantiles or []
+    ordered = sorted(values)
+    assert len(quantiles) > 50
+    assert (quantiles[0].q, quantiles[-1].q) == (0.0, 1.0)
+    for item in quantiles:
+        rank = max(1, math.ceil(round(item.q * 100) * len(values) / 100))
+        assert item.value == format(ordered[rank - 1], "f")
+    assert stats.numeric.min == format(ordered[0], "f")
+    assert stats.numeric.max == format(ordered[-1], "f")
+
+
+def test_numeric_fidelity_exact_decimal_quantiles_keep_privacy_rules(spark: SparkSession) -> None:
+    values = _wide_decimals(0, 600)
+    frame = spark.createDataFrame([(value,) for value in values], "value decimal(38,0)")
+    privacy = PrivacyPolicy(min_value_count=50, extremes=ValueTreatment.SUPPRESSED)
+
+    stats = profile_dataframe("wide", frame, privacy=privacy, detect_pii=False, features=["numeric_fidelity"])
+    numeric = stats.tables[0].columns[0].numeric
+
+    assert numeric is not None and numeric.quantiles is not None
+    assert numeric.min is None and numeric.max is None
+    published = {item.value for item in numeric.quantiles}
+    assert not published & {format(min(values), "f"), format(max(values), "f")}
+    qs = [0.0, *(item.q for item in numeric.quantiles), 1.0]
+    assert all(right - left >= 50 / 600 - 1e-9 for left, right in pairwise(qs))
+
+
+def test_numeric_fidelity_exact_quantiles_cover_nested_decimals(spark: SparkSession) -> None:
+    values = _wide_decimals(0, 600)
+    frame = spark.createDataFrame(
+        [(values[index : index + 3],) for index in range(0, len(values), 3)], "value array<decimal(38,0)>"
+    )
+
+    column = profile_dataframe("wide", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns[0]
+
+    element = (column.children or [])[0]
+    assert element.numeric is not None and element.numeric.quantiles is not None
+    assert element.numeric.quantiles[-1].value == format(max(values), "f")
+
+
+@pytest.mark.parametrize(
+    ("data_type", "support", "enabled", "expected"),
+    [
+        (T.DecimalType(38, 10), 1_000_000, True, 1_000_000),
+        (T.DecimalType(16, 0), 10, True, 10),
+        (T.DecimalType(38, 10), 1_000_001, True, None),
+        (T.DecimalType(38, 10), 0, True, None),
+        (T.DecimalType(15, 2), 10, True, None),
+        (T.LongType(), 10, True, None),
+        (T.DecimalType(38, 10), 10, False, None),
+    ],
+)
+def test_exact_quantiles_only_for_wide_decimals_on_the_deterministic_path(
+    data_type: T.DataType, support: int, enabled: bool, expected: int | None
+) -> None:
+    assert spark_engine._exact_quantile_support(data_type, support, enabled) == expected
+
+
+def test_exact_quantile_ranks_are_nearest_ranks() -> None:
+    ranks = spark_engine._exact_quantile_ranks(7)
+
+    assert len(ranks) == 101
+    assert ranks[0] == 1 and ranks[-1] == 7
+    assert ranks[50] == 4
+    assert ranks[14] == 1 and ranks[15] == 2
+    assert ranks == sorted(ranks)
 
 
 def test_non_decimal_quantile_result_omits_all_decimal_quantiles() -> None:

@@ -32,6 +32,14 @@ def _activate_task_environment(*wheels: str) -> Path:
     return environment
 
 
+def _spark_with_executor_wheels(profiler_wheel: str, harness_wheel: str) -> SparkSession:
+    from profiler_bench.databricks.task import _ship_task_wheels  # noqa: PLC0415
+
+    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    _ship_task_wheels(spark, profiler_wheel, harness_wheel)
+    return spark
+
+
 def main(argv: list[str] | None = None) -> int:
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser()
@@ -46,13 +54,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pytest-ignore")
     args = parser.parse_args(effective_argv)
     task_environment = _activate_task_environment(args.profiler_wheel, args.harness_wheel)
-    from profiler_bench.databricks.task import _verify_task_wheels, _verify_wheel_hashes  # noqa: PLC0415
+    from profiler_bench.databricks.task import (  # noqa: PLC0415
+        _verify_task_wheels,
+        _verify_wheel_hashes,
+    )
 
     _verify_wheel_hashes(args.profiler_wheel, args.profiler_wheel_sha256, args.harness_wheel, args.harness_wheel_sha256)
     _verify_task_wheels(args.profiler_wheel, args.harness_wheel)
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     sys.dont_write_bytecode = True
-    spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
+    spark = _spark_with_executor_wheels(args.profiler_wheel, args.harness_wheel)
     for query in spark.streams.active:
         query.stop()
     spark.streams.resetTerminated()
