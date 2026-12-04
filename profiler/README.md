@@ -44,20 +44,137 @@ uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
   --format parquet -o profile.json
 ```
 
-The input format may be `parquet`, `csv`, or `delta`. PySpark is an optional extra; install
+The input format may be `parquet`, `csv`, or `delta`. `--max-top-values N` caps the frequent string values per column
+(default 100; see [Frequent string values](#frequent-string-values)). PySpark is an optional extra; install
 `dbldatagen-profiler[spark]` when using the engine as a library.
+
+### Feature flags
+
+Optional feature groups gate related proposal code behind a removable flag. Pass them as the `features` keyword on
+`profile_tables` / `profile_dataframe`, or as repeatable `--feature NAME` on `dbldatagen-profile profile`. Unknown
+names fail loudly. Allowed groups:
+
+| Group | Scope |
+|---|---|
+| `string_fidelity` | String length variance and later string work |
+| `categorical_structure` | Categorical pair dependence and wide categorical levels |
+| `numeric_fidelity` | k-safe numeric atoms |
+| `identifier_statistics` | Identifier repetition and same-row conditioning |
+
+With a group off, profile output is byte-identical to a build without that group's code. Use
+`dbldatagen_profiler.features.enabled(features, "numeric_fidelity")` (and the other names) to gate proposal code.
+A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
+behaviour kept) or the group is discarded (code deleted).
+
+`categorical_structure` adds categorical pairs and wide categorical levels (see
+[Categorical structure](#categorical-structure-categorical_structure-flag)).
+
+`identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
+have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
+values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
+into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
+extra Spark job per table with an eligible column. The other groups are empty plumbing and do not change profiles.
+
+```bash
+uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
+  --table customers=data/customers.parquet \
+  --feature numeric_fidelity \
+  --feature string_fidelity \
+  -o profile.json
+```
 
 ### Frequent string values
 
-The batch engine emits up to 32 `string.top_values`, ordered by frequency and then value, only when the full column
-has at most 64 distinct non-null values and the emitted k-safe values cover at least 90% of its non-null population.
-Each value is counted exactly, occurs at least `privacy.min_value_count` times, and its frequency uses that population.
-On Spark 4.1+, exact counts are folded into the existing chunked aggregate with `approx_top_k(..., 65, 65)`; older
-sessions use the grouped fallback. The extra slot accounts for null, so all 64 non-null values remain tracked.
+The batch engine emits up to `max_top_values` `string.top_values` (default 100), ordered by frequency and then value,
+only when the full column has at most `max_top_values` distinct non-null values and the emitted k-safe values cover at
+least 90% of its non-null population. Each value is counted exactly, occurs at least `privacy.min_value_count` times,
+and its frequency uses that population. Set the cap with `profile_tables(..., max_top_values=N)` (also on
+`profile_dataframe`) or `dbldatagen-profile profile --max-top-values N`; it is a profiling option, not part of the
+profile. On Spark 4.1+, exact counts are folded into the existing chunked aggregate with
+`approx_top_k(..., max_top_values + 1, max_top_values + 1)`; older sessions use the grouped fallback. The extra slot
+accounts for null, so every eligible non-null value stays tracked, and the exact distinct count decides eligibility.
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
 high-dimensional combinations of individually frequent literals from recreating rare row pairs.
+
+### Categorical structure (`categorical_structure` flag)
+
+With the flag on, two changes apply. Both use the `max_top_values` cap for eligibility.
+
+- **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
+  emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
+  position. Up to 50 eligible columns, a column is admitted only when, for every already admitted column and for every
+  integer column with 2 to 64 distinct values or boolean column in the same level (the sampler reproduces those values
+  exactly), independent sampling of the two would put at most 0.005 of its mass on real cells with fewer than
+  `privacy.min_value_count` rows.
+  Zero-count cells count as below k, which rejects duplicate columns and other structural zeros. Every cell involving a
+  residual bucket also counts as below k, because patterns can regenerate a real tail value while the bucket hides its
+  exact joint count. Above 50 columns, columns are admitted while the product of their cardinalities stays within
+  `row_count // privacy.min_value_count`. A candidate's pair with a partner is skipped when marginals alone prove it
+  safe (a cell holds at least `n_a + n_v - row_count` rows). A candidate with more than 16 partners that cannot be
+  proven safe this way, booleans included, is not admitted. All of a level's remaining pairs, at most
+  `50 * 49 / 2 + 50 * 16 = 2,025`, are counted in one stream of 300-pair grouped scans over the cached level frame,
+  so at most seven scans. On small tables this admits little: at 500 rows, `nested.wide` admits no extra column.
+- **Categorical pairs.** The engine measures bias-corrected Cramér's V for at most 32 pairs of top-level string or
+  boolean columns with 2 to `max_top_values` distinct values, chosen in schema-distance order and counted in one
+  grouped job per table. ID/key-named columns, detected direct identifiers, secrets, and free text, columns covered by
+  a non-`keep` PII rule, detected two-column quasi-identifier sets, and pairs of two detected quasi-identifiers are not
+  candidates. V uses only non-null cells with at least `privacy.min_value_count` rows; pairs with V below 0.1 are
+  omitted, and each column joins at most one emitted pair, the strongest. A pair is emitted only when its worst-case
+  coupled mass `p_a * p_b + V * min(p_a, p_b)`, summed over its below-k cells in the sampler's buckets (emitted top
+  values or booleans, a residual bucket, and null), stays within 0.005. Here, unlike wide-level admission, zero-count
+  cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
+  `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
+  can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+
+The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
+
+### String patterns
+
+The batch engine emits up to five `string.patterns` per string column (top-level or under structs only), with
+coverage. Each value maps to a character-class signature: runs of upper case,
+lower case, and digits become `[A-Z]`, `[a-z]`, and `\d` with the shortest and longest run seen, so `ABC-1234`
+becomes `[A-Z]{3}-\d{4}`. A coarse signature that merges letters and digits (for example `[0-9a-f]{32}`) is used
+when it covers more rows. A shape is emitted only when it covers at least `min_value_count` rows and its shortest
+matches alone number at least max(`min_value_count`, 10^6) strings, so a pattern never singles out a value. Short
+codes of at most 5 characters are the exception: a pattern made only of `\d`, `[A-Z]`, and `[a-z]` runs (such as
+`\d{5}` or `[A-Z]{3}`) needs more than 10^4 strings and at least `min_value_count`, except on columns detected as
+sensitive or covered by a PII policy rule. A language of 10^4 strings or fewer (`[A-Z]{2}`, `\d{4}`) can be listed in
+full, and a listed string may equal a sensitive value of another column, such as a two-letter comment, so such codes
+are not emitted. A short-code language is still close to a list of values, so the values of these shapes are counted
+too (with the same 4096 bound), and a short code below 10^6 strings is emitted only when those counts are exact and
+every value occurs in at least `min_value_count` rows. Values longer than 256 characters or with more than 24 runs are
+left to the fallback.
+
+Shape counts take one sketch-only Spark job per table: `approx_top_k` on Spark 4.1 and later, an exact grouped count
+on older versions. The counts are not folded into the column aggregate, because Spark plans that aggregate's exact
+distinct counts with one group per distinct value, and every group would hold every sketch (measured at 80 s against
+1 s for 56 sketches on 100,000 rows). Free-text columns are not counted, nor are columns with fewer than
+`min_value_count` values or whose `top_values` cover every value; the short-code count is skipped when no value has at
+most 5 characters. At most 4096 distinct signatures are tracked per column and level, and a level whose counts are not
+exact emits no patterns.
+
+On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
+(their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no data
+characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : + ( )` and the space,
+written `[ ]`) stays literal because it is formatting rather than data, other punctuation becomes `[^\w\s]`, other
+whitespace becomes `\s`, and other non-ASCII characters become `.`. Elsewhere, other characters stay literal (each occurs in every row of a
+shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only
+literals, classes, `\d`/`\w`/`\s` and their negations, `.`, and `{m}`/`{m,n}` quantifiers. When a column emits
+`string.top_values`, those values are not counted, so pattern coverage describes only the remainder they do not cover;
+on key and foreign-key columns whose top values are suppressed, patterns are dropped too.
+
+Email-like values (exactly one `@` and a domain of ASCII letters, digits, dots, and hyphens) also have their domain
+counted, in the same job and with the same 4096 bound. Each exact domain shared by at least `min_value_count`
+rows gets its own pattern, with the local part as classes and the domain as a literal (`[a-z]{4,8}@example\.com`);
+rows with rarer domains keep the class-only domain shape. Domains are skipped on columns covered by a PII policy rule.
+
+Rule for patterns on direct identifiers, secrets, and free text: every letter and digit is a class, apart from at
+most one literal email domain that ends the pattern right after `@` (letters, digits, `-`, and escaped dots, such as
+`@example\.com`). The producer emits a domain only when at least `min_value_count` rows of the column share it. Strict
+profile validation accepts that suffix and still requires the pattern itself to cover `min_value_count` rows; it
+cannot see the rows behind the domain, so the producer's count is what makes it k-safe.
 
 ### Streaming
 
@@ -88,8 +205,8 @@ With an interval trigger the command runs until interrupted and rewrites `profil
 
 The streaming engine requires pyspark 3.5 or later (for Spark's `hll_sketch_agg`); `StreamingProfiler` and
 `dbldatagen-profile stream` fail with a clear error on older versions. The batch engine still supports pyspark 3.4.1.
-Quantiles, string `top_values`, and cross-column dependencies are batch-only because streaming checkpoints do not
-retain mergeable percentile sketches, exact value counts, or cross-column moments. Discovered primary and unique
+Quantiles, string `top_values` and `patterns`, and cross-column dependencies are batch-only because streaming
+checkpoints do not retain mergeable percentile sketches, exact value or shape counts, or cross-column moments. Discovered primary and unique
 keys, relationships (with fan-out and
 `conditioning`), and the literal suppression on key and foreign-key columns are also batch-only: the streaming engine
 does no key or foreign-key discovery, so its key columns keep min/max literals. Streaming parity for these fields is
@@ -266,7 +383,9 @@ The `privacy` block records the policy the producer applied:
 - `extremes` and `enumerations`: `exact`, `generalized`, or `suppressed`. When suppressed, min/max statistics and
   range bounds (for `extremes`), or `top_values` and enumeration constraints (for `enumerations`), must be absent.
 
-All raw-literal fields are optional, so a strict-privacy producer can leave them out.
+All raw-literal fields are optional, so a strict-privacy producer can leave them out. How many `top_values` a column
+may publish is the batch engine's `max_top_values` profiling option (default 100), not part of the policy: the model
+accepts any number, as long as each value meets `min_value_count`.
 
 `numeric.top_values` describes frequent numeric atoms as typed `value`/`frequency` pairs. Int64 and decimal values
 use the same lossless strings as numeric quantiles. Values must be distinct, their frequencies sum to at most one,

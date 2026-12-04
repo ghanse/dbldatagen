@@ -53,6 +53,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     profile.add_argument("--format", choices=("parquet", "csv", "delta"), default="parquet", help="Input format.")
     profile.add_argument("--policy", type=Path, help="PII handling policy YAML or JSON file.")
+    profile.add_argument(
+        "--max-top-values",
+        type=int,
+        default=100,
+        help="Most string top values per column; only columns with at most this many distinct values qualify.",
+    )
+    profile.add_argument(
+        "--feature",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Enable a feature group (string_fidelity, categorical_structure, numeric_fidelity, "
+        "identifier_statistics); repeatable.",
+    )
     profile.add_argument("-o", "--output", type=Path, required=True, help="Output profile JSON file.")
     profile.set_defaults(handler=_profile)
 
@@ -152,7 +166,12 @@ def _profile(args: argparse.Namespace) -> int:
         spark.conf.set("spark.sql.session.timeZone", "UTC")
         tables = {name: spark.read.format(args.format).load(path) for name, path in inputs.items()}
         pii_policy = load_policy(args.policy) if args.policy else None
-        profile = profile_tables(tables, pii_policy=pii_policy)
+        profile = profile_tables(
+            tables,
+            pii_policy=pii_policy,
+            max_top_values=args.max_top_values,
+            features=args.feature or None,
+        )
         profile.source = SourceInfo(name=", ".join(inputs), format=args.format)
         load_profile(profile.model_dump(mode="json"), strict=True)
         args.output.write_text(dump_profile(profile) + "\n", encoding="utf-8")

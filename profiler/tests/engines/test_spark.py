@@ -1,5 +1,6 @@
 """Tests for the baseline PySpark profiling engine."""
 
+import random
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timezone
@@ -15,6 +16,7 @@ from pyspark.sql import types as T
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
 from dbldatagen_profiler.engines.spark.engine import _histogram, _logical_type, _numeric_stats, _pearson_pairs
+from dbldatagen_profiler.features import FEATURE_GROUPS, normalize_features
 from dbldatagen_profiler.model import (
     LogicalType,
     PrivacyPolicy,
@@ -515,6 +517,43 @@ def test_string_top_values_honor_custom_k_cap_and_tie_order(spark: SparkSession)
     assert all(item.frequency == pytest.approx(3 / 96) for item in stats.top_values)
 
 
+@pytest.mark.parametrize(("distinct", "published"), [(100, 100), (101, 0)])
+def test_default_top_values_cap_is_100_and_gates_eligibility(
+    spark: SparkSession, distinct: int, published: int
+) -> None:
+    frame = spark.createDataFrame([(f"v{index:03d}",) for index in range(distinct) for _ in range(10)], "code string")
+
+    stats = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10)).tables[0].columns[0].string
+
+    assert stats is not None
+    assert len(stats.top_values or []) == published
+
+
+@pytest.mark.parametrize("fold", [True, False])
+@pytest.mark.parametrize(("distinct", "published"), [(5, 5), (6, 0)])
+def test_custom_top_values_cap_applies_to_folded_grouped_and_nested_counts(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch, fold: bool, distinct: int, published: int
+) -> None:
+    _patch_value_count_fold(monkeypatch, fold)
+    rows = [(f"v{index}", (f"n{index}",)) for index in range(distinct) for _ in range(10)]
+    frame = spark.createDataFrame(rows, "code string, payload struct<code:string>")
+
+    profile = profile_dataframe("t", frame, privacy=PrivacyPolicy(min_value_count=10), max_top_values=5)
+    code, payload = profile.tables[0].columns
+    (nested,) = payload.children or []
+
+    assert code.string is not None and nested.string is not None
+    assert len(code.string.top_values or []) == published
+    assert len(nested.string.top_values or []) == published
+
+
+def test_top_values_cap_must_be_positive(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("a",)], "code string")
+
+    with pytest.raises(ValueError, match="max_top_values"):
+        profile_dataframe("t", frame, max_top_values=0)
+
+
 def _normalized_profile_json(profile: Profile) -> str:
     return profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}).model_dump_json()
 
@@ -573,8 +612,8 @@ def test_folded_string_counts_remove_retail_spark_jobs(spark: SparkSession, monk
     with_groupby = count_jobs(fold=False)
     folded = count_jobs(fold=True)
 
-    # Each of the three grouped fallback actions resolves to three Spark jobs
-    # with local[2]/two shuffle partitions; folded counts add no jobs.
+    # Each table's grouped fallback string value counts resolve to three Spark jobs with local[2]/two shuffle
+    # partitions; folded counts add no jobs. Top values cover every value, so no shape counts run in either mode.
     assert (with_groupby, folded) == (24, 15)
     for frame in frames:
         frame.unpersist()
@@ -1176,3 +1215,135 @@ def test_discovers_named_unique_keys_deterministically(spark: SparkSession) -> N
         profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}) for profile in profiles
     ]
     assert normalized[0].model_dump_json() == normalized[1].model_dump_json()
+
+
+def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([(index, f"v{index}") for index in range(20)], "id long, label string")
+    fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
+    others = sorted(FEATURE_GROUPS - {"identifier_statistics"})
+    for features in (None, [], others, ["numeric_fidelity", "string_fidelity"]):
+        profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
+            update={"created_at": fixed}
+        )
+        assert profile.model_dump_json() == baseline.model_dump_json()
+    with pytest.raises(ValueError, match="unknown feature group"):
+        normalize_features(["not_a_group"])
+    with pytest.raises(ValueError, match="unknown feature group"):
+        profile_dataframe("t", frame, detect_pii=False, features=["not_a_group"])
+
+
+@pytest.mark.parametrize(
+    ("counts", "k", "expected"),
+    [
+        ({1: 10}, 5, [(1, 1, 10)]),
+        ({1: 3, 2: 4, 3: 6, 7: 2}, 5, [(1, 2, 7), (3, None, 8)]),
+        ({1: 10, 3: 5, 100: 2}, 5, [(1, 1, 10), (2, None, 7)]),
+        ({1: 10, 3: 3, 4: 3}, 5, [(1, 1, 10), (2, 4, 6)]),
+        ({4: 6, 20: 5}, 5, [(1, 4, 6), (5, 32, 5)]),
+        ({1: 2, 2: 2}, 5, None),
+        ({1: 3, 2: 4}, 5, None),
+        ({1: 9, 50: 2}, 5, None),
+        ({}, 5, None),
+    ],
+)
+def test_repetition_buckets_merge_sparse_ranges_upward(
+    counts: dict[int, int], k: int, expected: list[tuple[int, int | None, int]] | None
+) -> None:
+    buckets = spark_engine._repetition_buckets(counts, k)
+    assert (None if buckets is None else [(b.min, b.max, b.distinct_count) for b in buckets]) == expected
+
+
+def test_repetition_buckets_never_bound_by_fewer_than_k_values() -> None:
+    rng = random.Random(0)
+    for _ in range(2000):
+        k = rng.randint(1, 8)
+        counts = {rng.randint(1, 300): rng.randint(1, 12) for _ in range(rng.randint(1, 8))}
+        buckets = spark_engine._repetition_buckets(counts, k)
+        if buckets is None:
+            continue
+        assert all(bucket.distinct_count >= k for bucket in buckets)
+        assert sum(bucket.distinct_count for bucket in buckets) == sum(counts.values())
+        last = buckets[-1]
+        if last.max is not None:
+            assert max(counts) <= last.max
+            assert sum(n for occurrences, n in counts.items() if occurrences > last.max // 2) >= k
+
+
+def _repetition_frame(spark: SparkSession) -> DataFrame:
+    rows = [
+        (
+            index,
+            f"p{index // 2 if index < 40 else index}",
+            index % 3,
+            ["a", "b"][index % 2],
+            f"s{index % 30}",
+            1000 + index,
+            index,
+        )
+        for index in range(80)
+    ]
+    return spark.createDataFrame(
+        rows, "id long, phone string, small int, label string, secret string, account long, tiny tinyint"
+    )
+
+
+def test_repetition_is_emitted_only_with_identifier_statistics(spark: SparkSession) -> None:
+    frame = _repetition_frame(spark)
+    fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
+    privacy = PrivacyPolicy(min_value_count=5)
+    off = profile_dataframe("t", frame, privacy=privacy, detect_pii=False).model_copy(update={"created_at": fixed})
+    on = [
+        profile_dataframe("t", frame, privacy=privacy, detect_pii=False, features=["identifier_statistics"]).model_copy(
+            update={"created_at": fixed}
+        )
+        for _ in range(2)
+    ]
+
+    assert all(column.repetition is None for column in off.tables[0].columns)
+    assert on[0].model_dump_json() == on[1].model_dump_json()
+    columns = {column.name: column for column in on[0].tables[0].columns}
+    assert columns["id"].repetition is None
+    assert columns["small"].repetition is None
+    assert columns["tiny"].repetition is None
+    assert columns["label"].repetition is None
+    phone = [(b.min, b.max, b.distinct_count) for b in columns["phone"].repetition or []]
+    assert phone == [(1, 1, 40), (2, 2, 20)]
+    assert [(b.min, b.max, b.distinct_count) for b in columns["secret"].repetition or []] == [(1, 2, 10), (3, 4, 20)]
+    assert [(b.min, b.max, b.distinct_count) for b in columns["account"].repetition or []] == [(1, 1, 80)]
+    assert on[0].model_dump(exclude={"tables"}) == off.model_dump(exclude={"tables"})
+    stripped = on[0].model_copy(
+        update={
+            "tables": [
+                table.model_copy(
+                    update={"columns": [column.model_copy(update={"repetition": None}) for column in table.columns]}
+                )
+                for table in on[0].tables
+            ]
+        }
+    )
+    assert stripped.model_dump_json() == off.model_dump_json()
+    Profile.model_validate(on[0].model_dump(), context={"strict": True})
+
+
+def test_repetition_skips_pii_dropped_columns_and_foreign_keys(spark: SparkSession) -> None:
+    parents = spark.createDataFrame(
+        [(index, f"n{index // 2 if index < 20 else index}") for index in range(30)], "customer_id long, name string"
+    )
+    children = spark.createDataFrame(
+        [(index, index % 30, f"c{index % 15}") for index in range(90)], "order_id long, customer_id long, code string"
+    )
+    policy = PiiPolicy(columns={"orders.code": PiiRule(action=PiiAction.DROP)})
+    profile = profile_tables(
+        {"customers": parents, "orders": children},
+        privacy=PrivacyPolicy(min_value_count=5),
+        detect_pii=False,
+        pii_policy=policy,
+        features=["identifier_statistics"],
+    )
+    columns = {(table.name, column.name): column for table in profile.tables for column in table.columns}
+
+    assert profile.relationships
+    assert columns[("orders", "customer_id")].repetition is None
+    assert columns[("orders", "code")].repetition is None
+    assert columns[("customers", "name")].repetition is not None

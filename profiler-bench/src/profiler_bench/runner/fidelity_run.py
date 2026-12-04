@@ -28,6 +28,8 @@ def run_fidelity_samples(
     samples_dir: Path,
     dataset_seed: int = 0,
     cached_baseline: Mapping[str, Sequence[dict[str, Any]]] | None = None,
+    baseline_features: Sequence[str] | None = None,
+    candidate_features: Sequence[str] | None = None,
     **_unused: Any,
 ) -> list[dict[str, Any]]:
     """Scores every role/dataset/seed in process using the active Spark session."""
@@ -35,15 +37,29 @@ def run_fidelity_samples(
     seeds = paired_seeds(int(policy.get("fidelity_seeds", 5)))
     profiles = _representative_profiles(speed_records, datasets, tier)
     scorers = {"baseline": scorer_baseline, "candidate": scorer_candidate}
+    features = {
+        "baseline": frozenset(baseline_features or ()),
+        "candidate": frozenset(candidate_features or ()),
+    }
     cached = cached_baseline or {}
     records: list[dict[str, Any]] = []
     for case_index, dataset in enumerate(datasets):
         for role in rotate_order(0, case_index):
             if role == "baseline" and dataset in cached:
                 role_records = [dict(record) for record in cached[dataset]]
+                for record in role_records:
+                    record.setdefault("features", sorted(features[role]))
             elif dataset not in profiles.get(role, {}):
                 role_records = [
-                    _failed_seed(role, dataset, tier, seed, "MissingProfileError", "missing speed profile")
+                    _failed_seed(
+                        role,
+                        dataset,
+                        tier,
+                        seed,
+                        "MissingProfileError",
+                        "missing speed profile",
+                        features=features[role],
+                    )
                     for seed in seeds
                 ]
             else:
@@ -56,6 +72,7 @@ def run_fidelity_samples(
                         profile=profiles[role][dataset],
                         scorer=scorers[role],
                         dataset_seed=dataset_seed,
+                        features=features[role],
                     )
                     for seed in seeds
                 ]
@@ -66,8 +83,17 @@ def run_fidelity_samples(
 
 
 def score_one_seed(
-    *, role: str, dataset: str, tier: str, seed: int, profile: dict[str, Any], scorer: Scorer, dataset_seed: int
+    *,
+    role: str,
+    dataset: str,
+    tier: str,
+    seed: int,
+    profile: dict[str, Any],
+    scorer: Scorer,
+    dataset_seed: int,
+    features: Sequence[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
+    feature_list = sorted(features or ())
     try:
         scores: FidelityScores = scorer.score(
             profile, dataset=dataset, tier=tier, seed=seed, structure_seed=dataset_seed, sample_seed=dataset_seed
@@ -83,6 +109,7 @@ def score_one_seed(
             "dataset": dataset,
             "tier": tier,
             "seed": seed,
+            "features": feature_list,
             "ok": True,
             "reconstruction": scores.reconstruction,
             "structure": scores.structure,
@@ -110,6 +137,7 @@ def score_one_seed(
             "dataset": dataset,
             "tier": tier,
             "seed": seed,
+            "features": feature_list,
             "ok": False,
             "error_class": type(error).__name__,
             "error": str(error),
@@ -153,13 +181,22 @@ def _representative_profiles(
     return profiles
 
 
-def _failed_seed(role: str, dataset: str, tier: str, seed: int, error_class: str, error: str) -> dict[str, Any]:
+def _failed_seed(
+    role: str,
+    dataset: str,
+    tier: str,
+    seed: int,
+    error_class: str,
+    error: str,
+    features: Sequence[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
     return {
         "kind": "fidelity",
         "role": role,
         "dataset": dataset,
         "tier": tier,
         "seed": seed,
+        "features": sorted(features or ()),
         "ok": False,
         "error_class": error_class,
         "error": error,

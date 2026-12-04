@@ -1039,7 +1039,7 @@
       "type": "object"
     },
     "Pattern": {
-      "description": "Regular expression that matches part of a string column.\n\nAttributes:\n    regex: Regular expression that a matching value satisfies in full.\n    coverage: Fraction of non-null values that match the expression; must cover at least\n        `privacy.min_value_count` rows.",
+      "description": "Regular expression that matches part of a string column.\n\nAttributes:\n    regex: Regular expression that a matching value satisfies in full.\n    coverage: Fraction of non-null values that match the expression; must cover at least\n        `privacy.min_value_count` rows. Values listed in the column's `top_values` are not counted, so with\n        top values present, patterns describe only the remainder.\n\nOn direct identifiers, secrets, and free text, every letter and digit in `regex` must be a character class, except\nfor at most one literal email domain that ends the regex right after `@` (letters, digits, `-`, and escaped dots,\nsuch as `[a-z]{4,8}@example\\.com`). A producer may emit that domain only when at least `privacy.min_value_count`\nrows of the column share it; validation checks the suffix's form and the pattern's coverage, not the domain's rows.",
       "properties": {
         "regex": {
           "title": "Regex",

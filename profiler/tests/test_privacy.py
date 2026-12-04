@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from dbldatagen_profiler.model import load_profile
+from dbldatagen_profiler.model.profile import _is_generalized_pattern
 
 
 def profile_with(
@@ -420,3 +421,18 @@ def test_expression_constraints_need_explicit_permission(
     else:
         with pytest.raises(ValidationError, match="expression"):
             load_profile(profile)
+
+
+@pytest.mark.parametrize(
+    ("regex", "generalized"),
+    [
+        (r"[a-z]{4,8}@example\.com", True),
+        (r"[a-z]{4}\.[a-z]{4}\d{2}@mail-1\.test", True),
+        (r"[a-z]{4}@[a-z]{7}\.[a-z]{3}", True),
+        (r"user[a-z]{4}@example\.com", False),
+        (r"[a-z]{4}@example\.com[a-z]", False),
+        (r"[a-z]{4}example\.com", False),
+    ],
+)
+def test_sensitive_patterns_may_end_in_one_literal_email_domain(regex: str, generalized: bool) -> None:
+    assert _is_generalized_pattern(regex) is generalized

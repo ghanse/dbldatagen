@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from dbldatagen_profiler.features import normalize_features
 from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.runner.data_volume import DataVolumeConfig, calibrate_targets, run_data_volume_experiment
 from profiler_bench.runner.experiment import SUITES, ExperimentConfig, run_experiment
@@ -100,6 +101,18 @@ def _add_compare_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Measure the baseline build fresh instead of reusing cached baseline samples.",
     )
+    parser.add_argument(
+        "--baseline-features",
+        nargs="+",
+        default=None,
+        help="Profiler feature groups enabled for the baseline build.",
+    )
+    parser.add_argument(
+        "--candidate-features",
+        nargs="+",
+        default=None,
+        help="Profiler feature groups enabled for the candidate build.",
+    )
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -147,6 +160,8 @@ def _run(args: argparse.Namespace) -> int:
                 baseline_cache=not args.no_baseline_cache,
                 stage=stage,
                 suite=suite,
+                baseline_features=normalize_features(args.baseline_features),
+                candidate_features=normalize_features(args.candidate_features),
             )
         )
     verdict = json.loads((path / "verdict.json").read_text())

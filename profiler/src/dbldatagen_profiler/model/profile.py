@@ -390,7 +390,13 @@ class Pattern(_SpecModel):
     Attributes:
         regex: Regular expression that a matching value satisfies in full.
         coverage: Fraction of non-null values that match the expression; must cover at least
-            `privacy.min_value_count` rows.
+            `privacy.min_value_count` rows. Values listed in the column's `top_values` are not counted, so with
+            top values present, patterns describe only the remainder.
+
+    On direct identifiers, secrets, and free text, every letter and digit in `regex` must be a character class, except
+    for at most one literal email domain that ends the regex right after `@` (letters, digits, `-`, and escaped dots,
+    such as `[a-z]{4,8}@example\\.com`). A producer may emit that domain only when at least `privacy.min_value_count`
+    rows of the column share it; validation checks the suffix's form and the pattern's coverage, not the domain's rows.
     """
 
     regex: str
@@ -1338,7 +1344,9 @@ def _check_column_privacy(  # noqa: PLR0912
         if column.literals() or string.top_values:
             raise ValueError(f"column {column.name!r}: direct identifiers and secrets cannot carry literal statistics")
         if string.patterns and any(not _is_generalized_pattern(pattern.regex) for pattern in string.patterns):
-            raise ValueError(f"column {column.name!r}: sensitive patterns must contain character classes only")
+            raise ValueError(
+                f"column {column.name!r}: sensitive patterns must contain character classes only, apart from an email domain"
+            )
     if column.semantic is not None and column.semantic.sensitivity == Sensitivity.FREE_TEXT and string.top_values:
         raise ValueError(f"column {column.name!r}: free text cannot carry top_values")
     stats = column.numeric or column.temporal
@@ -1438,6 +1446,11 @@ def _check_histogram_privacy(name: str, histogram: Histogram, non_null_rows: flo
 
 
 def _is_generalized_pattern(regex: str) -> bool:
-    """Returns whether a regex consists only of character classes and structural operators."""
+    """Returns whether a regex consists only of character classes and structural operators.
+
+    One literal email domain may end the regex after `@` (such as `@example\\.com`); the producer emits it only for a
+    domain shared by at least `min_value_count` rows, and the pattern's own coverage is checked against that count.
+    """
+    regex = re.sub(r"@(?:[A-Za-z0-9-]|\\\.)+$", "@", regex)
     stripped = re.sub(r"\\[dDsSwW]|\[[^]]+\]|\{\d+(,\d*)?\}|[.*+?^$|()\\-]", "", regex)
     return re.search(r"[A-Za-z0-9]", stripped) is None

@@ -214,6 +214,16 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--suite", choices=("synthetic", "real", "all"), default="synthetic")
     parser.add_argument("--tier", default="xs")
     parser.add_argument("--seeds", default="0")
+    parser.add_argument(
+        "--baseline-features",
+        default="",
+        help="Comma-separated profiler feature groups for the baseline build.",
+    )
+    parser.add_argument(
+        "--candidate-features",
+        default="",
+        help="Comma-separated profiler feature groups for the candidate build.",
+    )
     parser.add_argument("--timeout", type=float, default=10800)
     parser.add_argument("--output", type=Path, default=Path("databricks-results"))
     parser.add_argument("--lane", type=int, default=None, help="lane 1-3; defaults to the first idle lane")
@@ -275,6 +285,8 @@ def main() -> int:
                 "suite": args.suite,
                 "tier": args.tier,
                 "seeds": args.seeds,
+                "baseline_features": args.baseline_features,
+                "candidate_features": args.candidate_features,
             }
         )
         job = "tests_fast" if args.fast_only else args.job

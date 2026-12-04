@@ -34,12 +34,18 @@ def run_speed_samples(
     cache_dir: Path | None = None,
     speed_n: Mapping[str, int] | None = None,
     cached_baseline: Mapping[tuple[str, str], Sequence[dict[str, Any]]] | None = None,
+    baseline_features: Sequence[str] | None = None,
+    candidate_features: Sequence[str] | None = None,
     **_unused: Any,
 ) -> list[dict[str, Any]]:
     """Runs warmup and timed samples serially on the active Spark session."""
     counts = speed_n if speed_n is not None else policy.get("speed_samples", {})
     cached = cached_baseline or {}
     builds = {"baseline": baseline, "candidate": candidate}
+    features = {
+        "baseline": frozenset(baseline_features or ()),
+        "candidate": frozenset(candidate_features or ()),
+    }
     records: list[dict[str, Any]] = []
     case_index = 0
     for dataset in datasets:
@@ -62,6 +68,7 @@ def run_speed_samples(
                             samples_dir=samples_dir,
                             dataset_seed=dataset_seed,
                             cache_dir=cache_dir,
+                            features=features[role],
                         )
                     _write_record(samples_dir, record)
                     records.append(record)
@@ -81,9 +88,10 @@ def _one_sample(
     samples_dir: Path,
     dataset_seed: int,
     cache_dir: Path | None,
+    features: frozenset[str] = frozenset(),
     **_unused: Any,
 ) -> dict[str, Any]:
-    payload = _profile_once(build, dataset, tier, dataset_seed, policy, cache_dir)
+    payload = _profile_once(build, dataset, tier, dataset_seed, policy, cache_dir, features)
     record = {
         "kind": "speed",
         "role": role,
@@ -93,6 +101,7 @@ def _one_sample(
         "order": list(order),
         "build_commit": build.commit,
         "build_profiler_src_hash": build.profiler_src_hash,
+        "features": sorted(features),
         "policy_file": str(DEFAULT_POLICY.name),
         **payload,
     }
@@ -101,7 +110,13 @@ def _one_sample(
 
 
 def _profile_once(
-    build: BuildIdentity, dataset: str, tier: str, dataset_seed: int, policy: dict[str, Any], cache_dir: Path | None
+    build: BuildIdentity,
+    dataset: str,
+    tier: str,
+    dataset_seed: int,
+    policy: dict[str, Any],
+    cache_dir: Path | None,
+    features: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     from pyspark.sql import SparkSession
 
@@ -127,10 +142,10 @@ def _profile_once(
         }
     for frame in tables.values():
         frame.count()
-    profile_tables(tables)
+    profile_tables(tables, features=features or None)
     gc.collect()
     cpu_before, wall_before = time.process_time(), time.perf_counter()
-    profile = profile_tables(tables)
+    profile = profile_tables(tables, features=features or None)
     wall_s, cpu_s = time.perf_counter() - wall_before, time.process_time() - cpu_before
     profile_obj = json.loads(dump_profile(profile))
     load_profile(profile_obj, strict=False)

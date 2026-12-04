@@ -61,6 +61,36 @@ def test_profile_parquet_end_to_end(spark: SparkSession, tmp_path: Path) -> None
     assert protected_dob.temporal.min is None and protected_dob.temporal.max is None
 
 
+def test_profile_feature_flag_accepts_known_and_rejects_unknown(
+    spark: SparkSession, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    source = tmp_path / "input.parquet"
+    output = tmp_path / "profile.json"
+    spark.createDataFrame([(index,) for index in range(10)], "id long").write.parquet(str(source))
+    assert (
+        main(
+            [
+                "profile",
+                "--table",
+                f"items={source}",
+                "--feature",
+                "numeric_fidelity",
+                "--feature",
+                "string_fidelity",
+                "-o",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    assert load_profile(json.loads(output.read_text(encoding="utf-8")), strict=True).tables[0].row_count == 10
+    bad = tmp_path / "bad.json"
+    result = main(["profile", "--table", f"items={source}", "--feature", "not_a_group", "-o", str(bad)])
+    assert result == 1
+    assert "unknown feature group" in capsys.readouterr().err
+    assert not bad.exists()
+
+
 def test_profile_reports_spark_read_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     output = tmp_path / "profile.json"
     missing = tmp_path / "missing.parquet"

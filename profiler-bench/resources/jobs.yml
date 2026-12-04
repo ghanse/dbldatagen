@@ -41,6 +41,8 @@ resources:
         - {name: suite, default: synthetic}
         - {name: tier, default: xs}
         - {name: seeds, default: "0"}
+        - {name: baseline_features, default: ""}
+        - {name: candidate_features, default: ""}
       tasks:
         - &benchmark_initialize
           task_key: initialize
@@ -91,6 +93,8 @@ resources:
                   - --suite={{job.parameters.suite}}
                   - --tier={{job.parameters.tier}}
                   - --selected-seeds={{job.parameters.seeds}}
+                  - --baseline-features={{job.parameters.baseline_features}}
+                  - --candidate-features={{job.parameters.candidate_features}}
         - &benchmark_speed_first
           task_key: speed_first
           depends_on: [{task_key: fidelity}]
@@ -114,6 +118,8 @@ resources:
               - --tier={{job.parameters.tier}}
               - --seeds=
               - --fidelity-seeds={{job.parameters.seeds}}
+              - --baseline-features={{job.parameters.baseline_features}}
+              - --candidate-features={{job.parameters.candidate_features}}
         - &benchmark_speed_second
           task_key: speed_second
           depends_on: [{task_key: speed_first}]
@@ -137,6 +143,8 @@ resources:
               - --tier={{job.parameters.tier}}
               - --seeds=
               - --fidelity-seeds={{job.parameters.seeds}}
+              - --baseline-features={{job.parameters.baseline_features}}
+              - --candidate-features={{job.parameters.candidate_features}}
         - &benchmark_evaluate
           task_key: evaluate
           depends_on: [{task_key: speed_second}]
