@@ -58,7 +58,9 @@ TPCDS = RealDataset(
                 "c_birth_month": "quasi_identifier",
                 "c_birth_year": "quasi_identifier",
                 "c_birth_country": "quasi_identifier",
+                "c_preferred_cust_flag": "secret",
             },
+            quasi_identifiers=(("c_birth_day", "c_birth_month", "c_birth_year", "c_birth_country"),),
         ),
         RealTable(
             name="customer_address",
@@ -78,6 +80,7 @@ TPCDS = RealDataset(
                 "ca_city": "quasi_identifier",
                 "ca_zip": "quasi_identifier",
             },
+            quasi_identifiers=(("ca_street_number", "ca_street_name", "ca_city", "ca_zip"),),
         ),
         RealTable(
             name="date_dim",
@@ -121,6 +124,13 @@ TPCDS = RealDataset(
                 "ss_net_profit decimal(7,2)"
             ),
             primary_key=("ss_item_sk", "ss_ticket_number"),
+            privacy={
+                "ss_sold_date_sk": "quasi_identifier",
+                "ss_quantity": "quasi_identifier",
+                "ss_net_paid": "secret",
+                "ss_net_profit": "secret",
+            },
+            quasi_identifiers=(("ss_sold_date_sk", "ss_quantity"),),
         ),
         RealTable(
             name="web_sales",
@@ -139,6 +149,14 @@ TPCDS = RealDataset(
                 "ws_net_paid_inc_ship decimal(7,2), ws_net_paid_inc_ship_tax decimal(7,2), ws_net_profit decimal(7,2)"
             ),
             primary_key=("ws_item_sk", "ws_order_number"),
+            privacy={
+                "ws_sold_date_sk": "quasi_identifier",
+                "ws_ship_date_sk": "quasi_identifier",
+                "ws_quantity": "quasi_identifier",
+                "ws_net_paid": "secret",
+                "ws_net_profit": "secret",
+            },
+            quasi_identifiers=(("ws_sold_date_sk", "ws_ship_date_sk", "ws_quantity"),),
         ),
     ),
     foreign_keys=(
@@ -194,6 +212,13 @@ WANDERBRICKS = RealDataset(
             "booking_id bigint, booking_update_id bigint, check_in date, check_out date, created_at timestamp, "
             "guests_count int, property_id bigint, status string, total_amount float, updated_at timestamp, "
             "user_id bigint",
+            privacy={
+                "check_in": "quasi_identifier",
+                "check_out": "quasi_identifier",
+                "guests_count": "quasi_identifier",
+                "total_amount": "secret",
+            },
+            quasi_identifiers=(("check_in", "check_out", "guests_count"),),
         ),
         RealTable(
             "bookings",
@@ -202,6 +227,13 @@ WANDERBRICKS = RealDataset(
             "booking_id bigint, user_id bigint, property_id bigint, check_in date, check_out date, guests_count int, "
             "total_amount float, status string, created_at timestamp, updated_at timestamp",
             ("booking_id",),
+            privacy={
+                "check_in": "quasi_identifier",
+                "check_out": "quasi_identifier",
+                "guests_count": "quasi_identifier",
+                "total_amount": "secret",
+            },
+            quasi_identifiers=(("check_in", "check_out", "guests_count"),),
         ),
         RealTable(
             "clickstream",
@@ -242,7 +274,16 @@ WANDERBRICKS = RealDataset(
             "employee_id bigint, host_id bigint, name string, role string, email string, phone string, country string, "
             "joined_at date, end_service_date date, is_currently_employed boolean",
             ("employee_id",),
-            privacy={"name": "direct_identifier", "email": "direct_identifier", "phone": "direct_identifier"},
+            privacy={
+                "name": "direct_identifier",
+                "email": "direct_identifier",
+                "phone": "direct_identifier",
+                "country": "quasi_identifier",
+                "joined_at": "quasi_identifier",
+                "role": "quasi_identifier",
+                "end_service_date": "secret",
+            },
+            quasi_identifiers=(("country", "joined_at", "role"),),
         ),
         RealTable(
             "hosts",
@@ -251,7 +292,16 @@ WANDERBRICKS = RealDataset(
             "host_id bigint, name string, email string, phone string, is_verified boolean, is_active boolean, "
             "rating float, country string, joined_at date",
             ("host_id",),
-            privacy={"name": "direct_identifier", "email": "direct_identifier", "phone": "direct_identifier"},
+            privacy={
+                "name": "direct_identifier",
+                "email": "direct_identifier",
+                "phone": "direct_identifier",
+                "country": "quasi_identifier",
+                "joined_at": "quasi_identifier",
+                "rating": "quasi_identifier",
+                "is_verified": "secret",
+            },
+            quasi_identifiers=(("country", "joined_at", "rating"),),
         ),
         RealTable(
             "page_views",
@@ -259,6 +309,12 @@ WANDERBRICKS = RealDataset(
             500_000,
             "device_type string, page_url string, property_id bigint, referrer string, timestamp timestamp, "
             "user_id bigint, view_id bigint",
+            privacy={
+                "device_type": "quasi_identifier",
+                "timestamp": "quasi_identifier",
+                "referrer": "secret",
+            },
+            quasi_identifiers=(("device_type", "timestamp"),),
         ),
         RealTable(
             "payments",
@@ -266,6 +322,12 @@ WANDERBRICKS = RealDataset(
             49_638,
             "payment_id bigint, booking_id bigint, amount decimal(15,4), payment_method string, status string, "
             "payment_date timestamp",
+            privacy={
+                "payment_method": "quasi_identifier",
+                "payment_date": "quasi_identifier",
+                "amount": "secret",
+            },
+            quasi_identifiers=(("payment_method", "payment_date"),),
         ),
         RealTable(
             "properties",
@@ -275,7 +337,14 @@ WANDERBRICKS = RealDataset(
             "base_price float, property_type string, max_guests int, bedrooms int, bathrooms int, "
             "property_latitude float, property_longitude float, created_at date",
             ("property_id",),
-            privacy={"description": "free_text"},
+            privacy={
+                "description": "free_text",
+                "property_latitude": "quasi_identifier",
+                "property_longitude": "quasi_identifier",
+                "created_at": "quasi_identifier",
+                "base_price": "secret",
+            },
+            quasi_identifiers=(("property_latitude", "property_longitude", "created_at"),),
         ),
         RealTable(
             "property_amenities",
@@ -297,7 +366,13 @@ WANDERBRICKS = RealDataset(
             99_793,
             "booking_id bigint, comment string, created_at timestamp, is_deleted boolean, property_id bigint, "
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
-            privacy={"comment": "free_text"},
+            privacy={
+                "comment": "free_text",
+                "created_at": "quasi_identifier",
+                "is_deleted": "quasi_identifier",
+                "rating": "secret",
+            },
+            quasi_identifiers=(("created_at", "is_deleted"),),
         ),
         RealTable(
             "users",
@@ -311,7 +386,10 @@ WANDERBRICKS = RealDataset(
                 "name": "direct_identifier",
                 "company_name": "quasi_identifier",
                 "country": "quasi_identifier",
+                "user_type": "secret",
+                "is_business": "secret",
             },
+            quasi_identifiers=(("company_name", "country"),),
         ),
     ),
     foreign_keys=(
@@ -370,7 +448,12 @@ NYCTAXI = RealDataset(
             21_932,
             "tpep_pickup_datetime timestamp, tpep_dropoff_datetime timestamp, trip_distance double, "
             "fare_amount double, pickup_zip int, dropoff_zip int",
-            privacy={"pickup_zip": "quasi_identifier", "dropoff_zip": "quasi_identifier"},
+            privacy={
+                "pickup_zip": "quasi_identifier",
+                "dropoff_zip": "quasi_identifier",
+                "fare_amount": "secret",
+            },
+            quasi_identifiers=(("pickup_zip", "dropoff_zip"),),
         ),
     ),
     hashes={
@@ -414,7 +497,10 @@ SIMULATED_RETAIL = RealDataset(
                 "city": "quasi_identifier",
                 "lon": "quasi_identifier",
                 "lat": "quasi_identifier",
+                "units_purchased": "secret",
+                "loyalty_segment": "secret",
             },
+            quasi_identifiers=(("street", "number", "unit", "postcode", "city"),),
         ),
         RealTable(
             "sales",
@@ -422,7 +508,13 @@ SIMULATED_RETAIL = RealDataset(
             360,
             "customer_id bigint, customer_name string, product_name string, order_date date, product_category string, "
             "product string, total_price bigint",
-            privacy={"customer_name": "direct_identifier"},
+            privacy={
+                "customer_name": "direct_identifier",
+                "order_date": "quasi_identifier",
+                "product_category": "quasi_identifier",
+                "total_price": "secret",
+            },
+            quasi_identifiers=(("order_date", "product_category"),),
         ),
         RealTable(
             "sales_orders",
@@ -430,7 +522,13 @@ SIMULATED_RETAIL = RealDataset(
             4_074,
             "clicked_items string, customer_id bigint, customer_name string, number_of_line_items bigint, "
             "order_datetime bigint, order_number bigint, ordered_products string, promo_info string",
-            privacy={"customer_name": "direct_identifier"},
+            privacy={
+                "customer_name": "direct_identifier",
+                "number_of_line_items": "quasi_identifier",
+                "order_datetime": "quasi_identifier",
+                "ordered_products": "secret",
+            },
+            quasi_identifiers=(("order_datetime", "number_of_line_items"),),
         ),
     ),
     hashes={

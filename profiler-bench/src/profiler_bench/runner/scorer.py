@@ -41,8 +41,7 @@ class FidelityScores:
         reconstruction_groups: Mean of each reconstruction group over the tables that have it.
         privacy_attacks: Simulated privacy attack checks by name (see `attack_results`).
         privacy_attacks_status: Overall attack status from `attack_status` (`pass` / `fail` / `unmeasured`).
-        privacy_attacks_by_table: Per-table attack status (same vocabulary); soft-gated — unmeasured does not
-            flip `privacy_passed`.
+        privacy_attacks_coverage: Per attack type measured, unmeasured, failed, total, and measured share.
         privacy_attacks_unmeasured_count: Number of unmeasured attack checks in `privacy_attacks`.
     """
 
@@ -62,7 +61,7 @@ class FidelityScores:
     timings: list[dict[str, Any]] = field(default_factory=list)
     privacy_attacks: dict[str, dict[str, Any]] = field(default_factory=dict)
     privacy_attacks_status: str | None = None
-    privacy_attacks_by_table: dict[str, str] = field(default_factory=dict)
+    privacy_attacks_coverage: dict[str, dict[str, Any]] = field(default_factory=dict)
     privacy_attacks_unmeasured_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -128,13 +127,25 @@ def attack_status(results: dict[str, dict[str, Any]]) -> str | None:
     return "unmeasured" if any(not r["measured"] for r in results.values()) else "pass"
 
 
-def attack_status_by_table(results: dict[str, dict[str, Any]]) -> dict[str, str]:
-    """Returns `attack_status` per table name (the prefix before `.attack`)."""
-    by_table: dict[str, dict[str, dict[str, Any]]] = {}
+def attack_coverage(results: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Returns measurement coverage and outcomes per attack type, across tables."""
+    by_attack: dict[str, list[dict[str, Any]]] = {}
     for name, result in results.items():
-        table = name.split(".attack", 1)[0]
-        by_table.setdefault(table, {})[name] = result
-    return {table: status for table, checks in sorted(by_table.items()) if (status := attack_status(checks))}
+        attack = name.split(".attack.", 1)[1].split("[", 1)[0]
+        by_attack.setdefault(attack, []).append(result)
+    coverage = {}
+    for attack, checks in sorted(by_attack.items()):
+        measured = [result for result in checks if result["measured"]]
+        failed = sum(1 for result in measured if not result["passed"])
+        coverage[attack] = {
+            "measured": len(measured),
+            "unmeasured": len(checks) - len(measured),
+            "failed": failed,
+            "total": len(checks),
+            "measured_share": len(measured) / len(checks),
+            "status": "fail" if failed else "pass" if len(measured) == len(checks) else "unmeasured",
+        }
+    return coverage
 
 
 def _attack_fields(privacy: Any) -> dict[str, Any]:  # noqa: ANN401
@@ -143,7 +154,7 @@ def _attack_fields(privacy: Any) -> dict[str, Any]:  # noqa: ANN401
     return {
         "privacy_attacks": results,
         "privacy_attacks_status": attack_status(results),
-        "privacy_attacks_by_table": attack_status_by_table(results),
+        "privacy_attacks_coverage": attack_coverage(results),
         "privacy_attacks_unmeasured_count": sum(1 for result in results.values() if not result["measured"]),
     }
 

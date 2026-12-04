@@ -17,6 +17,7 @@ from profiler_bench.catalog.manifest import (
     ForeignKey,
     Format,
     FunctionalDependency,
+    QuasiIdentifierSet,
     RangeCheck,
     Table,
 )
@@ -185,14 +186,30 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
                 formats=(Format(regex=r"[a-z]+\.[a-z]+[0-9]+@(example\.com|mail\.test|corp\.example)", share=1.0),),
                 note="first.last plus the customer number, so it is unique and must not leak.",
             ),
-            Column(name="segment", distinct=len(SEGMENTS), distribution=_categorical(SEGMENTS, SEGMENT_PROBABILITIES)),
             Column(
-                name="country", max_distinct=len(COUNTRIES), distribution=_categorical(COUNTRIES, COUNTRY_PROBABILITIES)
+                name="segment",
+                privacy="secret",
+                distinct=len(SEGMENTS),
+                distribution=_categorical(SEGMENTS, SEGMENT_PROBABILITIES),
+            ),
+            Column(
+                name="country",
+                privacy="quasi_identifier",
+                max_distinct=len(COUNTRIES),
+                distribution=_categorical(COUNTRIES, COUNTRY_PROBABILITIES),
             ),
             Column(name="region", max_distinct=len(set(REGIONS.values()))),
             Column(
                 name="signup_date",
+                privacy="quasi_identifier",
                 distribution=Distribution(family=Family.UNIFORM, params={"low": SIGNUP[0], "high": SIGNUP[1]}),
+            ),
+        ),
+        quasi_identifiers=(
+            QuasiIdentifierSet(
+                columns=("country", "signup_date"),
+                unique_fraction=0.0,
+                mechanism="customer location and account date; split into disjoint linkability views",
             ),
         ),
         checks=(
@@ -240,15 +257,27 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
             Column(name="customer_id", max_distinct=n_customers),
             Column(
                 name="order_date",
+                privacy="quasi_identifier",
                 distribution=Distribution(family=Family.UNIFORM, params={"low": ORDERED[0], "high": ORDERED[1]}),
             ),
             Column(
                 name="ship_date",
+                privacy="quasi_identifier",
                 null_rate=unshipped_rate,
                 note=f"order_date plus Poisson({SHIP_LAG_LAM}) days; null exactly when status is {list(UNSHIPPED)}.",
             ),
             Column(
-                name="status", max_distinct=len(STATUSES), distribution=_categorical(STATUSES, STATUS_PROBABILITIES)
+                name="status",
+                privacy="secret",
+                max_distinct=len(STATUSES),
+                distribution=_categorical(STATUSES, STATUS_PROBABILITIES),
+            ),
+        ),
+        quasi_identifiers=(
+            QuasiIdentifierSet(
+                columns=("order_date", "ship_date"),
+                unique_fraction=0.0,
+                mechanism="order and fulfillment dates; split into disjoint linkability views",
             ),
         ),
         checks=(
@@ -267,13 +296,21 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
         columns=(
             Column(name="order_id", max_distinct=n_orders),
             Column(name="line_no", note="1..k within each order."),
-            Column(name="product_id", max_distinct=n_products),
+            Column(name="product_id", privacy="quasi_identifier", max_distinct=n_products),
             Column(
                 name="quantity",
+                privacy="quasi_identifier",
                 distribution=Distribution(family=Family.POISSON, params={"lam": QUANTITY_LAM, "shift": 1}),
             ),
             Column(name="unit_price", note="Copied from products.unit_price."),
-            Column(name="line_total", note="unit_price * quantity, exact."),
+            Column(name="line_total", privacy="secret", note="unit_price * quantity, exact."),
+        ),
+        quasi_identifiers=(
+            QuasiIdentifierSet(
+                columns=("product_id", "quantity"),
+                unique_fraction=0.0,
+                mechanism="product and quantity; split into disjoint linkability views",
+            ),
         ),
         checks=(
             RangeCheck(column="quantity", min=1),

@@ -148,6 +148,23 @@ def test_strings_dataset_plants_privacy_classes_and_a_quasi_identifier_set() -> 
     assert 0.9 < qi.unique_fraction < 1
 
 
+@pytest.mark.parametrize(
+    ("dataset", "table", "qi", "secrets"),
+    [
+        ("retail", "customers", ("country", "signup_date"), {"segment"}),
+        ("retail", "orders", ("order_date", "ship_date"), {"status"}),
+        ("retail", "order_items", ("product_id", "quantity"), {"line_total"}),
+        ("temporal", "events", ("birth_date", "created_ntz"), {"due_date"}),
+    ],
+)
+def test_attack_declarations_load(dataset: str, table: str, qi: tuple[str, ...], secrets: set[str]) -> None:
+    _, truth = generate(DATASETS[dataset], "xs", 0)
+    manifest_table = truth.table(table)
+    assert manifest_table.quasi_identifiers[0].columns == qi
+    assert {column.name for column in manifest_table.columns if column.privacy == "secret"} == secrets
+    assert all(manifest_table.column(name).privacy == "quasi_identifier" for name in qi)
+
+
 def test_table_rejects_quasi_identifiers_on_unknown_columns() -> None:
     with pytest.raises(ValidationError, match="unknown columns"):
         Table(

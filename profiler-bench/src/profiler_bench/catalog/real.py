@@ -59,7 +59,7 @@ from pyarrow import ipc
 from pyspark.sql import DataFrame, SparkSession
 
 from profiler_bench.catalog.hashing import table_hash
-from profiler_bench.catalog.manifest import Column, ForeignKey, Manifest, Privacy, Table
+from profiler_bench.catalog.manifest import Column, ForeignKey, Manifest, Privacy, QuasiIdentifierSet, Table
 from profiler_bench.catalog.registry import TIER_FILES, spark_type
 from profiler_bench.catalog.store import (
     META_FILE,
@@ -143,6 +143,7 @@ class RealTable:
         primary_key: Primary key columns, when the documented key holds in the data.
         unique_keys: Other unique column sets.
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
+        quasi_identifiers: Column sets split into two disjoint attacker views for linkability.
         privacy_role: Privacy-guard role passed through to the manifest table (see `manifest.Table`).
         description: What the table holds.
     """
@@ -154,6 +155,7 @@ class RealTable:
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
     privacy: Mapping[str, Privacy] = field(default_factory=dict)
+    quasi_identifiers: tuple[tuple[str, ...], ...] = ()
     privacy_role: Literal["calendar"] | None = None
     description: str = ""
 
@@ -214,6 +216,14 @@ class RealDataset:
                     primary_key=spec.primary_key,
                     unique_keys=spec.unique_keys,
                     columns=spec.manifest_columns(),
+                    quasi_identifiers=tuple(
+                        QuasiIdentifierSet(
+                            columns=columns,
+                            unique_fraction=0.0,
+                            mechanism="declared attacker knowledge; split into two disjoint linkability views",
+                        )
+                        for columns in spec.quasi_identifiers
+                    ),
                     privacy_role=spec.privacy_role,
                     files=max(1, min(files, rows)),
                 )
