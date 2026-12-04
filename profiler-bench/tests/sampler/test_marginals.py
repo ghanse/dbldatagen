@@ -341,6 +341,66 @@ def test_decimal_histogram_uses_half_open_bins_and_closed_last_bin(spark: SparkS
 
 
 @pytest.mark.parametrize(
+    ("scale", "low", "high"),
+    [
+        (0, "-" + "9" * 38, "9" * 38),
+        (10, "-" + "9" * 28 + "." + "9" * 10, "9" * 28 + "." + "9" * 10),
+    ],
+)
+def test_decimal38_quantiles_interpolate_at_column_precision(
+    spark: SparkSession, scale: int, low: str, high: str
+) -> None:
+    middle = "31415926535897932384626433832795028841"[: 38 - scale] + ("." + "2718281828" if scale else "")
+    stats = NumericStats(quantiles=[Quantile(q=0, value=low), Quantile(q=0.5, value=middle), Quantile(q=1, value=high)])
+    values = [
+        row.amount
+        for row in sample(
+            profile(
+                TableProfile(
+                    name="t",
+                    row_count=2_000,
+                    columns=[column("amount", LogicalType.DECIMAL, precision=38, scale=scale, numeric=stats)],
+                )
+            ),
+            spark,
+            seed=7,
+        )
+        .tables["t"]
+        .collect()
+    ]
+
+    assert all(value.as_tuple().exponent == -scale for value in values)
+    assert all(Decimal(low) <= value <= Decimal(high) for value in values)
+    assert len(set(values)) == len(values)
+    assert np.mean([value > Decimal(middle) for value in values]) == pytest.approx(0.5, abs=0.05)
+    assert np.mean([str(value).replace(".", "")[-10:] != "0" * 10 for value in values]) > 0.99
+
+
+def test_decimal38_histogram_draws_exact_units(spark: SparkSession) -> None:
+    high = "9" * 38
+    stats = NumericStats(histogram=Histogram(edges=["0", "1" + "0" * 37, high], counts=[1_000, 1_000]))
+    values = [
+        row.amount
+        for row in sample(
+            profile(
+                TableProfile(
+                    name="t",
+                    row_count=2_000,
+                    columns=[column("amount", LogicalType.DECIMAL, precision=38, scale=0, numeric=stats)],
+                )
+            ),
+            spark,
+            seed=8,
+        )
+        .tables["t"]
+        .collect()
+    ]
+
+    assert all(Decimal(0) <= value <= Decimal(high) for value in values)
+    assert sum(int(value) % 2**20 == 0 for value in values) < 10
+
+
+@pytest.mark.parametrize(
     ("kind", "stats", "expected"),
     [
         (

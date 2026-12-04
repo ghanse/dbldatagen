@@ -433,6 +433,9 @@ frames = result.tables
 coverage = result.report
 ```
 
+Integer and decimal draws stay exact and never pass through float: decimal quantiles and histograms are interpolated in
+a local `Decimal` context with `precision + scale + 17` digits and quantized to the column's scale, and spans wider than
+2^53 units pick their unit with exact integer arithmetic, so `decimal(38, s)` columns keep all 38 digits.
 When only min/max/mean/stddev are available, numeric draws use a truncated normal (inverse-CDF within the observed bounds) rather than clipping, so exact profiled extrema are not piled as point masses.
 Pearson and Spearman dependencies use a Gaussian copula with a nearest-positive-semidefinite correlation matrix.
 Cramér's V is approximated by replacing the requested share of sampled right-hand categories through a deterministic
