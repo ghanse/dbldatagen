@@ -217,6 +217,31 @@ def _generate_scalar(
     path: str,
     uniforms: np.ndarray | None,
 ) -> list[Any]:
+    with localcontext() as context:
+        context.prec = max(context.prec, _decimal_precision(column))
+        return _scalar_values(column, count, rng, report, path, uniforms)
+
+
+def _decimal_precision(column: ColumnProfile) -> int:
+    """Returns the Decimal context precision that keeps a decimal column's arithmetic exact at its scale.
+
+    Interpolating between two values of a column multiplies a span of `precision` digits by a float fraction of up
+    to 17 significant digits and adds an offset of `scale` fraction digits, so that much precision rounds only far
+    below the column's quantum. Non-decimal columns need no more than the default.
+    """
+    if column.logical_type != LogicalType.DECIMAL:
+        return 0
+    return (column.precision or _MAX_DECIMAL_PRECISION) + (column.scale or 0) + _FLOAT_DIGITS
+
+
+def _scalar_values(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray | None,
+) -> list[Any]:
     kind = column.logical_type
     if kind == LogicalType.NULL:
         return [None] * count
@@ -678,11 +703,11 @@ def _exact_between(
     if column.logical_type in _INTEGER_TYPES:
         lower, upper = int(low), int(high)
         width = upper - lower + int(closed)
-        return lower if width <= 0 else lower + min(width - 1, int(uniform * width))
+        return lower if width <= 0 else lower + min(width - 1, _unit_offset(uniform, width))
     quantum = Decimal(1).scaleb(-(column.scale or 0))
     lower, upper = int(low / quantum), int(high / quantum)
     width = upper - lower + int(closed)
-    units = lower if width <= 0 else lower + min(width - 1, int(uniform * width))
+    units = lower if width <= 0 else lower + min(width - 1, _unit_offset(uniform, width))
     return _convert_exact(Decimal(units) * quantum, column)
 
 
@@ -704,12 +729,20 @@ def _exact_between_excluding(
     available = width - len(omitted)
     if available <= 0:
         raise ValueError("numeric.top_values remove all values from a non-empty residual histogram bin")
-    rank = min(available - 1, int(uniform * available))
+    rank = min(available - 1, _unit_offset(uniform, available))
     unit = rank
     for offset in omitted:
         if offset <= unit:
             unit += 1
     return _convert_exact(Decimal(lower + unit) * quantum, column)
+
+
+def _unit_offset(uniform: float, width: int) -> int:
+    """Returns `floor(uniform * width)`, exactly for widths beyond the integers a float represents."""
+    if width <= _FLOAT_EXACT_INTEGERS:
+        return int(uniform * width)
+    numerator, denominator = uniform.as_integer_ratio()
+    return numerator * width // denominator
 
 
 def _convert_exact(value: Decimal, column: ColumnProfile) -> int | Decimal:
@@ -2049,5 +2082,8 @@ _INTEGER_TYPES = {
     LogicalType.UINT32,
     LogicalType.UINT64,
 }
+_MAX_DECIMAL_PRECISION = 38
+_FLOAT_DIGITS = 17
+_FLOAT_EXACT_INTEGERS = 2**53
 _TEMPORAL_TYPES = {LogicalType.DATE, LogicalType.TIME, LogicalType.TIMESTAMP, LogicalType.TIMESTAMP_NTZ}
 _ORDERED_TYPES = _INTEGER_TYPES | {LogicalType.FLOAT32, LogicalType.FLOAT64, LogicalType.DECIMAL} | _TEMPORAL_TYPES
