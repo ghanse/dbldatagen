@@ -144,6 +144,7 @@ class RealTable:
         unique_keys: Other unique column sets.
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
         quasi_identifiers: Column sets split into two disjoint attacker views for linkability.
+        inference_secrets: Columns used only as inference-attack targets, not by the value-leak guard.
         privacy_role: Privacy-guard role passed through to the manifest table (see `manifest.Table`).
         description: What the table holds.
     """
@@ -156,6 +157,7 @@ class RealTable:
     unique_keys: tuple[tuple[str, ...], ...] = ()
     privacy: Mapping[str, Privacy] = field(default_factory=dict)
     quasi_identifiers: tuple[tuple[str, ...], ...] = ()
+    inference_secrets: tuple[str, ...] = ()
     privacy_role: Literal["calendar"] | None = None
     description: str = ""
 
@@ -224,6 +226,7 @@ class RealDataset:
                         )
                         for columns in spec.quasi_identifiers
                     ),
+                    inference_secrets=spec.inference_secrets,
                     privacy_role=spec.privacy_role,
                     files=max(1, min(files, rows)),
                 )

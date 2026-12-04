@@ -151,17 +151,23 @@ def test_strings_dataset_plants_privacy_classes_and_a_quasi_identifier_set() -> 
 @pytest.mark.parametrize(
     ("dataset", "table", "qi", "secrets"),
     [
-        ("retail", "customers", ("country", "signup_date"), {"segment"}),
-        ("retail", "orders", ("order_date", "ship_date"), {"status"}),
-        ("retail", "order_items", ("product_id", "quantity"), set()),
+        ("retail", "customers", ("country", "segment"), ("segment",)),
     ],
 )
-def test_attack_declarations_load(dataset: str, table: str, qi: tuple[str, ...], secrets: set[str]) -> None:
+def test_attack_declarations_load(dataset: str, table: str, qi: tuple[str, ...], secrets: tuple[str, ...]) -> None:
     _, truth = generate(DATASETS[dataset], "xs", 0)
     manifest_table = truth.table(table)
     assert manifest_table.quasi_identifiers[0].columns == qi
-    assert {column.name for column in manifest_table.columns if column.privacy == "secret"} == secrets
+    assert manifest_table.inference_secrets == secrets
+    assert not any(column.privacy == "secret" for column in manifest_table.columns)
     assert all(manifest_table.column(name).privacy == "quasi_identifier" for name in qi)
+
+
+def test_inference_secret_does_not_change_value_leak_privacy_class() -> None:
+    _, truth = generate(DATASETS["retail"], "xs", 0)
+    orders = truth.table("orders")
+    assert orders.inference_secrets == ("status",)
+    assert orders.column("status").privacy is None
 
 
 def test_temporal_date_time_table_has_no_attack_declarations() -> None:
@@ -178,6 +184,11 @@ def test_table_rejects_quasi_identifiers_on_unknown_columns() -> None:
             columns=(Column(name="a"),),
             quasi_identifiers=(QuasiIdentifierSet(columns=("a", "b"), unique_fraction=0.5, mechanism="m"),),
         )
+
+
+def test_table_rejects_inference_secrets_on_unknown_columns() -> None:
+    with pytest.raises(ValidationError, match="unknown columns"):
+        Table(name="t", columns=(Column(name="a"),), inference_secrets=("b",))
 
 
 def test_manifest_labels_declared_values_as_generating_parameters() -> None:

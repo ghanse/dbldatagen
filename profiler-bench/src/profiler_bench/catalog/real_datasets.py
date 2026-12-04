@@ -58,9 +58,9 @@ TPCDS = RealDataset(
                 "c_birth_month": "quasi_identifier",
                 "c_birth_year": "quasi_identifier",
                 "c_birth_country": "quasi_identifier",
-                "c_preferred_cust_flag": "secret",
             },
             quasi_identifiers=(("c_birth_day", "c_birth_month", "c_birth_year", "c_birth_country"),),
+            inference_secrets=("c_preferred_cust_flag",),
         ),
         RealTable(
             name="customer_address",
@@ -127,10 +127,9 @@ TPCDS = RealDataset(
             privacy={
                 "ss_sold_date_sk": "quasi_identifier",
                 "ss_quantity": "quasi_identifier",
-                "ss_net_paid": "secret",
-                "ss_net_profit": "secret",
             },
             quasi_identifiers=(("ss_sold_date_sk", "ss_quantity"),),
+            inference_secrets=("ss_net_paid", "ss_net_profit"),
         ),
         RealTable(
             name="web_sales",
@@ -153,10 +152,9 @@ TPCDS = RealDataset(
                 "ws_sold_date_sk": "quasi_identifier",
                 "ws_ship_date_sk": "quasi_identifier",
                 "ws_quantity": "quasi_identifier",
-                "ws_net_paid": "secret",
-                "ws_net_profit": "secret",
             },
             quasi_identifiers=(("ws_sold_date_sk", "ws_ship_date_sk", "ws_quantity"),),
+            inference_secrets=("ws_net_paid", "ws_net_profit"),
         ),
     ),
     foreign_keys=(
@@ -216,9 +214,9 @@ WANDERBRICKS = RealDataset(
                 "check_in": "quasi_identifier",
                 "check_out": "quasi_identifier",
                 "guests_count": "quasi_identifier",
-                "total_amount": "secret",
             },
             quasi_identifiers=(("check_in", "check_out", "guests_count"),),
+            inference_secrets=("total_amount",),
         ),
         RealTable(
             "bookings",
@@ -231,9 +229,9 @@ WANDERBRICKS = RealDataset(
                 "check_in": "quasi_identifier",
                 "check_out": "quasi_identifier",
                 "guests_count": "quasi_identifier",
-                "total_amount": "secret",
             },
             quasi_identifiers=(("check_in", "check_out", "guests_count"),),
+            inference_secrets=("total_amount",),
         ),
         RealTable(
             "clickstream",
@@ -281,9 +279,9 @@ WANDERBRICKS = RealDataset(
                 "country": "quasi_identifier",
                 "joined_at": "quasi_identifier",
                 "role": "quasi_identifier",
-                "end_service_date": "secret",
             },
             quasi_identifiers=(("country", "joined_at", "role"),),
+            inference_secrets=("end_service_date",),
         ),
         RealTable(
             "hosts",
@@ -299,9 +297,9 @@ WANDERBRICKS = RealDataset(
                 "country": "quasi_identifier",
                 "joined_at": "quasi_identifier",
                 "rating": "quasi_identifier",
-                "is_verified": "secret",
             },
             quasi_identifiers=(("country", "joined_at", "rating"),),
+            inference_secrets=("is_verified",),
         ),
         RealTable(
             "page_views",
@@ -324,9 +322,9 @@ WANDERBRICKS = RealDataset(
             privacy={
                 "payment_method": "quasi_identifier",
                 "payment_date": "quasi_identifier",
-                "amount": "secret",
             },
             quasi_identifiers=(("payment_method", "payment_date"),),
+            inference_secrets=("amount",),
         ),
         RealTable(
             "properties",
@@ -341,9 +339,9 @@ WANDERBRICKS = RealDataset(
                 "property_latitude": "quasi_identifier",
                 "property_longitude": "quasi_identifier",
                 "created_at": "quasi_identifier",
-                "base_price": "secret",
             },
             quasi_identifiers=(("created_at", "property_latitude", "property_longitude"),),
+            inference_secrets=("base_price",),
         ),
         RealTable(
             "property_amenities",
@@ -365,10 +363,8 @@ WANDERBRICKS = RealDataset(
             99_793,
             "booking_id bigint, comment string, created_at timestamp, is_deleted boolean, property_id bigint, "
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
-            privacy={
-                "comment": "free_text",
-                "rating": "secret",
-            },
+            privacy={"comment": "free_text"},
+            inference_secrets=("rating",),
         ),
         RealTable(
             "users",
@@ -382,10 +378,9 @@ WANDERBRICKS = RealDataset(
                 "name": "direct_identifier",
                 "company_name": "quasi_identifier",
                 "country": "quasi_identifier",
-                "user_type": "secret",
-                "is_business": "secret",
             },
             quasi_identifiers=(("company_name", "country"),),
+            inference_secrets=("user_type", "is_business"),
         ),
     ),
     foreign_keys=(
@@ -447,9 +442,9 @@ NYCTAXI = RealDataset(
             privacy={
                 "pickup_zip": "quasi_identifier",
                 "dropoff_zip": "quasi_identifier",
-                "fare_amount": "secret",
             },
             quasi_identifiers=(("pickup_zip", "dropoff_zip"),),
+            inference_secrets=("fare_amount",),
         ),
     ),
     hashes={
@@ -493,10 +488,9 @@ SIMULATED_RETAIL = RealDataset(
                 "city": "quasi_identifier",
                 "lon": "quasi_identifier",
                 "lat": "quasi_identifier",
-                "units_purchased": "secret",
-                "loyalty_segment": "secret",
             },
             quasi_identifiers=(("street", "number", "unit", "postcode", "city"),),
+            inference_secrets=("units_purchased", "loyalty_segment"),
         ),
         RealTable(
             "sales",
@@ -508,9 +502,9 @@ SIMULATED_RETAIL = RealDataset(
                 "customer_name": "direct_identifier",
                 "order_date": "quasi_identifier",
                 "product_category": "quasi_identifier",
-                "total_price": "secret",
             },
             quasi_identifiers=(("order_date", "product_category"),),
+            inference_secrets=("total_price",),
         ),
         RealTable(
             "sales_orders",
@@ -522,9 +516,9 @@ SIMULATED_RETAIL = RealDataset(
                 "customer_name": "direct_identifier",
                 "number_of_line_items": "quasi_identifier",
                 "order_datetime": "quasi_identifier",
-                "ordered_products": "secret",
             },
             quasi_identifiers=(("order_datetime", "number_of_line_items"),),
+            inference_secrets=("ordered_products",),
         ),
     ),
     hashes={

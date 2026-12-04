@@ -97,7 +97,8 @@ def test_real_attack_declarations_load_and_exclude_calendar_tables() -> None:
         for qi in table.quasi_identifiers:
             assert len(qi.columns) >= 2
             assert all(table.column(name).privacy == "quasi_identifier" for name in qi.columns)
-    assert any(
+    assert any(table.inference_secrets for dataset in REAL_DATASETS.values() for table in dataset.manifest().tables)
+    assert not any(
         column.privacy == "secret"
         for dataset in REAL_DATASETS.values()
         for table in dataset.manifest().tables

@@ -32,8 +32,9 @@ The profile scans skip only canonical structural strings verified against the re
 Every non-calendar table also runs the simulated attacks of `attacks` (checks `<table>.attack.*`) on the same bounded
 `privacy_rows` samples as the distance to closest record, with keys left out: real as train, the holdout as control.
 The manifest gives the attacker's knowledge: quasi-identifier sets are the linkability views and up to
-`privacy_attacks.max_secrets` secret, direct-identifier, then free-text columns are the inference targets; a table
-without them reports those attacks unmeasured. A `reference` sample (by default the catalog ceiling stand-in) is the
+`privacy_attacks.max_secrets` declared inference targets, then secret, direct-identifier, and free-text columns are
+the inference targets; inference-only declarations do not affect the value-leak guard. A table without targets
+reports those attacks unmeasured. A `reference` sample (by default the catalog ceiling stand-in) is the
 null synthesizer for membership inference: the synth is judged by its excess AUC over that reference (paired
 bootstrap); the absolute AUC bound applies only while the reference is at chance.
 """
@@ -110,7 +111,12 @@ from profiler_bench.fidelity import attacks, regex, stats
 from profiler_bench.fidelity.config import MetricsConfig, load_config
 from profiler_bench.fidelity.frames import ROW_FRAME, bounded, collect, identifier, leaf_kind, require_utc
 from profiler_bench.fidelity.scores import GuardCheck, PrivacyScore
-from profiler_bench.fidelity.truth import VALUE_LEAK_CATEGORIES, quasi_identifier_sets, sensitive_columns
+from profiler_bench.fidelity.truth import (
+    VALUE_LEAK_CATEGORIES,
+    inference_secrets,
+    quasi_identifier_sets,
+    sensitive_columns,
+)
 
 
 def score_privacy(
@@ -733,8 +739,11 @@ def _attack_checks(
     }
     kinds = {path: "numeric" if kind == "numeric" else "categorical" for path, kind in kinds.items()}
     categories = sensitive_columns(truth)
-    sensitive = [path for path, category in categories.items() if category in VALUE_LEAK_CATEGORIES]
-    secrets = sorted(sensitive, key=lambda path: (SECRET_PRIORITY.index(categories[path]), path))
+    value_sensitive = [path for path, category in categories.items() if category in VALUE_LEAK_CATEGORIES]
+    declared = inference_secrets(truth)
+    fallback = sorted(value_sensitive, key=lambda path: (SECRET_PRIORITY.index(categories[path]), path))
+    secrets = list(dict.fromkeys((*declared, *fallback)))
+    sensitive = list(dict.fromkeys((*value_sensitive, *declared)))
     data = attacks.encode(train, synth_frame, control, kinds, null)
     return attacks.attack_checks(
         truth.name, data, quasi_identifier_sets(truth), secrets, sensitive, seed, config.privacy_attacks
