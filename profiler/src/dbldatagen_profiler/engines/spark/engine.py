@@ -47,6 +47,7 @@ from dbldatagen_profiler.model import (
     StringStats,
     SubstitutionDomain,
     TableProfile,
+    TemporalPair,
     TemporalStats,
     ValueFrequency,
     ValueTreatment,
@@ -103,6 +104,7 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 # copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
 _CATEGORICAL_STRUCTURE = "categorical_structure"
 _NUMERIC_FIDELITY = "numeric_fidelity"
+_TEMPORAL_STRUCTURE = "temporal_structure"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
 # wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
 _DOUBLE_EXACT_DIGITS = 15
@@ -135,6 +137,8 @@ _DETERMINISTIC_MAX_VALUES = 1_000_000
 # left index. This puts adjacent columns first and caps wide-table aggregate
 # growth deterministically instead of constructing every possible pair.
 _MAX_PEARSON_PAIRS = 64
+_MAX_TEMPORAL_PAIRS = 64
+_MIN_TEMPORAL_ORDERING = 0.99
 _MAX_PEARSON_CORRELATION = 0.999
 
 # Keep wide-table aggregate plans small enough for Spark to optimize and codegen
@@ -183,6 +187,7 @@ def profile_tables(
     features = normalize_features(features)
     categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
     numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
+    temporal_structure = enabled(features, _TEMPORAL_STRUCTURE)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -201,6 +206,7 @@ def profile_tables(
                 max_top_values=max_top_values,
                 categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
+                temporal_structure=temporal_structure,
             )
             for name, frame in tables.items()
         ]
@@ -300,6 +306,7 @@ def _profile_table(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    temporal_structure: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -406,6 +413,7 @@ def _profile_table(
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
     ]
     dependencies = _dependencies_from_aggregate(pairs, values, privacy)
+    temporal_pairs = _temporal_pairs(df, privacy) if temporal_structure else []
     if categorical_structure:
         categorical = _cramers_pairs(df, values, name, semantics, pii_policy, quasi_sets, max_top_values)
         dependencies += _cramers_dependencies(
@@ -417,7 +425,71 @@ def _profile_table(
         columns=protected,
         dependencies=dependencies or None,
         quasi_identifier_sets=quasi or None,
+        temporal_pairs=temporal_pairs or None,
     )
+
+
+def _temporal_pairs(df: DataFrame, privacy: PrivacyPolicy) -> list[TemporalPair]:
+    """Returns bounded ordered temporal pairs with k-safe interior lag quantiles."""
+    temporal = [
+        (index, field.name, df[field.name])
+        for index, field in enumerate(df.schema.fields)
+        if isinstance(field.dataType, _temporal_types())
+    ]
+    candidates = sorted(
+        (
+            (right_index - left_index, left_index, left_name, right_name, left, right)
+            for left_index, left_name, left in temporal
+            for right_index, right_name, right in temporal
+            if left_index < right_index
+        ),
+        key=lambda pair: (pair[0], pair[1]),
+    )[:_MAX_TEMPORAL_PAIRS]
+    if not candidates:
+        return []
+    expressions: list[Column] = []
+    for index, (_, _, _, _, left, right) in enumerate(candidates):
+        paired = left.isNotNull() & right.isNotNull()
+        ordered = paired & (right >= left)
+        lag = F.when(
+            ordered,
+            (right.cast("timestamp").cast("double") * F.lit(1_000_000)).cast("long")
+            - (left.cast("timestamp").cast("double") * F.lit(1_000_000)).cast("long"),
+        )
+        expressions.extend(
+            [
+                F.count(F.when(paired, 1)).alias(f"tp{index}_paired"),
+                F.count(F.when(ordered, 1)).alias(f"tp{index}_ordered"),
+                F.percentile_approx(lag, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"tp{index}_lags"),
+            ]
+        )
+    values = _collect_aggregate(df, expressions)
+    result: list[TemporalPair] = []
+    for index, (_, _, left_name, right_name, _, _) in enumerate(candidates):
+        paired_count = int(values[f"tp{index}_paired"])
+        ordered_count = int(values[f"tp{index}_ordered"])
+        if not paired_count or ordered_count / paired_count < _MIN_TEMPORAL_ORDERING:
+            continue
+        raw = values.get(f"tp{index}_lags")
+        if not isinstance(raw, list):
+            continue
+        supported = _supported_quantiles(
+            {f"tp{index}_quantiles": raw, f"tp{index}_non_null": ordered_count},
+            f"tp{index}",
+            privacy,
+            _QUANTILE_GRID,
+        )
+        quantiles = [Quantile(q=q, value=int(value)) for q, value in supported or [] if q not in (0.0, 1.0)]
+        if quantiles:
+            result.append(
+                TemporalPair(
+                    columns=(left_name, right_name),
+                    paired_count=paired_count,
+                    ordering_fraction=ordered_count / paired_count,
+                    lag_quantiles=quantiles,
+                )
+            )
+    return result
 
 
 def _collect_column_aggregates(

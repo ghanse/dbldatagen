@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.7.0"
+SPEC_VERSION = "0.8.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -853,6 +853,35 @@ class QuasiIdentifierSet(_SpecModel):
         return self
 
 
+class TemporalPair(_SpecModel):
+    """Privacy-safe same-row ordering and lag distribution for two temporal columns.
+
+    Lag values are integer microseconds. Only interior quantiles are allowed, so the
+    exact minimum and maximum lag are never published.
+    """
+
+    columns: tuple[str, str]
+    paired_count: Count
+    ordering_fraction: Fraction
+    lag_quantiles: list[Quantile] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_lags(self) -> TemporalPair:
+        if self.columns[0] == self.columns[1]:
+            raise ValueError("TemporalPair.columns must be distinct")
+        positions = [quantile.q for quantile in self.lag_quantiles]
+        if any(q <= 0.0 or q >= 1.0 for q in positions):
+            raise ValueError("TemporalPair lag quantiles must suppress exact extremes")
+        if any(left >= right for left, right in pairwise(positions)):
+            raise ValueError("TemporalPair lag quantile positions must be strictly increasing")
+        if any(
+            isinstance(quantile.value, bool) or not isinstance(quantile.value, int) or quantile.value < 0
+            for quantile in self.lag_quantiles
+        ):
+            raise ValueError("TemporalPair lag values must be non-negative integer microseconds")
+        return self
+
+
 class TableProfile(_SpecModel):
     """Profile of a single table.
 
@@ -874,6 +903,7 @@ class TableProfile(_SpecModel):
     check_constraints: list[CheckConstraint] | None = None
     dependencies: list[Dependency] | None = None
     quasi_identifier_sets: list[QuasiIdentifierSet] | None = None
+    temporal_pairs: list[TemporalPair] | None = None
 
     @model_validator(mode="after")
     def _check_column_refs(self) -> TableProfile:
@@ -886,10 +916,21 @@ class TableProfile(_SpecModel):
             *(name for constraint in self.check_constraints or [] for name in constraint.column_refs()),
             *(name for dependency in self.dependencies or [] for name in dependency.columns),
             *(name for item in self.quasi_identifier_sets or [] for name in item.columns),
+            *(name for pair in self.temporal_pairs or [] for name in pair.columns),
         ]
         unknown = sorted(set(refs) - set(columns))
         if unknown:
             raise ValueError(f"table {self.name!r} refers to unknown columns {unknown}")
+        temporal = {column.name for column in self.columns if column.logical_type in TEMPORAL_TYPES}
+        seen_pairs: set[tuple[str, str]] = set()
+        for pair in self.temporal_pairs or []:
+            if not set(pair.columns) <= temporal:
+                raise ValueError("TemporalPair columns must both be temporal")
+            if pair.columns in seen_pairs:
+                raise ValueError("table repeats a temporal pair")
+            seen_pairs.add(pair.columns)
+            if pair.paired_count > self.row_count:
+                raise ValueError("TemporalPair.paired_count exceeds table row count")
         for constraint in self.check_constraints or []:
             if isinstance(constraint, RangeConstraint):
                 bounds = [bound for bound in (constraint.min, constraint.max) if bound is not None]
@@ -1202,6 +1243,16 @@ class Profile(_SpecModel):
         strict = bool(info.context and info.context.get(STRICT_CONTEXT_KEY))
         for table in self.tables:
             _check_table_privacy(table, self.privacy, strict=strict)
+            if strict:
+                for pair in table.temporal_pairs or []:
+                    positions = [0.0, *(quantile.q for quantile in pair.lag_quantiles), 1.0]
+                    if any(
+                        not interval_holds_k(right - left, pair.paired_count, self.privacy.min_value_count)
+                        for left, right in pairwise(positions)
+                    ):
+                        raise ValueError(
+                            f"temporal lag quantile intervals cover fewer than {self.privacy.min_value_count} rows"
+                        )
         return self
 
 

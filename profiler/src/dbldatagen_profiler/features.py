@@ -17,6 +17,7 @@ FEATURE_GROUPS = frozenset(
         "categorical_structure",
         "numeric_fidelity",
         "identifier_statistics",
+        "temporal_structure",
     }
 )
 
