@@ -17,6 +17,7 @@ from profiler_bench.catalog.manifest import (
     ForeignKey,
     Format,
     FunctionalDependency,
+    QuasiIdentifierSet,
     RangeCheck,
     Table,
 )
@@ -69,6 +70,12 @@ def _counts(n: int) -> tuple[int, int, int]:
 
 def _extra_items(n_orders: int) -> int:
     return round(ITEMS_LAM * n_orders)
+
+
+def _customer_qi_unique_fraction(n: int) -> float:
+    """Expected row share unique on country and segment under their independent categorical distributions."""
+    joint = np.outer(COUNTRY_PROBABILITIES, SEGMENT_PROBABILITIES)
+    return float((joint * (1 - joint) ** (n - 1)).sum())
 
 
 def sizes(n: int) -> dict[str, float]:
@@ -185,9 +192,17 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
                 formats=(Format(regex=r"[a-z]+\.[a-z]+[0-9]+@(example\.com|mail\.test|corp\.example)", share=1.0),),
                 note="first.last plus the customer number, so it is unique and must not leak.",
             ),
-            Column(name="segment", distinct=len(SEGMENTS), distribution=_categorical(SEGMENTS, SEGMENT_PROBABILITIES)),
             Column(
-                name="country", max_distinct=len(COUNTRIES), distribution=_categorical(COUNTRIES, COUNTRY_PROBABILITIES)
+                name="segment",
+                privacy="quasi_identifier",
+                distinct=len(SEGMENTS),
+                distribution=_categorical(SEGMENTS, SEGMENT_PROBABILITIES),
+            ),
+            Column(
+                name="country",
+                privacy="quasi_identifier",
+                max_distinct=len(COUNTRIES),
+                distribution=_categorical(COUNTRIES, COUNTRY_PROBABILITIES),
             ),
             Column(name="region", max_distinct=len(set(REGIONS.values()))),
             Column(
@@ -195,6 +210,14 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
                 distribution=Distribution(family=Family.UNIFORM, params={"low": SIGNUP[0], "high": SIGNUP[1]}),
             ),
         ),
+        quasi_identifiers=(
+            QuasiIdentifierSet(
+                columns=("country", "segment"),
+                unique_fraction=_customer_qi_unique_fraction(n_customers),
+                mechanism="customer location and segment; split into disjoint linkability views",
+            ),
+        ),
+        inference_secrets=("segment",),
         checks=(
             RangeCheck(column="customer_id", min=0),
             EnumerationCheck(column="segment", values=tuple(SEGMENTS)),
@@ -248,9 +271,12 @@ def _truth(n_products: int, n_customers: int, n_orders: int) -> list[Table]:
                 note=f"order_date plus Poisson({SHIP_LAG_LAM}) days; null exactly when status is {list(UNSHIPPED)}.",
             ),
             Column(
-                name="status", max_distinct=len(STATUSES), distribution=_categorical(STATUSES, STATUS_PROBABILITIES)
+                name="status",
+                max_distinct=len(STATUSES),
+                distribution=_categorical(STATUSES, STATUS_PROBABILITIES),
             ),
         ),
+        inference_secrets=("status",),
         checks=(
             EnumerationCheck(column="status", values=tuple(STATUSES)),
             ComparisonCheck(left="order_date", op="<=", right="ship_date"),

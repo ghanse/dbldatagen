@@ -436,8 +436,8 @@ def _privacy_attacks_gates(
 ) -> list[GateResult]:
     """Measured attack failures block; unmeasured attacks are a separate informational gate.
 
-    Unmeasured attacks do not flip `privacy_passed` (phase-1 soft gate). They remain visible via per-table
-    status, an unmeasured count, and the informational verdict reason `privacy_attacks_unmeasured`, which
+    Unmeasured attacks do not flip `privacy_passed` (phase-1 soft gate). They remain visible via per-attack
+    coverage, an unmeasured count, and the informational verdict reason `privacy_attacks_unmeasured`, which
     never counts as a pass of the attack gate and never flips accept/reject on its own.
     """
     detail = _privacy_attack_gate_detail(fidelity_records, expected)
@@ -476,14 +476,14 @@ def _privacy_attacks_gates(
 def _privacy_attack_gate_detail(
     fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]
 ) -> dict[str, Any]:
-    """Aggregates measured failures, unmeasured counts, and per-table attack status across candidate samples."""
-    from profiler_bench.runner.scorer import attack_status, attack_status_by_table  # noqa: PLC0415
+    """Aggregates measured failures, unmeasured counts, and per-attack coverage across candidate samples."""
+    from profiler_bench.runner.scorer import attack_coverage  # noqa: PLC0415
 
     by_key = {_sample_key(record): record for record in fidelity_records}
     failed: list[str] = []
     unmeasured_keys: list[str] = []
     unmeasured_count = 0
-    by_table: dict[str, str] = {}
+    by_attack: dict[str, dict[str, int | float]] = {}
     for key in sorted(expected["fidelity"]):
         if "/candidate/" not in key:
             continue
@@ -491,34 +491,28 @@ def _privacy_attack_gate_detail(
         if record is None or not record.get("ok"):
             continue
         attacks = record.get("privacy_attacks") or {}
-        status = record.get("privacy_attacks_status") or (attack_status(attacks) if attacks else None)
-        table_status = record.get("privacy_attacks_by_table") or (attack_status_by_table(attacks) if attacks else {})
+        coverage = attack_coverage(attacks)
         sample_unmeasured = record.get("privacy_attacks_unmeasured_count")
         if sample_unmeasured is None:
             sample_unmeasured = sum(1 for result in attacks.values() if not result.get("measured"))
         sample_unmeasured = int(sample_unmeasured or 0)
         unmeasured_count += sample_unmeasured
-        if status == "fail":
+        if any(result.get("measured") and not result.get("passed") for result in attacks.values()):
             failed.append(key)
-        if status == "unmeasured" or sample_unmeasured > 0:
+        if sample_unmeasured > 0:
             unmeasured_keys.append(key)
-        for table, table_value in table_status.items():
-            by_table[table] = _worse_attack_status(by_table.get(table), table_value)
+        for attack, values in coverage.items():
+            aggregate = by_attack.setdefault(attack, {"measured": 0, "unmeasured": 0, "failed": 0, "total": 0})
+            for name in ("measured", "unmeasured", "failed", "total"):
+                aggregate[name] += int(values[name])
+    for values in by_attack.values():
+        values["measured_share"] = int(values["measured"]) / int(values["total"])
     return {
         "unmeasured_count": unmeasured_count,
         "unmeasured_samples": unmeasured_keys,
-        "by_table": by_table,
+        "coverage": by_attack,
         "failed": failed,
     }
-
-
-def _worse_attack_status(prior: str | None, status: str) -> str:
-    """Merges attack statuses with precedence fail > unmeasured > pass."""
-    if prior == "fail" or status == "fail":
-        return "fail"
-    if prior == "unmeasured" or status == "unmeasured":
-        return "unmeasured"
-    return status
 
 
 def identical_profiler_builds(run: dict[str, Any]) -> bool:

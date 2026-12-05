@@ -84,9 +84,7 @@ def build_summary(
             fidelity[f"{role}/{dataset}"]["privacy_attacks_unmeasured_count"] = sum(
                 int(row.get("privacy_attacks_unmeasured_count") or 0) for row in rows
             )
-            by_table = _merge_attack_table_status(rows)
-            if by_table:
-                fidelity[f"{role}/{dataset}"]["privacy_attacks_by_table"] = by_table
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_coverage"] = _attack_coverage(attacks)
 
     summary: dict[str, Any] = {
         "experiment_id": run.get("experiment_id"),
@@ -144,19 +142,19 @@ def _importance_lines(fidelity: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _merge_attack_table_status(rows: list[dict[str, Any]]) -> dict[str, str]:
-    """Merges per-seed `privacy_attacks_by_table` maps; `fail` beats `unmeasured` beats `pass`."""
-    by_table: dict[str, str] = {}
-    for row in rows:
-        for table, status in (row.get("privacy_attacks_by_table") or {}).items():
-            prior = by_table.get(table)
-            if prior == "fail" or status == "fail":
-                by_table[table] = "fail"
-            elif prior == "unmeasured" or status == "unmeasured":
-                by_table[table] = "unmeasured"
-            else:
-                by_table[table] = status
-    return by_table
+def _attack_coverage(attacks: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Aggregates named check counts into measured shares and outcomes per attack type."""
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: {"measured": 0, "unmeasured": 0, "failed": 0})
+    for name, result in attacks.items():
+        attack = name.partition(".attack.")[2].split("[", 1)[0] or "all"
+        totals[attack]["measured"] += int(result["measured"])
+        totals[attack]["unmeasured"] += int(result["unmeasured"])
+        totals[attack]["failed"] += int(result["failed"])
+    coverage = {}
+    for attack, counts in sorted(totals.items()):
+        total = counts["measured"] + counts["unmeasured"]
+        coverage[attack] = {**counts, "total": total, "measured_share": counts["measured"] / total}
+    return coverage
 
 
 def _attack_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
