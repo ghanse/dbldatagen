@@ -180,8 +180,22 @@ def _apply_temporal_pairs(table: TableProfile, columns: dict[str, list[Any]], se
     if not table.temporal_pairs:
         return
     by_name = {column.name: column for column in table.columns}
-    for pair in table.temporal_pairs:
+    positions = {column.name: index for index, column in enumerate(table.columns)}
+    pairs = sorted(
+        table.temporal_pairs,
+        key=lambda pair: (
+            positions[pair.columns[1]],
+            abs(positions[pair.columns[1]] - positions[pair.columns[0]]),
+            positions[pair.columns[0]],
+        ),
+    )
+    generated: set[str] = set()
+    for pair in pairs:
         earlier_name, later_name = pair.columns
+        if later_name in generated:
+            for name in pair.columns:
+                report.add(f"{table.name}.{name}", "approximated", "temporal_pairs.overlap")
+            continue
         earlier = columns[earlier_name]
         later = columns[later_name]
         later_column = by_name[later_name]
@@ -202,6 +216,7 @@ def _apply_temporal_pairs(table: TableProfile, columns: dict[str, list[Any]], se
             if high is not None:
                 value = min(high, value)
             later[index] = value
+        generated.add(later_name)
         for name in pair.columns:
             report.add(
                 f"{table.name}.{name}", "used", "temporal_pairs.ordering_fraction", "temporal_pairs.lag_quantiles"
@@ -223,7 +238,11 @@ def _lag_quantile(uniform: float, quantiles: list[Quantile]) -> int:
 
 def _add_lag(value: Any, microseconds: int, kind: LogicalType) -> Any:  # noqa: ANN401
     if kind == LogicalType.DATE:
-        days = round(microseconds / (24 * 60 * 60 * 1_000_000))
+        if microseconds == 0:
+            return value
+        day = 24 * 60 * 60 * 1_000_000
+        days = max(1, round(abs(microseconds) / day))
+        days = days if microseconds > 0 else -days
         return value + timedelta(days=days)
     return value + timedelta(microseconds=microseconds)
 
