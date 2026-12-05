@@ -10,7 +10,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SerializerFunctionWrapHandler, model_serializer
 
 
 Score = float
@@ -107,6 +107,18 @@ class ForeignKeyScore(_Score):
     score: Score
 
 
+class FeatureImportance(_Score):
+    """Permutation importance of one discriminator feature.
+
+    Attributes:
+        feature_path: Feature path, see `frames.Leaf`; derived features carry a `#` suffix.
+        importance: Mean held-out AUC drop when the feature is permuted.
+    """
+
+    feature_path: str
+    importance: float
+
+
 class DiscriminatorScore(_Score):
     """Two-sample classifier score.
 
@@ -126,6 +138,9 @@ class DiscriminatorScore(_Score):
             means the row position.
         split_fallback: Sides (`real`, `synth`) whose entities left a fold empty and that split by position.
         score: 1 - |auc - 0.5| * 2.
+        importances: Features with the largest permutation importance, largest first, when the configuration asks for
+            them (`discriminator.importance_top`) and the AUC reaches `discriminator.importance_min_auc`. A diagnostic
+            only: no score or gate reads it. Left out of the serialized score when None.
     """
 
     auc: float
@@ -138,6 +153,14 @@ class DiscriminatorScore(_Score):
     split_by: list[str] = []
     split_fallback: list[str] = []
     score: Score
+    importances: list[FeatureImportance] | None = None
+
+    @model_serializer(mode="wrap")
+    def _drop_absent_importances(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        data: dict[str, object] = handler(self)
+        if data.get("importances") is None:
+            data.pop("importances", None)
+        return data
 
 
 class JoinDiscriminator(_Score):

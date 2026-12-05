@@ -55,6 +55,7 @@ from profiler_bench.fidelity.scores import (
     CheckScore,
     ColumnScore,
     DiscriminatorScore,
+    FeatureImportance,
     ForeignKeyScore,
     JoinDiscriminator,
     KeyScore,
@@ -895,9 +896,17 @@ def _discriminator(
         settings.max_iter,
         settings.min_samples_leaf,
         settings.histogram_bins,
+        settings.importance_top,
+        settings.importance_min_auc,
     )
     if result is None:
         return None
+    paths = list(features)
+    importances = (
+        None
+        if result.importances is None
+        else [FeatureImportance(feature_path=paths[i], importance=value) for i, value in result.importances]
+    )
     return DiscriminatorScore(
         auc=result.auc,
         log_loss=result.log_loss,
@@ -909,6 +918,7 @@ def _discriminator(
         split_by=["+".join(c) for c in split],
         split_fallback=fallback,
         score=clamp(1 - abs(result.auc - 0.5) * 2),
+        importances=importances,
     )
 
 
