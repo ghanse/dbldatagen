@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -101,8 +102,13 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 # categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
 # copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The same flag also
-# keeps already-emitted k-safe string top_values on discovered keys and foreign keys (PII floors still clear them).
+# keeps already-emitted k-safe string top_values on low-cardinality categorical FK children into small lookup
+# tables (not PKs / id-like names or identifier-shaped values; PII floors still clear sensitive columns).
 _CATEGORICAL_STRUCTURE = "categorical_structure"
+# Values that look like join identifiers even when they happen to be k-safe and low-cardinality.
+_UUID_LITERAL = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.IGNORECASE)
+_HEX_LITERAL = re.compile(r"^[0-9a-f]{16,}$", re.IGNORECASE)
+_LONG_NUMERIC_LITERAL = re.compile(r"^\d{8,}$")
 _NUMERIC_FIDELITY = "numeric_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
 # wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
@@ -208,7 +214,10 @@ def profile_tables(
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
         published = _suppress_key_literals(
-            keyed_tables, relationships, keep_categorical_top_values=categorical_structure
+            keyed_tables,
+            relationships,
+            keep_categorical_top_values=categorical_structure,
+            max_top_values=max_top_values,
         )
         relationships = condition_relationships(tables, published, relationships, policy)
         if enabled(features, "identifier_statistics"):
@@ -766,19 +775,25 @@ def _suppress_key_literals(
     relationships: list[Relationship],
     *,
     keep_categorical_top_values: bool = False,
+    max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> list[TableProfile]:
     """Removes exact literals from every discovered key and foreign-key column.
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
 
     When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
-    `string.top_values` stay: low-cardinality categorical keys and foreign keys (for example a
-    country code FK) need their vocabulary for reconstruction, and every value still passed the
-    usual k / coverage gates. Direct identifiers, secrets, free text, and PII-policy columns never
-    reach this step with top values — `_protect_column` cleared them. Numeric and temporal key
-    literals remain suppressed either way; patterns beside kept top values are still dropped.
+    `string.top_values` stay only on categorical FK children into small lookup tables: the column
+    must be a discovered FK (not a PK/unique key), its single parent key must have
+    `distinct_count <= max_top_values`, the column name must not be id/key-like, and no emitted
+    value may be identifier-shaped (uuid / long hex / long numeric). Direct identifiers, secrets,
+    free text, and PII-policy columns never reach this step with top values — `_protect_column`
+    cleared them. Numeric and temporal key literals remain suppressed either way; patterns beside
+    kept top values are still dropped.
     """
     references = _key_references(tables, relationships)
+    discovered_keys = _discovered_key_columns(tables)
+    fk_parents = _foreign_key_parents(relationships)
+    by_name = {table.name: table for table in tables}
     result = []
     for table in tables:
         columns = []
@@ -794,7 +809,14 @@ def _suppress_key_literals(
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
             if column.string is not None:
-                keep_top_values = keep_categorical_top_values and column.string.top_values is not None
+                keep_top_values = keep_categorical_top_values and _keep_categorical_fk_top_values(
+                    table.name,
+                    column,
+                    discovered_keys=discovered_keys,
+                    fk_parents=fk_parents,
+                    tables_by_name=by_name,
+                    max_top_values=max_top_values,
+                )
                 if keep_top_values:
                     updates["string"] = column.string.model_copy(update={"patterns": None})
                 else:
@@ -803,6 +825,75 @@ def _suppress_key_literals(
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
+
+
+def _discovered_key_columns(tables: list[TableProfile]) -> dict[str, set[str]]:
+    """Returns each table's primary-key and unique-key column names."""
+    keys: dict[str, set[str]] = {table.name: set() for table in tables}
+    for table in tables:
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
+            keys[table.name].update(key.columns)
+    return keys
+
+
+def _foreign_key_parents(relationships: list[Relationship]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Maps each single-column FK child `(table, column)` to its `(parent_table, parent_column)`."""
+    parents: dict[tuple[str, str], tuple[str, str]] = {}
+    for relationship in relationships:
+        if len(relationship.child_columns) != 1 or len(relationship.parent_columns) != 1:
+            continue
+        parents[(relationship.child_table, relationship.child_columns[0])] = (
+            relationship.parent_table,
+            relationship.parent_columns[0],
+        )
+    return parents
+
+
+def _identifier_shaped_value(value: str) -> bool:
+    """Returns whether a string looks like a join/surrogate identifier rather than a category label."""
+    text = value.strip()
+    if not text:
+        return False
+    return (
+        _UUID_LITERAL.fullmatch(text) is not None
+        or _HEX_LITERAL.fullmatch(text) is not None
+        or _LONG_NUMERIC_LITERAL.fullmatch(text) is not None
+    )
+
+
+def _keep_categorical_fk_top_values(
+    table_name: str,
+    column: ColumnProfile,
+    *,
+    discovered_keys: Mapping[str, set[str]],
+    fk_parents: Mapping[tuple[str, str], tuple[str, str]],
+    tables_by_name: Mapping[str, TableProfile],
+    max_top_values: int,
+) -> bool:
+    """True when `categorical_structure` may retain this FK child's already-emitted string top values."""
+    top_values = None if column.string is None else column.string.top_values
+    parent = fk_parents.get((table_name, column.name))
+    if (
+        top_values is None
+        or column.name in discovered_keys.get(table_name, ())
+        or _key_like_name(column.name)
+        or parent is None
+    ):
+        return False
+    parent_table, parent_column_name = parent
+    parent_profile = tables_by_name.get(parent_table)
+    parent_column = (
+        None
+        if parent_profile is None
+        else next((item for item in parent_profile.columns if item.name == parent_column_name), None)
+    )
+    if (
+        parent_column is None
+        or parent_column.distinct_count is None
+        or parent_column.distinct_count.value > max_top_values
+    ):
+        return False
+    return not any(_identifier_shaped_value(item.value) for item in top_values)
 
 
 def _key_references(tables: list[TableProfile], relationships: list[Relationship]) -> dict[str, set[str]]:

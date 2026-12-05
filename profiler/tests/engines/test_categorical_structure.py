@@ -511,3 +511,52 @@ def test_flag_off_key_fk_top_values_match_unflagged_profiles(spark: SparkSession
     assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
     assert _json(profile_tables(tables, privacy=privacy, features=OTHERS)) == baseline
     assert _json(profile_tables(tables, privacy=privacy, features=ON)) != baseline
+
+
+def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:
+    """Id-named, UUID, and long numeric-string FKs stay suppressed despite low cardinality and k-safety."""
+    privacy = PrivacyPolicy(min_value_count=10)
+    customer_ids = [f"CUST-{index}" for index in range(5)]
+    region_codes = [f"00000000-0000-4000-8000-00000000000{index}" for index in range(5)]
+    widget_codes = [f"{10000000 + index}" for index in range(5)]
+    tables = {
+        "customers": spark.createDataFrame([(customer_id,) for customer_id in customer_ids], "customer_id string"),
+        "orders": spark.createDataFrame(
+            [(index, customer_ids[index % 5]) for index in range(100)],
+            "order_id long, customer_id string",
+        ),
+        "regions": spark.createDataFrame([(region_code,) for region_code in region_codes], "region_code string"),
+        "shipments": spark.createDataFrame(
+            [(index, region_codes[index % 5]) for index in range(100)],
+            "shipment_id long, region_code string",
+        ),
+        "widgets": spark.createDataFrame([(widget_code,) for widget_code in widget_codes], "widget_code string"),
+        "lines": spark.createDataFrame(
+            [(index, widget_codes[index % 5]) for index in range(100)],
+            "line_id long, widget_code string",
+        ),
+    }
+
+    profile = profile_tables(tables, privacy=privacy, features=ON)
+    by_table = {table.name: {column.name: column for column in table.columns} for table in profile.tables}
+    relationships = profile.relationships or []
+
+    assert any(
+        relationship.child_table == "orders" and relationship.child_columns == ["customer_id"]
+        for relationship in relationships
+    )
+    assert any(
+        relationship.child_table == "shipments" and relationship.child_columns == ["region_code"]
+        for relationship in relationships
+    )
+    assert any(
+        relationship.child_table == "lines" and relationship.child_columns == ["widget_code"]
+        for relationship in relationships
+    )
+
+    assert by_table["orders"]["customer_id"].string is not None
+    assert by_table["orders"]["customer_id"].string.top_values is None
+    assert by_table["shipments"]["region_code"].string is not None
+    assert by_table["shipments"]["region_code"].string.top_values is None
+    assert by_table["lines"]["widget_code"].string is not None
+    assert by_table["lines"]["widget_code"].string.top_values is None

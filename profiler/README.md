@@ -57,7 +57,7 @@ names fail loudly. Allowed groups:
 | Group | Scope |
 |---|---|
 | `string_fidelity` | String length variance and later string work |
-| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe key/FK vocab |
+| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -129,10 +129,13 @@ With the flag on, three changes apply. The first two use the `max_top_values` ca
   can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
 - **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
   patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
-  already-emitted k-safe categorical top values are kept on those columns: every value still has at least
-  `privacy.min_value_count` rows and met the usual coverage gate before key discovery. Direct identifiers, secrets,
-  free text, and PII-policy columns never publish literals here — profile-time protection clears them first. Numeric
-  and temporal key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
+  already-emitted k-safe categorical top values are kept only on FK children into small lookup/dimension tables: the
+  column must be a discovered foreign key (not a primary/unique key), its parent key's distinct count must be at most
+  `max_top_values`, the column name must not be id/key-like (`id`, `key`, `*_id`, `*_key`), and no emitted value may
+  look like a join identifier (UUID, long hex, or long all-digit string). Country-code FKs qualify; repeated
+  `customer_id` / UUID / numeric-string FKs stay suppressed even when k-safe. Direct identifiers, secrets, free text,
+  and PII-policy columns never publish literals here — profile-time protection clears them first. Numeric and temporal
+  key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
 
 The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 
