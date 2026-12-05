@@ -166,7 +166,16 @@ def test_real_scorer_passes_profiled_real_and_explicit_holdout(monkeypatch: Any,
     assert scores.privacy_unmeasured == ["table.unmeasured", "table.attack.membership_auc"]
     assert scores.privacy_attacks_status == "unmeasured"
     assert scores.privacy_attacks_unmeasured_count == 1
-    assert scores.privacy_attacks_by_table == {"table": "unmeasured"}
+    assert scores.privacy_attacks_coverage == {
+        "membership_auc": {
+            "measured": 0,
+            "unmeasured": 1,
+            "failed": 0,
+            "total": 1,
+            "measured_share": 0.0,
+            "status": "unmeasured",
+        }
+    }
     assert scores.relative_reconstruction == 0.75
     assert scores.detail["relative_to_ceiling"] == 0.75
     assert scores.detail["seeds"] == {

@@ -87,6 +87,25 @@ def test_real_manifests_validate() -> None:
     assert REAL_DATASETS["tpcds_sf1"].manifest().table("date_dim").privacy_role == "calendar"
 
 
+def test_real_attack_declarations_load_and_exclude_calendar_tables() -> None:
+    declared = [
+        table for dataset in REAL_DATASETS.values() for table in dataset.manifest().tables if table.quasi_identifiers
+    ]
+    assert declared
+    assert all(table.privacy_role != "calendar" for table in declared)
+    for table in declared:
+        for qi in table.quasi_identifiers:
+            assert len(qi.columns) >= 2
+            assert all(table.column(name).privacy == "quasi_identifier" for name in qi.columns)
+    assert any(table.inference_secrets for dataset in REAL_DATASETS.values() for table in dataset.manifest().tables)
+    assert not any(
+        column.privacy == "secret"
+        for dataset in REAL_DATASETS.values()
+        for table in dataset.manifest().tables
+        for column in table.columns
+    )
+
+
 def test_privacy_paths_must_name_columns() -> None:
     table = RealTable("t", "x.y.t", 1, "a struct<b:string>", privacy={"a.c": "free_text"})
     with pytest.raises(ValueError, match=r"a\.c"):
