@@ -475,6 +475,8 @@ class Table(_Model):
         functional_dependencies: Functional dependencies between columns.
         dependencies: Pairwise dependencies with their strength.
         quasi_identifiers: Planted quasi-identifier combinations.
+        inference_secrets: Columns used only as inference-attack targets. Unlike the `secret` privacy class,
+            this declaration does not make profile literals value leaks.
         privacy_role: Privacy-guard role. `calendar` marks a date/time dimension whose finite
             enumerated domain makes row-level copy, partial-copy, and DCR checks uninformative; the
             guard skips those checks when this is set (never inferred from a profile). Profile-level
@@ -496,6 +498,7 @@ class Table(_Model):
     functional_dependencies: tuple[FunctionalDependency, ...] = ()
     dependencies: tuple[Dependency, ...] = ()
     quasi_identifiers: tuple[QuasiIdentifierSet, ...] = ()
+    inference_secrets: tuple[str, ...] = ()
     privacy_role: Literal["calendar"] | None = None
     row_order: Literal["generated", "shuffled"] = "generated"
     files: int = Field(default=1, ge=1)
@@ -512,6 +515,7 @@ class Table(_Model):
             *(c for dep in self.dependencies for c in dep.columns),
             *(c for check in self.checks for c in _check_columns(check)),
             *(c for qi in self.quasi_identifiers for c in qi.columns),
+            *self.inference_secrets,
         ]
         missing = sorted(set(referenced) - set(names))
         if missing:

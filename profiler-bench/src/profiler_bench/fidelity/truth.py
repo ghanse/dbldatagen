@@ -47,6 +47,11 @@ def quasi_identifier_sets(table: Table) -> tuple[tuple[str, ...], ...]:
     return tuple(qi.columns for qi in table.quasi_identifiers)
 
 
+def inference_secrets(table: Table) -> tuple[str, ...]:
+    """Returns inference-only targets, which do not participate in profile value-leak checks."""
+    return table.inference_secrets
+
+
 def _walk(columns: tuple[Column, ...], prefix: str) -> Iterator[tuple[str, Column]]:
     for column in columns:
         yield f"{prefix}{column.name}", column
