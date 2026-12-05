@@ -41,6 +41,7 @@ from dbldatagen_profiler.model import (
 
 from .regex import UnsupportedRegex, generate_regex
 from .report import ReportBuilder, SampleReport
+from .strings import StringMixture, string_mixture
 
 
 @dataclass(frozen=True)
@@ -915,6 +916,10 @@ def _string_values(
     if top_values:
         report.add(path, "used", "string.top_values")
     remaining = max(0, count - len(result))
+    if stats and stats.patterns:
+        result.extend(_pattern_values(column, remaining, rng, report, path))
+        rng.shuffle(result)
+        return result[:count]
     patterns = stats.patterns if stats and stats.patterns else []
     weights = np.asarray([pattern.coverage for pattern in patterns], dtype=float)
     if weights.size and weights.sum() > 0:
@@ -946,6 +951,69 @@ def _string_values(
         report.add(path, "used", "distinct_count")
     rng.shuffle(result)
     return result[:count]
+
+
+def _pattern_values(
+    column: ColumnProfile, count: int, rng: np.random.Generator, report: ReportBuilder, path: str
+) -> list[str]:
+    """Draws `count` values from the column's pattern mixture, holding the distinct count when one is published."""
+    stats = column.string
+    assert stats is not None
+    mixture = _column_mixture(column)
+    report.add(path, "used", "string.patterns")
+    if stats.length:
+        report.add(path, "used", "string.length")
+    for regex in mixture.unsupported:
+        report.add(path, "unmet", f"string.patterns:{regex}")
+    if mixture.residual > 0:
+        report.add(path, "approximated", "string.pattern_residual")
+    values = [mixture.draw(rng) for _ in range(count)]
+    if column.distinct_count and count:
+        top = len(stats.top_values or [])
+        values = _hold_distinct(values, max(1, min(count, column.distinct_count.value - top)), mixture, rng)
+        report.add(path, "used", "distinct_count")
+    return values
+
+
+def _column_mixture(column: ColumnProfile) -> StringMixture:
+    stats = column.string
+    assert stats is not None
+    return string_mixture(stats, sum(item.frequency for item in stats.top_values or []))
+
+
+def _hold_distinct(values: list[str], target: int, mixture: StringMixture, rng: np.random.Generator) -> list[str]:
+    """Returns `values` with exactly `target` distinct values where reachable, every value drawn from the mixture.
+
+    Extra distinct values are folded onto the first `target`; missing ones replace repeats with fresh draws.
+    """
+    pool = list(dict.fromkeys(values))
+    if len(pool) > target:
+        kept = pool[:target]
+        allowed = set(kept)
+        return [value if value in allowed else kept[int(rng.integers(len(kept)))] for value in values]
+    taken = set(pool)
+    seen: set[str] = set()
+    result = []
+    missing = target - len(pool)
+    for value in values:
+        chosen = value
+        if value in seen and missing > 0:
+            fresh = _fresh_value(mixture, rng, taken)
+            if fresh is not None:
+                taken.add(fresh)
+                missing -= 1
+                chosen = fresh
+        seen.add(chosen)
+        result.append(chosen)
+    return result
+
+
+def _fresh_value(mixture: StringMixture, rng: np.random.Generator, taken: set[str]) -> str | None:
+    for _ in range(_FRESH_ATTEMPTS):
+        value = mixture.draw(rng)
+        if value not in taken:
+            return value
+    return None
 
 
 def _draw_length(stats: LengthStats | None, rng: np.random.Generator) -> int:
@@ -1358,6 +1426,10 @@ def _apply_keys(table: TableProfile, columns: dict[str, list[Any]], report: Repo
 def _unique_value(value: Any, index: int, column: ColumnProfile, existing: list[Any]) -> Any:  # noqa: ANN401, PLR0911
     kind = column.logical_type
     if kind == LogicalType.STRING:
+        if column.string and column.string.patterns:
+            fresh = _fresh_value(_column_mixture(column), np.random.default_rng(index), set(existing))
+            if fresh is not None:
+                return fresh
         return f"{value or ''}_{index}"
     if kind in _INTEGER_TYPES:
         present = [item for item in existing if item is not None]
@@ -2233,6 +2305,7 @@ _INTEGER_TYPES = {
     LogicalType.UINT64,
 }
 _MAX_DECIMAL_PRECISION = 38
+_FRESH_ATTEMPTS = 64
 _FLOAT_DIGITS = 17
 _FLOAT_EXACT_INTEGERS = 2**53
 _TEMPORAL_TYPES = {LogicalType.DATE, LogicalType.TIME, LogicalType.TIMESTAMP, LogicalType.TIMESTAMP_NTZ}

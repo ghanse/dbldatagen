@@ -19,17 +19,20 @@ class UnsupportedRegex(ValueError):
     """Indicates that a pattern uses syntax outside the practical subset."""
 
 
-def generate_regex(pattern: str, rng: np.random.Generator, *, max_length: int = 32) -> str:
-    """Generates a full-matching string for the supported regex subset."""
+def generate_regex(pattern: str, rng: np.random.Generator, *, max_length: int = 32, stretch: bool = False) -> str:
+    """Generates a full-matching string for the supported regex subset.
+
+    Unbounded repeats emit at most four more than their minimum, or with `stretch` up to the remaining length.
+    """
     parsed = sre_parse.parse(pattern)
     for _attempt in range(32):
-        value = _emit(parsed, rng, max(1, max_length))
+        value = _emit(parsed, rng, max(1, max_length), stretch)
         if len(value) <= max_length and re.fullmatch(pattern, value) is not None:
             return value
     raise UnsupportedRegex(pattern)
 
 
-def _emit(tokens: Any, rng: np.random.Generator, budget: int) -> str:  # noqa: ANN401
+def _emit(tokens: Any, rng: np.random.Generator, budget: int, stretch: bool = False) -> str:  # noqa: ANN401
     result: list[str] = []
     for op, arg in tokens:
         remaining = max(1, budget - sum(map(len, result)))
@@ -44,15 +47,16 @@ def _emit(tokens: Any, rng: np.random.Generator, budget: int) -> str:  # noqa: A
         elif op is sre_parse.CATEGORY:
             result.append(_emit_category(arg, rng))
         elif op is sre_parse.SUBPATTERN:
-            result.append(_emit(arg[-1], rng, remaining))
+            result.append(_emit(arg[-1], rng, remaining, stretch))
         elif op is sre_parse.BRANCH:
             branches = arg[1]
-            result.append(_emit(branches[int(rng.integers(len(branches)))], rng, remaining))
+            result.append(_emit(branches[int(rng.integers(len(branches)))], rng, remaining, stretch))
         elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
             low, high, child = arg
-            upper = min(high, remaining) if high != sre_parse.MAXREPEAT else min(low + 4, remaining)
+            unbounded = remaining if stretch else low + 4
+            upper = min(high, remaining) if high != sre_parse.MAXREPEAT else min(unbounded, remaining)
             count = low if upper <= low else int(rng.integers(low, upper + 1))
-            result.extend(_emit(child, rng, remaining) for _ in range(count))
+            result.extend(_emit(child, rng, remaining, stretch) for _ in range(count))
         elif op is sre_parse.AT:
             continue
         else:
@@ -99,3 +103,29 @@ def _emit_category(category: Any, rng: np.random.Generator) -> str:  # noqa: ANN
 
 def _pick(values: Any, rng: np.random.Generator) -> str:  # noqa: ANN401
     return str(values[int(rng.integers(len(values)))])
+
+
+def pattern_alphabet(pattern: str) -> str:
+    """Returns the characters a pattern's character classes and categories can produce; literals are left out."""
+    return "".join(sorted(_alphabet(sre_parse.parse(pattern))))
+
+
+def _alphabet(tokens: Any) -> set[str]:  # noqa: ANN401
+    chars: set[str] = set()
+    for op, arg in tokens:
+        if op is sre_parse.IN and not any(item is sre_parse.NEGATE for item, _ in arg):
+            for item, value in arg:
+                if item is sre_parse.RANGE:
+                    chars.update(chr(code) for code in range(value[0], value[1] + 1))
+                elif item is sre_parse.CATEGORY:
+                    chars.update(_category_chars(value))
+        elif op is sre_parse.CATEGORY:
+            chars.update(_category_chars(arg))
+        elif op is sre_parse.SUBPATTERN:
+            chars |= _alphabet(arg[-1])
+        elif op is sre_parse.BRANCH:
+            for branch in arg[1]:
+                chars |= _alphabet(branch)
+        elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
+            chars |= _alphabet(arg[2])
+    return {char for char in chars if char.isalnum()}
