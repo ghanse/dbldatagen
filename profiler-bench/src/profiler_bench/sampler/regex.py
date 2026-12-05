@@ -129,3 +129,35 @@ def _alphabet(tokens: Any) -> set[str]:  # noqa: ANN401
         elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
             chars |= _alphabet(arg[2])
     return {char for char in chars if char.isalnum()}
+
+
+def class_runs(pattern: str) -> str | None:
+    """Returns the pattern's character-class runs with literals dropped and repeat counts freed, or None.
+
+    `[A-Z][a-z]{5,7}` becomes `[A-Z][a-z]+` and `\\d{5}-\\d{4}` becomes `[0-9]+[0-9]+`: the same classes in the
+    same order at any length. Groups, alternations, and patterns without classes give None.
+    """
+    runs: list[str] = []
+    tokens: Any = sre_parse.parse(pattern)
+    for op, arg in tokens:
+        if op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT) and len(arg[2]) == 1:
+            atom = _class_text(arg[2][0])
+            if atom is None:
+                continue
+            runs.append(atom + "+")
+        elif op is sre_parse.LITERAL or op is sre_parse.AT:
+            continue
+        elif (atom := _class_text((op, arg))) is not None:
+            runs.append(atom)
+        else:
+            return None
+    return "".join(runs) or None
+
+
+def _class_text(token: Any) -> str | None:  # noqa: ANN401
+    if token[0] not in (sre_parse.IN, sre_parse.CATEGORY):
+        return None
+    chars = _alphabet([token])
+    if not chars:
+        return None
+    return "[" + "".join(re.escape(char) for char in sorted(chars)) + "]"

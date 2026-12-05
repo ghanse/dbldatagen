@@ -12,7 +12,7 @@ import numpy as np
 
 from dbldatagen_profiler.model import LengthStats, Pattern, StringStats
 
-from .regex import UnsupportedRegex, generate_regex, pattern_alphabet
+from .regex import UnsupportedRegex, class_runs, generate_regex, pattern_alphabet
 
 
 CANDIDATES = 32
@@ -35,16 +35,16 @@ class StringMixture:
 
     Attributes:
         components: Patterns first, then the residual (regex None) when it has positive weight.
-        alphabet: Characters the residual draws from: the character classes of the published patterns.
+        residual_regex: Class runs of the largest pattern (see `class_runs`) the residual draws from, when it has any.
+        alphabet: Characters the residual draws from otherwise: the character classes of the published patterns.
         min_length: Shortest published length; draws below it are avoided.
-        max_length: Longest value a pattern draw may produce.
         unsupported: Published patterns the generator cannot draw; their share moves to the residual.
     """
 
     components: tuple[_Component, ...]
+    residual_regex: str | None
     alphabet: str
     min_length: int
-    max_length: int
     unsupported: tuple[str, ...]
 
     @property
@@ -57,9 +57,10 @@ class StringMixture:
         weights = np.asarray([component.weight for component in self.components])
         component = self.components[int(rng.choice(len(self.components), p=weights / weights.sum()))]
         target = int(component.lengths[int(rng.choice(len(component.lengths), p=component.probabilities))])
-        if component.regex is not None:
+        regex = component.regex if component.regex is not None else self.residual_regex
+        if regex is not None:
             try:
-                return _closest(component.regex, target, self.min_length, self.max_length, rng)
+                return _closest(regex, target, self.min_length, rng)
             except UnsupportedRegex:
                 pass
         return "".join(rng.choice(list(self.alphabet), max(target, 1)))
@@ -91,11 +92,13 @@ def string_mixture(stats: StringStats, top_share: float) -> StringMixture:
     if residual > 1e-9 or not components:
         components.append(_Component(None, max(residual, 1e-9), *_residual_pmf(length, low, high, components)))
     alphabet = "".join(sorted({char for pattern in supported for char in pattern_alphabet(pattern.regex)}))
+    largest = max(supported, key=lambda pattern: pattern.coverage, default=None)
+    runs = class_runs(largest.regex) if largest is not None else None
     return StringMixture(
         components=tuple(components),
+        residual_regex=runs if runs is not None and _supported(runs, high) else None,
         alphabet=alphabet or string.ascii_lowercase,
         min_length=low,
-        max_length=max(high, 1),
         unsupported=tuple(pattern.regex for pattern in unsupported),
     )
 
@@ -197,11 +200,11 @@ def _residual_pmf(
     return _length_pmf(low, high, mean, stddev)
 
 
-def _closest(regex: str, target: int, low: int, max_length: int, rng: np.random.Generator) -> str:
+def _closest(regex: str, target: int, low: int, rng: np.random.Generator) -> str:
     """Returns the first of up to `CANDIDATES` draws with the target length, else the closest one of at least `low`."""
     best = ""
     for _ in range(CANDIDATES):
-        value = generate_regex(regex, rng, max_length=max(max_length, target, 1), stretch=True)
+        value = generate_regex(regex, rng, max_length=max(target, 1), stretch=True)
         if not best or (len(value) < low, abs(len(value) - target)) < (len(best) < low, abs(len(best) - target)):
             best = value
         if len(best) == target:

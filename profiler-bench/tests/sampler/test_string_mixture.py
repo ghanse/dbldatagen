@@ -18,7 +18,7 @@ from dbldatagen_profiler.model import (
     ValueFrequency,
 )
 from profiler_bench.sampler import sample
-from profiler_bench.sampler.regex import pattern_alphabet
+from profiler_bench.sampler.regex import class_runs, pattern_alphabet
 from profiler_bench.sampler.strings import string_mixture
 
 from .profiles import column, profile
@@ -47,6 +47,18 @@ def test_uncovered_share_is_drawn_from_pattern_alphabet_at_residual_length(spark
 
     assert _share(values, ZIP4) == pytest.approx(0.2, abs=0.03)
     assert _share(values, r"\d{5}") == pytest.approx(0.8, abs=0.03)
+
+
+def test_residual_follows_the_class_runs_of_the_largest_pattern(spark: SparkSession) -> None:
+    stats = StringStats(
+        length=LengthStats(min=4, max=8, mean=0.3 * 4.5 + 0.7 * 7),
+        patterns=[Pattern(regex=r"[A-Z][a-z]{5,7}", coverage=0.7)],
+    )
+    table = TableProfile(name="t", row_count=2_000, columns=[column("city", LogicalType.STRING, string=stats)])
+    values = _values(table, "city", spark)
+
+    assert all(re.fullmatch(r"[A-Z][a-z]+", value) for value in values)
+    assert sum(len(value) < 6 for value in values) / len(values) == pytest.approx(0.3, abs=0.05)
 
 
 def test_pattern_mix_weights_are_matched(spark: SparkSession) -> None:
@@ -154,3 +166,16 @@ def test_mixture_residual_moments_and_unsupported_patterns() -> None:
 
 def test_pattern_alphabet_ignores_literals() -> None:
     assert pattern_alphabet(r"\+1-[a-c]{2}(x|[0-1])") == "01abc"
+
+
+@pytest.mark.parametrize(
+    ("pattern", "runs"),
+    [
+        (r"[A-Z][a-c]{5,7}", "[ABCDEFGHIJKLMNOPQRSTUVWXYZ][abc]+"),
+        (r"\d{2}-[0-1]", "[0123456789]+[01]"),
+        ("abc", None),
+        ("(a|[0-9])", None),
+    ],
+)
+def test_class_runs_drop_literals_and_free_repeats(pattern: str, runs: str | None) -> None:
+    assert class_runs(pattern) == runs
