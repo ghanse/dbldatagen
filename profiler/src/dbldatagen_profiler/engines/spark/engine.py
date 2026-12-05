@@ -453,8 +453,7 @@ def _temporal_pairs(df: DataFrame, privacy: PrivacyPolicy) -> list[TemporalPair]
         ordered = paired & (right >= left)
         lag = F.when(
             ordered,
-            (right.cast("timestamp").cast("double") * F.lit(1_000_000)).cast("long")
-            - (left.cast("timestamp").cast("double") * F.lit(1_000_000)).cast("long"),
+            F.unix_micros(right.cast("timestamp")) - F.unix_micros(left.cast("timestamp")),
         )
         expressions.extend(
             [

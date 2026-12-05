@@ -1246,8 +1246,9 @@ class Profile(_SpecModel):
             if strict:
                 for pair in table.temporal_pairs or []:
                     positions = [0.0, *(quantile.q for quantile in pair.lag_quantiles), 1.0]
+                    ordered_support = pair.paired_count * pair.ordering_fraction
                     if any(
-                        not interval_holds_k(right - left, pair.paired_count, self.privacy.min_value_count)
+                        not interval_holds_k(right - left, ordered_support, self.privacy.min_value_count)
                         for left, right in pairwise(positions)
                     ):
                         raise ValueError(
