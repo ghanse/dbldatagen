@@ -11,8 +11,7 @@ catalog popularity stay shared while fact rows are new.
 from __future__ import annotations
 
 import json
-import shutil
-import tempfile
+import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -25,7 +24,6 @@ from profiler_bench.catalog.manifest import ForeignKey, Manifest, Table
 from profiler_bench.catalog.real import PARTS
 from profiler_bench.catalog.registry import DEFAULT_TIER, TIERS, generate
 from profiler_bench.catalog.store import (
-    META_FILE,
     Materialized,
     get,
     is_intact,
@@ -40,6 +38,9 @@ PARTS_VERSION = 3
 CEILING_SAMPLE_OFFSET = 1
 HOLDOUT_SAMPLE_OFFSET = 2
 SPLIT_REPORT = "split_report.json"
+# Written last into the writer dir so readers never trust a half-published cache entry.
+# Each writer publishes under `<hash>/<writer-id>/` with no shared-dir rename or rmtree.
+COMPLETE_MARKER = "COMPLETE"
 
 
 @dataclass(frozen=True)
@@ -62,7 +63,8 @@ def parts_dir(name: str, tier: str, seed: int, sample_seed: int | None = None, r
     """Returns the cache directory of the privacy parts of one catalog instance.
 
     Lives beside the ordinary instance directory (not inside it), so materializing parts does not collide with
-    `store.materialize`'s rename into the instance path.
+    `store.materialize`'s rename into the instance path. Concurrent writers each create a unique subdirectory
+    under this path; readers pick the first complete copy in sorted order.
     """
     from profiler_bench.catalog.store import cache_dir  # noqa: PLC0415
 
@@ -81,8 +83,17 @@ def parts_dir(name: str, tier: str, seed: int, sample_seed: int | None = None, r
 def part_dir(
     name: str, tier: str, part: str, seed: int, sample_seed: int | None = None, root: Path | None = None
 ) -> Path:
-    """Returns the cache directory of one privacy part."""
-    return parts_dir(name, tier, seed, sample_seed, root) / part
+    """Returns the cache directory of one privacy part under the first complete writer copy.
+
+    Raises:
+        FileNotFoundError: If no complete writer subdirectory exists yet.
+    """
+    writer = _choose_complete_writer(parts_dir(name, tier, seed, sample_seed, root))
+    if writer is None:
+        raise FileNotFoundError(
+            f"no complete privacy-parts writer under {parts_dir(name, tier, seed, sample_seed, root)}"
+        )
+    return writer / part
 
 
 def materialize_part(
@@ -98,17 +109,20 @@ def materialize_part(
 
     Raises:
         KeyError: If `tier` or `part` is unknown.
+        RuntimeError: If no intact complete writer exists after regeneration.
     """
     if tier not in TIERS or part not in PARTS:
         raise KeyError(f"unknown tier {tier!r} or part {part!r}; expected {sorted(TIERS)} and {list(PARTS)}")
     sample = seed if sample_seed is None else sample_seed
-    target = part_dir(name, tier, part, seed, sample, root)
-    if (target / META_FILE).exists():
-        if is_intact(target, check_hash):
-            return read_instance(target)
-        shutil.rmtree(target)
+    base = parts_dir(name, tier, seed, sample, root)
+    found = _read_intact_part(base, part, check_hash)
+    if found is not None:
+        return found
     _materialize_all(name, tier, seed, sample, root)
-    return read_instance(target)
+    found = _read_intact_part(base, part, check_hash)
+    if found is not None:
+        return found
+    raise RuntimeError(f"privacy parts at {base} failed integrity after regenerate")
 
 
 def load_part(
@@ -187,6 +201,7 @@ def sequence_catalogs(manifest: Manifest, tables: Mapping[str, pa.Table]) -> fro
 
 
 def _materialize_all(name: str, tier: str, seed: int, sample_seed: int, root: Path | None) -> None:
+    """Publishes one unique writer subdirectory with all privacy parts; never renames or deletes peers."""
     dataset = get(name)
     profiled_tables, manifest = generate(dataset, tier, seed, sample_seed)
     holdout_tables, _ = generate(dataset, tier, seed, sample_seed + HOLDOUT_SAMPLE_OFFSET)
@@ -208,14 +223,28 @@ def _materialize_all(name: str, tier: str, seed: int, sample_seed: int, root: Pa
     }
     base = parts_dir(name, tier, seed, sample_seed, root)
     base.mkdir(parents=True, exist_ok=True)
-    (base / SPLIT_REPORT).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    writer = base / _new_writer_id()
+    writer.mkdir(parents=True, exist_ok=False)
+    (writer / SPLIT_REPORT).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for part_name, part_tables in parts.items():
-        target = part_dir(name, tier, part_name, seed, sample_seed, root)
-        shutil.rmtree(target, ignore_errors=True)
+        target = writer / part_name
+        target.mkdir(parents=True, exist_ok=False)
         part_manifest = manifest.model_copy(
             update={"tables": tuple(_with_rows(spec, part_tables[spec.name]) for spec in manifest.tables)}
         )
-        _write(target, part_tables, part_manifest, sample_seed)
+        write_instance(
+            target,
+            dict(part_tables),
+            part_manifest,
+            sample_seed,
+            extra_meta={
+                "privacy_parts_version": PARTS_VERSION,
+                "holdout_sample_offset": HOLDOUT_SAMPLE_OFFSET,
+                "ceiling_sample_offset": CEILING_SAMPLE_OFFSET,
+            },
+        )
+    # Marker last: readers only trust writer dirs that finished every part.
+    (writer / COMPLETE_MARKER).write_text("ok\n", encoding="utf-8")
 
 
 def _part_report(
@@ -291,22 +320,44 @@ def _with_rows(spec: Table, table: pa.Table) -> Table:
     return spec.model_copy(update={"row_count": table.num_rows, "files": max(1, min(spec.files, table.num_rows))})
 
 
-def _write(target: Path, tables: Mapping[str, pa.Table], truth: Manifest, sample_seed: int) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(dir=target.parent, prefix=".tmp-"))
-    try:
-        write_instance(
-            staging,
-            dict(tables),
-            truth,
-            sample_seed,
-            extra_meta={
-                "privacy_parts_version": PARTS_VERSION,
-                "holdout_sample_offset": HOLDOUT_SAMPLE_OFFSET,
-                "ceiling_sample_offset": CEILING_SAMPLE_OFFSET,
-            },
-        )
-        staging.rename(target)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+def _new_writer_id() -> str:
+    """Returns a unique writer subdirectory name that cannot collide with part names."""
+    return f"w-{uuid.uuid4().hex}"
+
+
+def _is_complete_writer(path: Path) -> bool:
+    """Returns whether `path` is a finished writer directory (marker last + part layout)."""
+    return path.is_dir() and (path / COMPLETE_MARKER).is_file() and (path / "profiled").is_dir()
+
+
+def _complete_writers(base: Path) -> list[Path]:
+    """Returns complete writer subdirectories under `base` in sorted order."""
+    if not base.is_dir():
+        return []
+    return [child for child in sorted(base.iterdir()) if _is_complete_writer(child)]
+
+
+def _choose_complete_writer(base: Path) -> Path | None:
+    """Returns the first complete writer subdirectory in sorted order, if any."""
+    writers = _complete_writers(base)
+    return writers[0] if writers else None
+
+
+def _read_intact_part(base: Path, part: str, check_hash: bool) -> Materialized | None:
+    """Returns the first intact complete writer's `part`, leaving broken complete copies untouched."""
+    for writer in _complete_writers(base):
+        target = writer / part
+        try:
+            if is_intact(target, check_hash):
+                return read_instance(target)
+        except Exception:
+            # Unreadable or inconsistent complete copy (incl. bad parquet) — leave it; try next.
+            continue
+    return None
+
+
+def _is_published(path: Path) -> bool:
+    """Returns whether `path` is a fully published privacy-part writer or part directory."""
+    if (path / COMPLETE_MARKER).is_file() and (path / "profiled").is_dir():
+        return True
+    return (path.parent / COMPLETE_MARKER).is_file() and path.is_dir()
