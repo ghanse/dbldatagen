@@ -10,8 +10,8 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
-from dbldatagen_profiler.engines.spark import profile_dataframe
-from dbldatagen_profiler.model import ColumnProfile, DependenceMethod, Profile, Sensitivity
+from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
+from dbldatagen_profiler.model import ColumnProfile, DependenceMethod, PrivacyPolicy, Profile, Sensitivity
 from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 
@@ -428,3 +428,86 @@ def test_candidates_with_too_many_unproven_partners_are_not_admitted(spark: Spar
 
     assert len(_emitted(profile_dataframe("t", capped, features=ON).tables[0].columns)) == 17
     assert _emitted(profile_dataframe("t", over, features=ON).tables[0].columns) == []
+
+
+def _country_fk_tables(spark: SparkSession) -> dict[str, DataFrame]:
+    """Low-card country dimension + child FK, plus a free-text comment and a non-key categorical."""
+    countries = [f"Country-{index}" for index in range(5)]
+    return {
+        "countries": spark.createDataFrame([(country,) for country in countries], "country string"),
+        "employees": spark.createDataFrame(
+            [(index, countries[index % 5], ("owner", "cleaner")[index % 2]) for index in range(100)],
+            "employee_id long, country string, role string",
+        ),
+        "reviews": spark.createDataFrame(
+            [(index, ("great", "ok", "bad", "meh", "wow")[index % 5]) for index in range(100)],
+            "review_id long, comment string",
+        ),
+    }
+
+
+def test_flag_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    off = profile_tables(tables, privacy=privacy)
+    on = profile_tables(tables, privacy=privacy, features=ON)
+    by_off = {table.name: {column.name: column for column in table.columns} for table in off.tables}
+    by_on = {table.name: {column.name: column for column in table.columns} for table in on.tables}
+
+    assert any(
+        relationship.child_table == "employees" and relationship.child_columns == ["country"]
+        for relationship in off.relationships or []
+    )
+    assert by_off["employees"]["country"].string is not None
+    assert by_off["employees"]["country"].string.top_values is None
+    assert by_on["employees"]["country"].string is not None
+    assert [item.value for item in by_on["employees"]["country"].string.top_values or []] == [
+        f"Country-{index}" for index in range(5)
+    ]
+    assert all(item.frequency == pytest.approx(0.2) for item in by_on["employees"]["country"].string.top_values or [])
+    # Non-key categoricals already publish without the flag; the flag must not clear them.
+    assert by_off["employees"]["role"].string is not None
+    assert by_on["employees"]["role"].string is not None
+    assert [item.value for item in by_off["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
+    assert [item.value for item in by_on["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
+
+
+def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    tables["employees"] = spark.createDataFrame(
+        [
+            (index, f"Country-{index % 5}", f"user{index % 5}@example.com", ("great", "ok", "bad")[index % 3])
+            for index in range(100)
+        ],
+        "employee_id long, country string, email string, notes string",
+    )
+
+    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10), features=ON)
+    columns = {
+        column.name: column for column in next(table for table in profile.tables if table.name == "employees").columns
+    }
+    reviews = {
+        column.name: column for column in next(table for table in profile.tables if table.name == "reviews").columns
+    }
+
+    assert columns["country"].string is not None and columns["country"].string.top_values is not None
+    assert columns["email"].semantic is not None
+    assert columns["email"].semantic.sensitivity == Sensitivity.DIRECT_IDENTIFIER
+    assert columns["email"].string is not None and columns["email"].string.top_values is None
+    assert columns["notes"].semantic is not None
+    assert columns["notes"].semantic.sensitivity == Sensitivity.FREE_TEXT
+    assert columns["notes"].string is not None and columns["notes"].string.top_values is None
+    assert reviews["comment"].semantic is not None
+    assert reviews["comment"].semantic.sensitivity == Sensitivity.FREE_TEXT
+    assert reviews["comment"].string is not None and reviews["comment"].string.top_values is None
+
+
+def test_flag_off_key_fk_top_values_match_unflagged_profiles(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    baseline = _json(profile_tables(tables, privacy=privacy))
+    assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
+    assert _json(profile_tables(tables, privacy=privacy, features=OTHERS)) == baseline
+    assert _json(profile_tables(tables, privacy=privacy, features=ON)) != baseline

@@ -100,7 +100,8 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
 # categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
-# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
+# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The same flag also
+# keeps already-emitted k-safe string top_values on discovered keys and foreign keys (PII floors still clear them).
 _CATEGORICAL_STRUCTURE = "categorical_structure"
 _NUMERIC_FIDELITY = "numeric_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
@@ -206,7 +207,9 @@ def profile_tables(
         ]
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
-        published = _suppress_key_literals(keyed_tables, relationships)
+        published = _suppress_key_literals(
+            keyed_tables, relationships, keep_categorical_top_values=categorical_structure
+        )
         relationships = condition_relationships(tables, published, relationships, policy)
         if enabled(features, "identifier_statistics"):
             keys = _key_references(published, relationships)
@@ -758,10 +761,22 @@ def _verify_relationships(
     return relationships
 
 
-def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relationship]) -> list[TableProfile]:
+def _suppress_key_literals(
+    tables: list[TableProfile],
+    relationships: list[Relationship],
+    *,
+    keep_categorical_top_values: bool = False,
+) -> list[TableProfile]:
     """Removes exact literals from every discovered key and foreign-key column.
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
+
+    When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
+    `string.top_values` stay: low-cardinality categorical keys and foreign keys (for example a
+    country code FK) need their vocabulary for reconstruction, and every value still passed the
+    usual k / coverage gates. Direct identifiers, secrets, free text, and PII-policy columns never
+    reach this step with top values — `_protect_column` cleared them. Numeric and temporal key
+    literals remain suppressed either way; patterns beside kept top values are still dropped.
     """
     references = _key_references(tables, relationships)
     result = []
@@ -779,8 +794,12 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
             if column.string is not None:
-                patterns_kept = column.string.patterns if column.string.top_values is None else None
-                updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
+                keep_top_values = keep_categorical_top_values and column.string.top_values is not None
+                if keep_top_values:
+                    updates["string"] = column.string.model_copy(update={"patterns": None})
+                else:
+                    patterns_kept = column.string.patterns if column.string.top_values is None else None
+                    updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
