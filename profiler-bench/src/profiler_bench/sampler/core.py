@@ -33,6 +33,7 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     Profile,
+    Quantile,
     RangeConstraint,
     Relationship,
     TableProfile,
@@ -165,12 +166,95 @@ def _generate_table(table: TableProfile, count: int, seed: int, report: ReportBu
         columns[column.name] = _generate_column(
             column, count, _rng(seed, table.name, column.name), report, path, uniforms.get(column.name)
         )
+    _apply_temporal_pairs(table, columns, seed, report)
     for dependency in table.dependencies or []:
         if dependency.method == DependenceMethod.CORRELATION_RATIO:
             for name in dependency.columns:
                 report.add(f"{table.name}.{name}", "ignored", "dependencies.correlation_ratio")
     _apply_categorical_dependencies(table, columns, seed, report)
     return columns
+
+
+def _apply_temporal_pairs(table: TableProfile, columns: dict[str, list[Any]], seed: int, report: ReportBuilder) -> None:
+    """Couples ordered temporal columns with their published same-row lag distribution."""
+    if not table.temporal_pairs:
+        return
+    by_name = {column.name: column for column in table.columns}
+    positions = {column.name: index for index, column in enumerate(table.columns)}
+    pairs = sorted(
+        table.temporal_pairs,
+        key=lambda pair: (
+            positions[pair.columns[1]],
+            abs(positions[pair.columns[1]] - positions[pair.columns[0]]),
+            positions[pair.columns[0]],
+        ),
+    )
+    generated: set[str] = set()
+    for pair in pairs:
+        earlier_name, later_name = pair.columns
+        if later_name in generated:
+            for name in pair.columns:
+                report.add(f"{table.name}.{name}", "approximated", "temporal_pairs.overlap")
+            continue
+        earlier = columns[earlier_name]
+        later = columns[later_name]
+        later_column = by_name[later_name]
+        eligible = [index for index, values in enumerate(zip(earlier, later, strict=True)) if None not in values]
+        if not eligible:
+            continue
+        rng = _rng(seed, table.name, earlier_name, later_name, "temporal_pair")
+        rng.shuffle(eligible)
+        ordered_count = min(len(eligible), round(pair.ordering_fraction * len(eligible)))
+        ordered = set(eligible[:ordered_count])
+        uniforms = rng.random(len(eligible))
+        lags = [_lag_quantile(float(value), pair.lag_quantiles) for value in uniforms]
+        low, high = _temporal_bounds(later_column)
+        for index, lag in zip(eligible, lags, strict=True):
+            value = _add_lag(earlier[index], lag if index in ordered else -max(lag, 1), later_column.logical_type)
+            if low is not None:
+                value = max(low, value)
+            if high is not None:
+                value = min(high, value)
+            later[index] = value
+        generated.add(later_name)
+        for name in pair.columns:
+            report.add(
+                f"{table.name}.{name}", "used", "temporal_pairs.ordering_fraction", "temporal_pairs.lag_quantiles"
+            )
+
+
+def _lag_quantile(uniform: float, quantiles: list[Quantile]) -> int:
+    """Interpolates an anonymous non-negative microsecond lag from interior quantiles."""
+    ordered = sorted(quantiles, key=lambda quantile: quantile.q)
+    position = uniform
+    if position <= ordered[0].q:
+        return int(ordered[0].value)
+    for left, right in pairwise(ordered):
+        if position <= right.q:
+            fraction = (position - left.q) / (right.q - left.q)
+            return int(max(0, round(int(left.value) + fraction * (int(right.value) - int(left.value)))))
+    return int(ordered[-1].value)
+
+
+def _add_lag(value: Any, microseconds: int, kind: LogicalType) -> Any:  # noqa: ANN401
+    if kind == LogicalType.DATE:
+        if microseconds == 0:
+            return value
+        day = 24 * 60 * 60 * 1_000_000
+        days = max(1, round(abs(microseconds) / day))
+        days = days if microseconds > 0 else -days
+        return value + timedelta(days=days)
+    return value + timedelta(microseconds=microseconds)
+
+
+def _temporal_bounds(column: ColumnProfile) -> tuple[Any | None, Any | None]:
+    stats = column.temporal
+    if stats is None:
+        return None, None
+    return (
+        _literal(stats.min, column) if stats.min is not None else None,
+        _literal(stats.max, column) if stats.max is not None else None,
+    )
 
 
 def _generate_column(
