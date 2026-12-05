@@ -131,16 +131,17 @@ With the flag on, three changes apply. The first two use the `max_top_values` ca
   patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
   already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
   a small FK lookup: the column must be a discovered foreign key (not a primary/unique key), its parent key's distinct
-  count must be at most `max_top_values`, both the child and parent key names must contain an allowlisted lookup
-  concept token (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
-  `type`, `segment`, `channel`, `tier`, `department`), neither name may be id/key-like (`id`, `key`, `*_id`, `*_key`),
-  and every emitted value must be categorical-shaped (letters, spaces, and basic punctuation only — no digits).
-  Lexical shape alone cannot tell `France` from `Alice`, so all-letter usernames, handles, person-name dimensions, and
-  non-allowlisted labels stay suppressed. Country-name / status-word FKs qualify; `customer`→`customer`,
-  `username`→`username`, `customer`→`customer_id`, short alphanumeric ids like `C1042`, and UUID / numeric-string FKs
-  stay suppressed even when k-safe. Direct identifiers, secrets, free text, and PII-policy columns never publish
-  literals here — profile-time protection clears them first. Numeric and temporal key extrema stay suppressed either
-  way. Flag off keeps byte-identical key suppression.
+  count must be at most `max_top_values`, both the child and parent key names (lowercased) must equal an allowlisted
+  lookup concept (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
+  `type`, `segment`, `channel`, `tier`, `department`) — whole-name match only, no token or substring matching —
+  neither name may be id/key-like (`id`, `key`, `*_id`, `*_key`), and every emitted value must be categorical-shaped
+  (letters, spaces, and basic punctuation only — no digits). Lexical shape alone cannot tell `France` from `Alice`,
+  so all-letter usernames, handles, person-name dimensions, and non-allowlisted labels stay suppressed. Exact
+  `country`→`country` / `status`→`status` FKs qualify; `user_type`, `customer_status`, `owner_country`,
+  `customer`→`customer`, `username`→`username`, `customer`→`customer_id`, short alphanumeric ids like `C1042`, and
+  UUID / numeric-string FKs stay suppressed even when k-safe. Direct identifiers, secrets, free text, and
+  PII-policy columns never publish literals here — profile-time protection clears them first. Numeric and temporal
+  key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
 
 The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 

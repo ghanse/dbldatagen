@@ -105,7 +105,7 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 # keeps already-emitted k-safe string top_values on low-cardinality categorical FK children into small lookup
 # tables (not PKs; allowlisted lookup concept names on both sides; neither side id/key-like; every emitted value
 # categorical-shaped; PII floors still clear sensitive columns). Lexical shape alone cannot tell "France" from
-# "Alice", so FK vocab stays suppressed unless the parent (and child) key name matches this allowlist.
+# "Alice", so FK vocab stays suppressed unless the whole parent and child key names equal an allowlist entry.
 _CATEGORICAL_STRUCTURE = "categorical_structure"
 _CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
     {
@@ -802,14 +802,14 @@ def _suppress_key_literals(
     When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
     `string.top_values` stay only with affirmative categorical evidence on both sides of a small
     FK lookup: the column must be a discovered FK (not a PK/unique key), its single parent key must
-    have `distinct_count <= max_top_values`, both the child and parent key names must contain an
-    allowlisted lookup concept token (`_CATEGORICAL_LOOKUP_CONCEPTS`), neither name may be
-    id/key-like, and every emitted value must be categorical-shaped (letters, spaces, and basic
-    punctuation only — no digits). Names outside the allowlist stay suppressed — shape alone
-    cannot tell country labels from person names. Direct identifiers, secrets, free text, and
-    PII-policy columns never reach this step with top values — `_protect_column` cleared them.
-    Numeric and temporal key literals remain suppressed either way; patterns beside kept top
-    values are still dropped.
+    have `distinct_count <= max_top_values`, both the child and parent key names (lowercased) must
+    equal an allowlisted lookup concept (`_CATEGORICAL_LOOKUP_CONCEPTS`) — whole-name match only,
+    no token or substring matching — neither name may be id/key-like, and every emitted value must
+    be categorical-shaped (letters, spaces, and basic punctuation only — no digits). Names outside
+    the allowlist stay suppressed — shape alone cannot tell country labels from person names.
+    Direct identifiers, secrets, free text, and PII-policy columns never reach this step with top
+    values — `_protect_column` cleared them. Numeric and temporal key literals remain suppressed
+    either way; patterns beside kept top values are still dropped.
     """
     references = _key_references(tables, relationships)
     discovered_keys = _discovered_key_columns(tables)
@@ -877,8 +877,8 @@ def _categorical_shaped_value(value: str) -> bool:
 
 
 def _categorical_lookup_name(name: str) -> bool:
-    """True when a column name contains an allowlisted categorical lookup concept token."""
-    return any(token in _CATEGORICAL_LOOKUP_CONCEPTS for token in name.casefold().replace("-", "_").split("_") if token)
+    """True when the whole column name (lowercased) equals an allowlisted lookup concept."""
+    return name.casefold() in _CATEGORICAL_LOOKUP_CONCEPTS
 
 
 def _keep_categorical_fk_top_values(
@@ -896,7 +896,7 @@ def _keep_categorical_fk_top_values(
     if top_values is None or column.name in discovered_keys.get(table_name, ()) or parent is None:
         return False
     parent_table, parent_column_name = parent
-    # Affirmative gate: parent (and child) must name an allowlisted lookup concept. Shape alone is not enough.
+    # Affirmative gate: whole parent and child names must equal an allowlisted concept. Shape alone is not enough.
     if not _categorical_lookup_name(parent_column_name) or not _categorical_lookup_name(column.name):
         return False
     if _key_like_name(column.name) or _key_like_name(parent_column_name):

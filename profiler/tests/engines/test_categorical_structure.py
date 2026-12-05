@@ -655,25 +655,36 @@ def _all_letter_fk_keep(child_name: str, parent_name: str, labels: Sequence[str]
     )
 
 
-@pytest.mark.parametrize("column", ["username", "handle", "owner", "customer"])
+@pytest.mark.parametrize(
+    "column",
+    ["username", "handle", "owner", "customer", "user_type", "customer_status", "owner_country"],
+)
 def test_keep_categorical_fk_suppresses_non_allowlisted_all_letter_names(column: str) -> None:
-    """All-letter person/handle labels stay suppressed when the FK name is outside the lookup allowlist."""
+    """All-letter labels stay suppressed when the whole FK name is outside the lookup allowlist."""
     assert not _all_letter_fk_keep(column, column, ["Alice", "Bob", "Carol", "Dave", "Eve"])
 
 
 def test_keep_categorical_fk_allows_allowlisted_lookup_names() -> None:
-    """Allowlisted parent/child concept tokens still qualify when values are categorical-shaped."""
+    """Whole-name allowlisted parent/child concepts still qualify when values are categorical-shaped."""
     assert _all_letter_fk_keep("country", "country", list(_COUNTRIES))
-    assert _all_letter_fk_keep("home_country", "country", list(_COUNTRIES))
+    assert spark_engine._categorical_lookup_name("country")
     assert spark_engine._categorical_lookup_name("status")
-    assert spark_engine._categorical_lookup_name("order_status")
+    assert spark_engine._categorical_lookup_name("Country")
+    assert not spark_engine._categorical_lookup_name("user_type")
+    assert not spark_engine._categorical_lookup_name("customer_status")
+    assert not spark_engine._categorical_lookup_name("owner_country")
+    assert not spark_engine._categorical_lookup_name("home_country")
+    assert not spark_engine._categorical_lookup_name("order_status")
     assert not spark_engine._categorical_lookup_name("username")
     assert not spark_engine._categorical_lookup_name("customer")
 
 
-@pytest.mark.parametrize("column", ["username", "handle", "owner", "customer"])
+@pytest.mark.parametrize(
+    "column",
+    ["username", "handle", "owner", "customer", "user_type", "customer_status", "owner_country"],
+)
 def test_suppress_key_literals_clears_non_allowlisted_all_letter_fks(column: str) -> None:
-    """Discovered FKs named username/handle/owner/customer stay cleared even with all-letter values."""
+    """Discovered FKs with non-exact allowlist names stay cleared even with all-letter values."""
     labels = ["Alice", "Bob", "Carol", "Dave", "Eve"]
     top_values = [ValueFrequency(value=label, frequency=0.2) for label in labels]
     parent = TableProfile(
