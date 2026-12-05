@@ -68,6 +68,25 @@ def test_flag_off_is_byte_identical(spark: SparkSession) -> None:
     assert _normalized(profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])) != baseline
 
 
+def test_timestamp_pairs_with_nulls_and_three_column_chain(spark: SparkSession) -> None:
+    frame = spark.range(200).selectExpr(
+        "IF(id % 10 = 0, NULL, TIMESTAMP_MICROS(1700000000000000 + id * 10000000)) AS a",
+        "IF(id % 15 = 0, NULL, TIMESTAMP_MICROS(1700000001234567 + id * 10000000)) AS b",
+        "TIMESTAMP_MICROS(1700000008888888 + id * 10000000) AS c",
+    )
+
+    table = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"]).tables[0]
+    pairs = {pair.columns: pair for pair in table.temporal_pairs or []}
+
+    assert list(pairs) == [("a", "b"), ("b", "c"), ("a", "c")]
+    assert pairs[("a", "b")].paired_count == 173
+    assert pairs[("a", "c")].paired_count == 180
+    assert pairs[("b", "c")].paired_count == 186
+    assert {quantile.value for quantile in pairs[("a", "b")].lag_quantiles} == {1_234_567}
+    assert {quantile.value for quantile in pairs[("b", "c")].lag_quantiles} == {7_654_321}
+    assert {quantile.value for quantile in pairs[("a", "c")].lag_quantiles} == {8_888_888}
+
+
 def test_strict_validation_rejects_non_k_safe_lag_quantiles(spark: SparkSession) -> None:
     frame = spark.range(100).selectExpr(
         "DATE_ADD(DATE '2025-01-01', CAST(id AS INT)) AS a",
@@ -75,9 +94,10 @@ def test_strict_validation_rejects_non_k_safe_lag_quantiles(spark: SparkSession)
     )
     profile = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])
     data = profile.model_dump(mode="json")
+    data["tables"][0]["temporal_pairs"][0]["ordering_fraction"] = 0.5
     data["tables"][0]["temporal_pairs"][0]["lag_quantiles"] = [
-        {"q": 0.01, "value": 86_400_000_000},
-        {"q": 0.99, "value": 86_400_000_000},
+        {"q": 0.15, "value": 86_400_000_000},
+        {"q": 0.85, "value": 86_400_000_000},
     ]
 
     with pytest.raises(ValidationError, match="temporal lag quantile intervals cover fewer than 10 rows"):
