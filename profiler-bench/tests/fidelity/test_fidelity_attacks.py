@@ -8,7 +8,7 @@ from profiler_bench.evaluate.report import build_summary
 from profiler_bench.fidelity import attacks, score_privacy
 from profiler_bench.fidelity.config import load_config
 from profiler_bench.fidelity.scores import GuardCheck
-from profiler_bench.runner.scorer import attack_status, attack_status_by_table
+from profiler_bench.runner.scorer import attack_coverage, attack_status
 
 
 SETTINGS = load_config().privacy_attacks
@@ -143,9 +143,49 @@ def test_attack_status_never_reports_unmeasured_as_pass() -> None:
     assert attack_status({"a": passed, "b": unmeasured}) == "unmeasured"
     assert attack_status({"a": failed, "b": unmeasured}) == "fail"
     assert attack_status({}) is None
-    assert attack_status_by_table(
+    assert attack_coverage(
         {"customers.attack.membership_auc": unmeasured, "order_items.attack.membership_auc": passed}
-    ) == {"customers": "unmeasured", "order_items": "pass"}
+    ) == {
+        "membership_auc": {
+            "measured": 1,
+            "unmeasured": 1,
+            "failed": 0,
+            "total": 2,
+            "measured_share": 0.5,
+            "status": "unmeasured",
+        }
+    }
+
+
+def test_underpowered_table_attack_rolls_up_as_all() -> None:
+    result = {"measured": False, "passed": False, "value": 0.0, "ci_low": None}
+    expected = {
+        "all": {
+            "measured": 0,
+            "unmeasured": 1,
+            "failed": 0,
+            "total": 1,
+            "measured_share": 0.0,
+            "status": "unmeasured",
+        }
+    }
+    assert attack_coverage({"events.attack": result}) == expected
+
+    row = {
+        "role": "candidate",
+        "dataset": "d",
+        "ok": True,
+        "reconstruction": 1.0,
+        "relative_reconstruction": 1.0,
+        "structure": 1.0,
+        "privacy_passed": True,
+        "privacy_attacks": {"events.attack": result},
+        "privacy_attacks_unmeasured_count": 1,
+    }
+    summary = build_summary({}, [], [row], None)["fidelity"]["candidate/d"]
+    assert summary["privacy_attacks_coverage"] == {
+        "all": {key: value for key, value in expected["all"].items() if key != "status"}
+    }
 
 
 def test_summary_counts_unmeasured_attacks() -> None:
@@ -157,7 +197,7 @@ def test_summary_counts_unmeasured_attacks() -> None:
             "privacy_passed": True,
             "privacy_attacks": {"t.attack.x": {**result, "value": 0.0, "ci_low": 0.0}},
             "privacy_attacks_status": "unmeasured" if not result["measured"] else "pass",
-            "privacy_attacks_by_table": {"t": "unmeasured" if not result["measured"] else "pass"},
+            "privacy_attacks_coverage": {},
             "privacy_attacks_unmeasured_count": 0 if result["measured"] else 1,
         }
         for result in ({"measured": True, "passed": True}, {"measured": False, "passed": False})
@@ -166,7 +206,7 @@ def test_summary_counts_unmeasured_attacks() -> None:
     assert summary["privacy_attacks"]["t.attack.x"]["unmeasured"] == 1
     assert summary["privacy_attacks_status"] == "unmeasured"
     assert summary["privacy_attacks_unmeasured_count"] == 1
-    assert summary["privacy_attacks_by_table"] == {"t": "unmeasured"}
+    assert summary["privacy_attacks_coverage"]["x"]["measured_share"] == 0.5
 
 
 def test_privacy_attacks_gate_is_informational_for_unmeasured() -> None:
@@ -181,7 +221,6 @@ def test_privacy_attacks_gate_is_informational_for_unmeasured() -> None:
         "privacy_passed": True,
         "privacy_attacks_status": "unmeasured",
         "privacy_attacks_unmeasured_count": 4,
-        "privacy_attacks_by_table": {"customers": "unmeasured", "order_items": "pass"},
         "privacy_attacks": {
             "customers.attack.membership_auc": {"measured": False, "passed": False},
             "order_items.attack.membership_auc": {"measured": True, "passed": True, "value": 0.5},
@@ -194,7 +233,7 @@ def test_privacy_attacks_gate_is_informational_for_unmeasured() -> None:
     assert gate.passed is True
     assert gate.informational is True
     assert gate.detail["unmeasured_count"] == 4
-    assert gate.detail["by_table"]["customers"] == "unmeasured"
+    assert gate.detail["coverage"]["membership_auc"]["measured_share"] == 0.5
 
 
 def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> None:
@@ -210,8 +249,10 @@ def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> 
         "privacy_passed": False,
         "privacy_attacks_status": "fail",
         "privacy_attacks_unmeasured_count": 3,
-        "privacy_attacks_by_table": {"order_items": "fail", "customers": "unmeasured"},
-        "privacy_attacks": {},
+        "privacy_attacks": {
+            "order_items.attack.inference[amount]": {"measured": True, "passed": False},
+            "customers.attack.inference[income]": {"measured": False, "passed": False},
+        },
     }
     unmeasured = {
         "kind": "fidelity",
@@ -223,15 +264,14 @@ def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> 
         "privacy_passed": True,
         "privacy_attacks_status": "unmeasured",
         "privacy_attacks_unmeasured_count": 2,
-        "privacy_attacks_by_table": {"edge_cases": "unmeasured"},
-        "privacy_attacks": {},
+        "privacy_attacks": {"edge_cases.attack.inference": {"measured": False, "passed": False}},
     }
     gates = _privacy_attacks_gates([failed, unmeasured], {"fidelity": {fail_key, unmeas_key}, "speed": set()})
     assert [g.reason for g in gates] == ["privacy_attacks_failed", "privacy_attacks_unmeasured"]
     assert gates[0].informational is False and gates[0].passed is False
     assert gates[1].informational is True and gates[1].passed is True
     assert gates[1].detail["unmeasured_count"] == 5
-    assert gates[1].detail["by_table"]["customers"] == "unmeasured"
+    assert gates[1].detail["coverage"]["inference"]["measured_share"] == pytest.approx(1 / 3)
 
 
 def test_attacks_are_deterministic_by_seed() -> None:
@@ -306,5 +346,7 @@ def test_score_privacy_runs_attacks_and_fails_copies(spark: SparkSession) -> Non
         "contacts.attack.inference[session_token]",
         "contacts.attack.membership_auc",
     } <= set(checks)
+    assert checks["contacts.attack.linkability[home_zip|birth_date,gender]"].measured
+    assert checks["contacts.attack.inference[session_token]"].measured
     assert not score.passed
     assert all(not c.passed for c in checks.values() if c.measured)
