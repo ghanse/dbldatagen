@@ -15,9 +15,11 @@ from dbldatagen_profiler.model import (
     ColumnProfile,
     DependenceMethod,
     DistinctCount,
+    KeyCandidate,
     LogicalType,
     PrivacyPolicy,
     Profile,
+    Relationship,
     Sensitivity,
     StringStats,
     TableProfile,
@@ -619,3 +621,120 @@ def test_keep_categorical_fk_requires_non_key_like_parent_name() -> None:
         tables_by_name=tables_by_name,
         max_top_values=100,
     )
+
+
+def _all_letter_fk_keep(child_name: str, parent_name: str, labels: Sequence[str]) -> bool:
+    """Unit helper: would `categorical_structure` keep all-letter top values for this FK pair?"""
+    child = ColumnProfile(
+        name=child_name,
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=True,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=len(labels), exact=True),
+        string=StringStats(top_values=[ValueFrequency(value=label, frequency=1 / len(labels)) for label in labels]),
+    )
+    parent = ColumnProfile(
+        name=parent_name,
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=False,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=len(labels), exact=True),
+    )
+    return spark_engine._keep_categorical_fk_top_values(
+        "child",
+        child,
+        discovered_keys={"parent": {parent_name}, "child": set()},
+        fk_parents={("child", child_name): ("parent", parent_name)},
+        tables_by_name={
+            "parent": TableProfile(name="parent", row_count=len(labels), columns=[parent]),
+            "child": TableProfile(name="child", row_count=100, columns=[child]),
+        },
+        max_top_values=100,
+    )
+
+
+@pytest.mark.parametrize("column", ["username", "handle", "owner", "customer"])
+def test_keep_categorical_fk_suppresses_non_allowlisted_all_letter_names(column: str) -> None:
+    """All-letter person/handle labels stay suppressed when the FK name is outside the lookup allowlist."""
+    assert not _all_letter_fk_keep(column, column, ["Alice", "Bob", "Carol", "Dave", "Eve"])
+
+
+def test_keep_categorical_fk_allows_allowlisted_lookup_names() -> None:
+    """Allowlisted parent/child concept tokens still qualify when values are categorical-shaped."""
+    assert _all_letter_fk_keep("country", "country", list(_COUNTRIES))
+    assert _all_letter_fk_keep("home_country", "country", list(_COUNTRIES))
+    assert spark_engine._categorical_lookup_name("status")
+    assert spark_engine._categorical_lookup_name("order_status")
+    assert not spark_engine._categorical_lookup_name("username")
+    assert not spark_engine._categorical_lookup_name("customer")
+
+
+@pytest.mark.parametrize("column", ["username", "handle", "owner", "customer"])
+def test_suppress_key_literals_clears_non_allowlisted_all_letter_fks(column: str) -> None:
+    """Discovered FKs named username/handle/owner/customer stay cleared even with all-letter values."""
+    labels = ["Alice", "Bob", "Carol", "Dave", "Eve"]
+    top_values = [ValueFrequency(value=label, frequency=0.2) for label in labels]
+    parent = TableProfile(
+        name="parent",
+        row_count=5,
+        columns=[
+            ColumnProfile(
+                name=column,
+                logical_type=LogicalType.STRING,
+                source_type="string",
+                nullable=False,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=5, exact=True),
+                string=StringStats(top_values=top_values),
+            )
+        ],
+        primary_key=KeyCandidate(columns=[column], confidence=1.0),
+    )
+    child = TableProfile(
+        name="child",
+        row_count=100,
+        columns=[
+            ColumnProfile(
+                name="row_id",
+                logical_type=LogicalType.INT64,
+                source_type="long",
+                nullable=False,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=100, exact=True),
+            ),
+            ColumnProfile(
+                name=column,
+                logical_type=LogicalType.STRING,
+                source_type="string",
+                nullable=True,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=5, exact=True),
+                string=StringStats(top_values=top_values),
+            ),
+        ],
+        primary_key=KeyCandidate(columns=["row_id"], confidence=1.0),
+    )
+    relationships = [
+        Relationship(
+            child_table="child",
+            child_columns=[column],
+            parent_table="parent",
+            parent_columns=[column],
+            coverage=1.0,
+            confidence=1.0,
+        )
+    ]
+
+    suppressed = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=True)
+    by_table = {table.name: {item.name: item for item in table.columns} for table in suppressed}
+    child_string = by_table["child"][column].string
+    parent_string = by_table["parent"][column].string
+    assert child_string is not None and child_string.top_values is None
+    assert parent_string is not None and parent_string.top_values is None
+
+    off = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=False)
+    off_string = next(item for item in off if item.name == "child").columns
+    off_child = next(item for item in off_string if item.name == column).string
+    assert off_child is not None and off_child.top_values is None
