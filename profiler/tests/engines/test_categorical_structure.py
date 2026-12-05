@@ -11,7 +11,18 @@ from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
-from dbldatagen_profiler.model import ColumnProfile, DependenceMethod, PrivacyPolicy, Profile, Sensitivity
+from dbldatagen_profiler.model import (
+    ColumnProfile,
+    DependenceMethod,
+    DistinctCount,
+    LogicalType,
+    PrivacyPolicy,
+    Profile,
+    Sensitivity,
+    StringStats,
+    TableProfile,
+    ValueFrequency,
+)
 from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 
@@ -430,13 +441,15 @@ def test_candidates_with_too_many_unproven_partners_are_not_admitted(spark: Spar
     assert _emitted(profile_dataframe("t", over, features=ON).tables[0].columns) == []
 
 
+_COUNTRIES = ("France", "Germany", "Italy", "Japan", "Spain")
+
+
 def _country_fk_tables(spark: SparkSession) -> dict[str, DataFrame]:
     """Low-card country dimension + child FK, plus a free-text comment and a non-key categorical."""
-    countries = [f"Country-{index}" for index in range(5)]
     return {
-        "countries": spark.createDataFrame([(country,) for country in countries], "country string"),
+        "countries": spark.createDataFrame([(country,) for country in _COUNTRIES], "country string"),
         "employees": spark.createDataFrame(
-            [(index, countries[index % 5], ("owner", "cleaner")[index % 2]) for index in range(100)],
+            [(index, _COUNTRIES[index % 5], ("owner", "cleaner")[index % 2]) for index in range(100)],
             "employee_id long, country string, role string",
         ),
         "reviews": spark.createDataFrame(
@@ -462,9 +475,7 @@ def test_flag_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSe
     assert by_off["employees"]["country"].string is not None
     assert by_off["employees"]["country"].string.top_values is None
     assert by_on["employees"]["country"].string is not None
-    assert [item.value for item in by_on["employees"]["country"].string.top_values or []] == [
-        f"Country-{index}" for index in range(5)
-    ]
+    assert [item.value for item in by_on["employees"]["country"].string.top_values or []] == list(_COUNTRIES)
     assert all(item.frequency == pytest.approx(0.2) for item in by_on["employees"]["country"].string.top_values or [])
     # Non-key categoricals already publish without the flag; the flag must not clear them.
     assert by_off["employees"]["role"].string is not None
@@ -477,7 +488,7 @@ def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: Sp
     tables = _country_fk_tables(spark)
     tables["employees"] = spark.createDataFrame(
         [
-            (index, f"Country-{index % 5}", f"user{index % 5}@example.com", ("great", "ok", "bad")[index % 3])
+            (index, _COUNTRIES[index % 5], f"user{index % 5}@example.com", ("great", "ok", "bad")[index % 3])
             for index in range(100)
         ],
         "employee_id long, country string, email string, notes string",
@@ -514,9 +525,10 @@ def test_flag_off_key_fk_top_values_match_unflagged_profiles(spark: SparkSession
 
 
 def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:
-    """Id-named, UUID, and long numeric-string FKs stay suppressed despite low cardinality and k-safety."""
+    """Id-named, short alphanumeric, UUID, and numeric-string FKs stay suppressed when k-safe."""
     privacy = PrivacyPolicy(min_value_count=10)
     customer_ids = [f"CUST-{index}" for index in range(5)]
+    customer_codes = [f"C{1000 + index}" for index in range(5)]
     region_codes = [f"00000000-0000-4000-8000-00000000000{index}" for index in range(5)]
     widget_codes = [f"{10000000 + index}" for index in range(5)]
     tables = {
@@ -524,6 +536,12 @@ def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: Sp
         "orders": spark.createDataFrame(
             [(index, customer_ids[index % 5]) for index in range(100)],
             "order_id long, customer_id string",
+        ),
+        # Neither side is id/key-like, but short alphanumeric values are not categorical-shaped.
+        "clients": spark.createDataFrame([(code,) for code in customer_codes], "customer_code string"),
+        "tickets": spark.createDataFrame(
+            [(index, customer_codes[index % 5]) for index in range(100)],
+            "ticket_id long, customer_code string",
         ),
         "regions": spark.createDataFrame([(region_code,) for region_code in region_codes], "region_code string"),
         "shipments": spark.createDataFrame(
@@ -546,6 +564,10 @@ def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: Sp
         for relationship in relationships
     )
     assert any(
+        relationship.child_table == "tickets" and relationship.child_columns == ["customer_code"]
+        for relationship in relationships
+    )
+    assert any(
         relationship.child_table == "shipments" and relationship.child_columns == ["region_code"]
         for relationship in relationships
     )
@@ -556,7 +578,44 @@ def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: Sp
 
     assert by_table["orders"]["customer_id"].string is not None
     assert by_table["orders"]["customer_id"].string.top_values is None
+    assert by_table["tickets"]["customer_code"].string is not None
+    assert by_table["tickets"]["customer_code"].string.top_values is None
     assert by_table["shipments"]["region_code"].string is not None
     assert by_table["shipments"]["region_code"].string.top_values is None
     assert by_table["lines"]["widget_code"].string is not None
     assert by_table["lines"]["widget_code"].string.top_values is None
+
+
+def test_keep_categorical_fk_requires_non_key_like_parent_name() -> None:
+    """FK child `customer` → parent `customer_id` stays suppressed even when values look categorical."""
+    labels = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
+    child = ColumnProfile(
+        name="customer",
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=True,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=5, exact=True),
+        string=StringStats(top_values=[ValueFrequency(value=label, frequency=0.2) for label in labels]),
+    )
+    parent = ColumnProfile(
+        name="customer_id",
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=False,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=5, exact=True),
+    )
+    tables_by_name = {
+        "customers": TableProfile(name="customers", row_count=5, columns=[parent]),
+        "orders": TableProfile(name="orders", row_count=100, columns=[child]),
+    }
+
+    assert not spark_engine._keep_categorical_fk_top_values(
+        "orders",
+        child,
+        discovered_keys={"customers": {"customer_id"}, "orders": set()},
+        fk_parents={("orders", "customer"): ("customers", "customer_id")},
+        tables_by_name=tables_by_name,
+        max_top_values=100,
+    )
