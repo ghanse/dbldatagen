@@ -57,7 +57,7 @@ names fail loudly. Allowed groups:
 | Group | Scope |
 |---|---|
 | `string_fidelity` | String length variance and later string work |
-| `categorical_structure` | Categorical pair dependence and wide categorical levels |
+| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -100,7 +100,7 @@ high-dimensional combinations of individually frequent literals from recreating 
 
 ### Categorical structure (`categorical_structure` flag)
 
-With the flag on, two changes apply. Both use the `max_top_values` cap for eligibility.
+With the flag on, three changes apply. The first two use the `max_top_values` cap for eligibility.
 
 - **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
   emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
@@ -127,6 +127,21 @@ With the flag on, two changes apply. Both use the `max_top_values` cap for eligi
   cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
   `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
   can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+- **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
+  patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
+  already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
+  a small FK lookup: the column must be a discovered foreign key (not a primary/unique key), its parent key's distinct
+  count must be at most `max_top_values`, both the child and parent key names (lowercased) must equal an allowlisted
+  lookup concept (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
+  `type`, `segment`, `channel`, `tier`, `department`) — whole-name match only, no token or substring matching —
+  neither name may be id/key-like (`id`, `key`, `*_id`, `*_key`), and every emitted value must be categorical-shaped
+  (letters, spaces, and basic punctuation only — no digits). Lexical shape alone cannot tell `France` from `Alice`,
+  so all-letter usernames, handles, person-name dimensions, and non-allowlisted labels stay suppressed. Exact
+  `country`→`country` / `status`→`status` FKs qualify; `user_type`, `customer_status`, `owner_country`,
+  `customer`→`customer`, `username`→`username`, `customer`→`customer_id`, short alphanumeric ids like `C1042`, and
+  UUID / numeric-string FKs stay suppressed even when k-safe. Direct identifiers, secrets, free text, and
+  PII-policy columns never publish literals here — profile-time protection clears them first. Numeric and temporal
+  key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
 
 The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 

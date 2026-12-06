@@ -10,8 +10,21 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
-from dbldatagen_profiler.engines.spark import profile_dataframe
-from dbldatagen_profiler.model import ColumnProfile, DependenceMethod, Profile, Sensitivity
+from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
+from dbldatagen_profiler.model import (
+    ColumnProfile,
+    DependenceMethod,
+    DistinctCount,
+    KeyCandidate,
+    LogicalType,
+    PrivacyPolicy,
+    Profile,
+    Relationship,
+    Sensitivity,
+    StringStats,
+    TableProfile,
+    ValueFrequency,
+)
 from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 
@@ -428,3 +441,311 @@ def test_candidates_with_too_many_unproven_partners_are_not_admitted(spark: Spar
 
     assert len(_emitted(profile_dataframe("t", capped, features=ON).tables[0].columns)) == 17
     assert _emitted(profile_dataframe("t", over, features=ON).tables[0].columns) == []
+
+
+_COUNTRIES = ("France", "Germany", "Italy", "Japan", "Spain")
+
+
+def _country_fk_tables(spark: SparkSession) -> dict[str, DataFrame]:
+    """Low-card country dimension + child FK, plus a free-text comment and a non-key categorical."""
+    return {
+        "countries": spark.createDataFrame([(country,) for country in _COUNTRIES], "country string"),
+        "employees": spark.createDataFrame(
+            [(index, _COUNTRIES[index % 5], ("owner", "cleaner")[index % 2]) for index in range(100)],
+            "employee_id long, country string, role string",
+        ),
+        "reviews": spark.createDataFrame(
+            [(index, ("great", "ok", "bad", "meh", "wow")[index % 5]) for index in range(100)],
+            "review_id long, comment string",
+        ),
+    }
+
+
+def test_flag_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    off = profile_tables(tables, privacy=privacy)
+    on = profile_tables(tables, privacy=privacy, features=ON)
+    by_off = {table.name: {column.name: column for column in table.columns} for table in off.tables}
+    by_on = {table.name: {column.name: column for column in table.columns} for table in on.tables}
+
+    assert any(
+        relationship.child_table == "employees" and relationship.child_columns == ["country"]
+        for relationship in off.relationships or []
+    )
+    assert by_off["employees"]["country"].string is not None
+    assert by_off["employees"]["country"].string.top_values is None
+    assert by_on["employees"]["country"].string is not None
+    assert [item.value for item in by_on["employees"]["country"].string.top_values or []] == list(_COUNTRIES)
+    assert all(item.frequency == pytest.approx(0.2) for item in by_on["employees"]["country"].string.top_values or [])
+    # Non-key categoricals already publish without the flag; the flag must not clear them.
+    assert by_off["employees"]["role"].string is not None
+    assert by_on["employees"]["role"].string is not None
+    assert [item.value for item in by_off["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
+    assert [item.value for item in by_on["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
+
+
+def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    tables["employees"] = spark.createDataFrame(
+        [
+            (index, _COUNTRIES[index % 5], f"user{index % 5}@example.com", ("great", "ok", "bad")[index % 3])
+            for index in range(100)
+        ],
+        "employee_id long, country string, email string, notes string",
+    )
+
+    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10), features=ON)
+    columns = {
+        column.name: column for column in next(table for table in profile.tables if table.name == "employees").columns
+    }
+    reviews = {
+        column.name: column for column in next(table for table in profile.tables if table.name == "reviews").columns
+    }
+
+    assert columns["country"].string is not None and columns["country"].string.top_values is not None
+    assert columns["email"].semantic is not None
+    assert columns["email"].semantic.sensitivity == Sensitivity.DIRECT_IDENTIFIER
+    assert columns["email"].string is not None and columns["email"].string.top_values is None
+    assert columns["notes"].semantic is not None
+    assert columns["notes"].semantic.sensitivity == Sensitivity.FREE_TEXT
+    assert columns["notes"].string is not None and columns["notes"].string.top_values is None
+    assert reviews["comment"].semantic is not None
+    assert reviews["comment"].semantic.sensitivity == Sensitivity.FREE_TEXT
+    assert reviews["comment"].string is not None and reviews["comment"].string.top_values is None
+
+
+def test_flag_off_key_fk_top_values_match_unflagged_profiles(spark: SparkSession) -> None:
+    tables = _country_fk_tables(spark)
+    privacy = PrivacyPolicy(min_value_count=10)
+
+    baseline = _json(profile_tables(tables, privacy=privacy))
+    assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
+    assert _json(profile_tables(tables, privacy=privacy, features=OTHERS)) == baseline
+    assert _json(profile_tables(tables, privacy=privacy, features=ON)) != baseline
+
+
+def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:
+    """Id-named, short alphanumeric, UUID, and numeric-string FKs stay suppressed when k-safe."""
+    privacy = PrivacyPolicy(min_value_count=10)
+    customer_ids = [f"CUST-{index}" for index in range(5)]
+    customer_codes = [f"C{1000 + index}" for index in range(5)]
+    region_codes = [f"00000000-0000-4000-8000-00000000000{index}" for index in range(5)]
+    widget_codes = [f"{10000000 + index}" for index in range(5)]
+    tables = {
+        "customers": spark.createDataFrame([(customer_id,) for customer_id in customer_ids], "customer_id string"),
+        "orders": spark.createDataFrame(
+            [(index, customer_ids[index % 5]) for index in range(100)],
+            "order_id long, customer_id string",
+        ),
+        # Neither side is id/key-like, but short alphanumeric values are not categorical-shaped.
+        "clients": spark.createDataFrame([(code,) for code in customer_codes], "customer_code string"),
+        "tickets": spark.createDataFrame(
+            [(index, customer_codes[index % 5]) for index in range(100)],
+            "ticket_id long, customer_code string",
+        ),
+        "regions": spark.createDataFrame([(region_code,) for region_code in region_codes], "region_code string"),
+        "shipments": spark.createDataFrame(
+            [(index, region_codes[index % 5]) for index in range(100)],
+            "shipment_id long, region_code string",
+        ),
+        "widgets": spark.createDataFrame([(widget_code,) for widget_code in widget_codes], "widget_code string"),
+        "lines": spark.createDataFrame(
+            [(index, widget_codes[index % 5]) for index in range(100)],
+            "line_id long, widget_code string",
+        ),
+    }
+
+    profile = profile_tables(tables, privacy=privacy, features=ON)
+    by_table = {table.name: {column.name: column for column in table.columns} for table in profile.tables}
+    relationships = profile.relationships or []
+
+    assert any(
+        relationship.child_table == "orders" and relationship.child_columns == ["customer_id"]
+        for relationship in relationships
+    )
+    assert any(
+        relationship.child_table == "tickets" and relationship.child_columns == ["customer_code"]
+        for relationship in relationships
+    )
+    assert any(
+        relationship.child_table == "shipments" and relationship.child_columns == ["region_code"]
+        for relationship in relationships
+    )
+    assert any(
+        relationship.child_table == "lines" and relationship.child_columns == ["widget_code"]
+        for relationship in relationships
+    )
+
+    assert by_table["orders"]["customer_id"].string is not None
+    assert by_table["orders"]["customer_id"].string.top_values is None
+    assert by_table["tickets"]["customer_code"].string is not None
+    assert by_table["tickets"]["customer_code"].string.top_values is None
+    assert by_table["shipments"]["region_code"].string is not None
+    assert by_table["shipments"]["region_code"].string.top_values is None
+    assert by_table["lines"]["widget_code"].string is not None
+    assert by_table["lines"]["widget_code"].string.top_values is None
+
+
+def test_keep_categorical_fk_requires_non_key_like_parent_name() -> None:
+    """FK child `customer` → parent `customer_id` stays suppressed even when values look categorical."""
+    labels = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
+    child = ColumnProfile(
+        name="customer",
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=True,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=5, exact=True),
+        string=StringStats(top_values=[ValueFrequency(value=label, frequency=0.2) for label in labels]),
+    )
+    parent = ColumnProfile(
+        name="customer_id",
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=False,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=5, exact=True),
+    )
+    tables_by_name = {
+        "customers": TableProfile(name="customers", row_count=5, columns=[parent]),
+        "orders": TableProfile(name="orders", row_count=100, columns=[child]),
+    }
+
+    assert not spark_engine._keep_categorical_fk_top_values(
+        "orders",
+        child,
+        discovered_keys={"customers": {"customer_id"}, "orders": set()},
+        fk_parents={("orders", "customer"): ("customers", "customer_id")},
+        tables_by_name=tables_by_name,
+        max_top_values=100,
+    )
+
+
+def _all_letter_fk_keep(child_name: str, parent_name: str, labels: Sequence[str]) -> bool:
+    """Unit helper: would `categorical_structure` keep all-letter top values for this FK pair?"""
+    child = ColumnProfile(
+        name=child_name,
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=True,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=len(labels), exact=True),
+        string=StringStats(top_values=[ValueFrequency(value=label, frequency=1 / len(labels)) for label in labels]),
+    )
+    parent = ColumnProfile(
+        name=parent_name,
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=False,
+        null_fraction=0.0,
+        distinct_count=DistinctCount(value=len(labels), exact=True),
+    )
+    return spark_engine._keep_categorical_fk_top_values(
+        "child",
+        child,
+        discovered_keys={"parent": {parent_name}, "child": set()},
+        fk_parents={("child", child_name): ("parent", parent_name)},
+        tables_by_name={
+            "parent": TableProfile(name="parent", row_count=len(labels), columns=[parent]),
+            "child": TableProfile(name="child", row_count=100, columns=[child]),
+        },
+        max_top_values=100,
+    )
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["username", "handle", "owner", "customer", "user_type", "customer_status", "owner_country"],
+)
+def test_keep_categorical_fk_suppresses_non_allowlisted_all_letter_names(column: str) -> None:
+    """All-letter labels stay suppressed when the whole FK name is outside the lookup allowlist."""
+    assert not _all_letter_fk_keep(column, column, ["Alice", "Bob", "Carol", "Dave", "Eve"])
+
+
+def test_keep_categorical_fk_allows_allowlisted_lookup_names() -> None:
+    """Whole-name allowlisted parent/child concepts still qualify when values are categorical-shaped."""
+    assert _all_letter_fk_keep("country", "country", list(_COUNTRIES))
+    assert spark_engine._categorical_lookup_name("country")
+    assert spark_engine._categorical_lookup_name("status")
+    assert spark_engine._categorical_lookup_name("Country")
+    assert not spark_engine._categorical_lookup_name("user_type")
+    assert not spark_engine._categorical_lookup_name("customer_status")
+    assert not spark_engine._categorical_lookup_name("owner_country")
+    assert not spark_engine._categorical_lookup_name("home_country")
+    assert not spark_engine._categorical_lookup_name("order_status")
+    assert not spark_engine._categorical_lookup_name("username")
+    assert not spark_engine._categorical_lookup_name("customer")
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["username", "handle", "owner", "customer", "user_type", "customer_status", "owner_country"],
+)
+def test_suppress_key_literals_clears_non_allowlisted_all_letter_fks(column: str) -> None:
+    """Discovered FKs with non-exact allowlist names stay cleared even with all-letter values."""
+    labels = ["Alice", "Bob", "Carol", "Dave", "Eve"]
+    top_values = [ValueFrequency(value=label, frequency=0.2) for label in labels]
+    parent = TableProfile(
+        name="parent",
+        row_count=5,
+        columns=[
+            ColumnProfile(
+                name=column,
+                logical_type=LogicalType.STRING,
+                source_type="string",
+                nullable=False,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=5, exact=True),
+                string=StringStats(top_values=top_values),
+            )
+        ],
+        primary_key=KeyCandidate(columns=[column], confidence=1.0),
+    )
+    child = TableProfile(
+        name="child",
+        row_count=100,
+        columns=[
+            ColumnProfile(
+                name="row_id",
+                logical_type=LogicalType.INT64,
+                source_type="long",
+                nullable=False,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=100, exact=True),
+            ),
+            ColumnProfile(
+                name=column,
+                logical_type=LogicalType.STRING,
+                source_type="string",
+                nullable=True,
+                null_fraction=0.0,
+                distinct_count=DistinctCount(value=5, exact=True),
+                string=StringStats(top_values=top_values),
+            ),
+        ],
+        primary_key=KeyCandidate(columns=["row_id"], confidence=1.0),
+    )
+    relationships = [
+        Relationship(
+            child_table="child",
+            child_columns=[column],
+            parent_table="parent",
+            parent_columns=[column],
+            coverage=1.0,
+            confidence=1.0,
+        )
+    ]
+
+    suppressed = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=True)
+    by_table = {table.name: {item.name: item for item in table.columns} for table in suppressed}
+    child_string = by_table["child"][column].string
+    parent_string = by_table["parent"][column].string
+    assert child_string is not None and child_string.top_values is None
+    assert parent_string is not None and parent_string.top_values is None
+
+    off = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=False)
+    off_string = next(item for item in off if item.name == "child").columns
+    off_child = next(item for item in off_string if item.name == column).string
+    assert off_child is not None and off_child.top_values is None
