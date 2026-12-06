@@ -10,6 +10,7 @@ from pyspark.sql import functions as F
 
 from profiler_bench.catalog.manifest import Column, ForeignKey, Manifest, Table
 from profiler_bench.fidelity import reconstruction, score_reconstruction
+from profiler_bench.fidelity.config import load_config
 from profiler_bench.fidelity.scores import DiscriminatorScore, ReconstructionScore
 
 
@@ -230,6 +231,43 @@ def test_discriminator_artifacts_hold_no_values_or_probabilities(retail_ceiling:
             "split_by",
             "split_fallback",
             "score",
+            "importances",
         }
+        assert score.importances is None
         assert all(sum(counts) == score.n_test for counts in score.histogram.values())
         assert all(isinstance(v, int) for counts in score.histogram.values() for v in counts)
+
+
+def _without_importances(score: ReconstructionScore) -> dict[str, object]:
+    data = score.model_dump(mode="json")
+    for unit in [t["discriminator"] for t in data["tables"]] + [j["discriminator"] for j in data["joins"]]:
+        if unit is not None:
+            unit.pop("importances", None)
+    return {key: value for key, value in data.items() if key not in ("config_hash", "config_version")}
+
+
+def test_permutation_importances_are_an_opt_in_diagnostic(spark: SparkSession) -> None:
+    real, manifest = _shuffled_fk(spark, shuffle=False)
+    synth = {**real, "orders": real["orders"].withColumn("amount", F.col("amount") + 50.0)}
+    config = load_config()
+    enabled_config = config.model_copy(
+        update={"discriminator": config.discriminator.model_copy(update={"importance_top": 20})}
+    )
+    disabled = score_reconstruction(real, synth, manifest, seed=0, config=config)
+    enabled = score_reconstruction(real, synth, manifest, seed=0, config=enabled_config)
+
+    assert all(d.importances is None for d in _units(disabled).values())
+    assert "importances" not in disabled.model_dump_json()
+    assert _without_importances(enabled) == _without_importances(disabled)
+
+    units = _units(enabled)
+    assert units["customers"].auc < 0.75 and units["customers"].importances is None
+    orders = units["orders"].importances
+    assert orders is not None and orders[0].feature_path == "amount" and orders[0].importance > 0.1
+    join = units["orders['customer_id'] -> customers['customer_id']"].importances
+    assert join is not None and {i.feature_path for i in join} <= {"amount", "customers:tier"}
+    for unit in units.values():
+        for item in unit.importances or []:
+            assert set(item.model_dump()) == {"feature_path", "importance"}
+    dumped = enabled.model_dump_json()
+    assert "gold" not in dumped and "basic" not in dumped

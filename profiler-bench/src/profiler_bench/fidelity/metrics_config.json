@@ -1,5 +1,5 @@
 {
-  "version": "2.11.0",
+  "version": "2.13.0",
   "sampling": {
     "max_rows": 20000,
     "discriminator_rows": 4000,
@@ -18,7 +18,9 @@
     "max_iter": 100,
     "min_samples_leaf": 50,
     "histogram_bins": 10,
-    "id_min_distinct_share": 0.95
+    "id_min_distinct_share": 0.95,
+    "importance_top": 0,
+    "importance_min_auc": 0.75
   },
   "reconstruction_weights": {
     "schema": 0.05,
