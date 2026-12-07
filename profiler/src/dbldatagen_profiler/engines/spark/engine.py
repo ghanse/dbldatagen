@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -100,8 +101,32 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
 # categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
-# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
+# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The same flag also
+# keeps already-emitted k-safe string top_values on low-cardinality categorical FK children into small lookup
+# tables (not PKs; allowlisted lookup concept names on both sides; neither side id/key-like; every emitted value
+# categorical-shaped; PII floors still clear sensitive columns). Lexical shape alone cannot tell "France" from
+# "Alice", so FK vocab stays suppressed unless the whole parent and child key names equal an allowlist entry.
 _CATEGORICAL_STRUCTURE = "categorical_structure"
+_CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
+    {
+        "country",
+        "region",
+        "state",
+        "province",
+        "currency",
+        "language",
+        "locale",
+        "status",
+        "category",
+        "type",
+        "segment",
+        "channel",
+        "tier",
+        "department",
+    }
+)
+# Category labels only: letters, spaces, and basic punctuation — no digits (so C1042 / A-17 / UUIDs fail closed).
+_CATEGORICAL_SHAPED_VALUE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z \-'.&,/]+$")
 _NUMERIC_FIDELITY = "numeric_fidelity"
 _STRING_FIDELITY = "string_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
@@ -208,7 +233,12 @@ def profile_tables(
         ]
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
-        published = _suppress_key_literals(keyed_tables, relationships)
+        published = _suppress_key_literals(
+            keyed_tables,
+            relationships,
+            keep_categorical_top_values=categorical_structure,
+            max_top_values=max_top_values,
+        )
         relationships = condition_relationships(tables, published, relationships, policy)
         if enabled(features, "identifier_statistics"):
             keys = _key_references(published, relationships)
@@ -764,12 +794,33 @@ def _verify_relationships(
     return relationships
 
 
-def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relationship]) -> list[TableProfile]:
+def _suppress_key_literals(
+    tables: list[TableProfile],
+    relationships: list[Relationship],
+    *,
+    keep_categorical_top_values: bool = False,
+    max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+) -> list[TableProfile]:
     """Removes exact literals from every discovered key and foreign-key column.
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
+
+    When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
+    `string.top_values` stay only with affirmative categorical evidence on both sides of a small
+    FK lookup: the column must be a discovered FK (not a PK/unique key), its single parent key must
+    have `distinct_count <= max_top_values`, both the child and parent key names (lowercased) must
+    equal an allowlisted lookup concept (`_CATEGORICAL_LOOKUP_CONCEPTS`) — whole-name match only,
+    no token or substring matching — neither name may be id/key-like, and every emitted value must
+    be categorical-shaped (letters, spaces, and basic punctuation only — no digits). Names outside
+    the allowlist stay suppressed — shape alone cannot tell country labels from person names.
+    Direct identifiers, secrets, free text, and PII-policy columns never reach this step with top
+    values — `_protect_column` cleared them. Numeric and temporal key literals remain suppressed
+    either way; patterns beside kept top values are still dropped.
     """
     references = _key_references(tables, relationships)
+    discovered_keys = _discovered_key_columns(tables)
+    fk_parents = _foreign_key_parents(relationships)
+    by_name = {table.name: table for table in tables}
     result = []
     for table in tables:
         columns = []
@@ -785,11 +836,90 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
             if column.string is not None:
-                patterns_kept = column.string.patterns if column.string.top_values is None else None
-                updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
+                keep_top_values = keep_categorical_top_values and _keep_categorical_fk_top_values(
+                    table.name,
+                    column,
+                    discovered_keys=discovered_keys,
+                    fk_parents=fk_parents,
+                    tables_by_name=by_name,
+                    max_top_values=max_top_values,
+                )
+                if keep_top_values:
+                    updates["string"] = column.string.model_copy(update={"patterns": None})
+                else:
+                    patterns_kept = column.string.patterns if column.string.top_values is None else None
+                    updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
+
+
+def _discovered_key_columns(tables: list[TableProfile]) -> dict[str, set[str]]:
+    """Returns each table's primary-key and unique-key column names."""
+    keys: dict[str, set[str]] = {table.name: set() for table in tables}
+    for table in tables:
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
+            keys[table.name].update(key.columns)
+    return keys
+
+
+def _foreign_key_parents(relationships: list[Relationship]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Maps each single-column FK child `(table, column)` to its `(parent_table, parent_column)`."""
+    parents: dict[tuple[str, str], tuple[str, str]] = {}
+    for relationship in relationships:
+        if len(relationship.child_columns) != 1 or len(relationship.parent_columns) != 1:
+            continue
+        parents[(relationship.child_table, relationship.child_columns[0])] = (
+            relationship.parent_table,
+            relationship.parent_columns[0],
+        )
+    return parents
+
+
+def _categorical_shaped_value(value: str) -> bool:
+    """True when a string is a category label: letters, spaces, and basic punctuation only (no digits)."""
+    text = value.strip()
+    return bool(text) and _CATEGORICAL_SHAPED_VALUE.fullmatch(text) is not None
+
+
+def _categorical_lookup_name(name: str) -> bool:
+    """True when the whole column name (lowercased) equals an allowlisted lookup concept."""
+    return name.casefold() in _CATEGORICAL_LOOKUP_CONCEPTS
+
+
+def _keep_categorical_fk_top_values(
+    table_name: str,
+    column: ColumnProfile,
+    *,
+    discovered_keys: Mapping[str, set[str]],
+    fk_parents: Mapping[tuple[str, str], tuple[str, str]],
+    tables_by_name: Mapping[str, TableProfile],
+    max_top_values: int,
+) -> bool:
+    """True when `categorical_structure` may retain this FK child's already-emitted string top values."""
+    top_values = None if column.string is None else column.string.top_values
+    parent = fk_parents.get((table_name, column.name))
+    if top_values is None or column.name in discovered_keys.get(table_name, ()) or parent is None:
+        return False
+    parent_table, parent_column_name = parent
+    # Affirmative gate: whole parent and child names must equal an allowlisted concept. Shape alone is not enough.
+    if not _categorical_lookup_name(parent_column_name) or not _categorical_lookup_name(column.name):
+        return False
+    if _key_like_name(column.name) or _key_like_name(parent_column_name):
+        return False
+    parent_profile = tables_by_name.get(parent_table)
+    parent_column = (
+        None
+        if parent_profile is None
+        else next((item for item in parent_profile.columns if item.name == parent_column_name), None)
+    )
+    if (
+        parent_column is None
+        or parent_column.distinct_count is None
+        or parent_column.distinct_count.value > max_top_values
+    ):
+        return False
+    return all(_categorical_shaped_value(item.value) for item in top_values)
 
 
 def _key_references(tables: list[TableProfile], relationships: list[Relationship]) -> dict[str, set[str]]:
