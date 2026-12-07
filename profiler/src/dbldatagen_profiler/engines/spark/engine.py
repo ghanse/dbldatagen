@@ -128,6 +128,7 @@ _CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
 # Category labels only: letters, spaces, and basic punctuation — no digits (so C1042 / A-17 / UUIDs fail closed).
 _CATEGORICAL_SHAPED_VALUE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z \-'.&,/]+$")
 _NUMERIC_FIDELITY = "numeric_fidelity"
+_STRING_FIDELITY = "string_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
 # wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
 _DOUBLE_EXACT_DIGITS = 15
@@ -226,6 +227,7 @@ def profile_tables(
                 max_top_values=max_top_values,
                 categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
+                string_fidelity=enabled(features, _STRING_FIDELITY),
             )
             for name, frame in tables.items()
         ]
@@ -330,6 +332,7 @@ def _profile_table(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -378,6 +381,7 @@ def _profile_table(
                         field.dataType,
                         index,
                         _exact_quantile_support(field.dataType, support[index], numeric_fidelity),
+                        string_stddev=string_fidelity,
                     ),
                 )
                 for index, field in enumerate(fields)
@@ -410,6 +414,7 @@ def _profile_table(
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
+            string_fidelity=string_fidelity,
         )
         for index, field in enumerate(df.schema.fields)
     ]
@@ -431,6 +436,7 @@ def _profile_table(
         pii_policy,
         [(path, expr) for path, expr, _ in targets],
         count_shapes(df, [(expr, levels) for _, expr, levels in targets], privacy.min_value_count),
+        split_runs=string_fidelity,
     )
     quasi = [
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
@@ -1260,6 +1266,7 @@ def _with_string_patterns(
     pii_policy: PiiPolicy | None,
     targets: list[tuple[tuple[str, ...], Column]],
     shape_counts: Mapping[str, Any],
+    split_runs: bool = False,
 ) -> list[ColumnProfile]:
     """Adds privacy-safe `string.patterns` to the string columns in `targets` from their shape-key counts.
 
@@ -1270,14 +1277,15 @@ def _with_string_patterns(
     literal-free. Semantics and PII policy rules are keyed by dotted path, which is ambiguous when a field name
     contains a dot, so such columns are literal-free too. Columns known to be sensitive or covered by a PII policy rule
     get no short-code patterns below `patterns.MIN_LANGUAGE`, and columns covered by a PII policy rule get no literal
-    email domains. Free-text columns are not in `targets`.
+    email domains. Free-text columns are not in `targets`. With `split_runs` (feature `string_fidelity`) a shape may
+    split once by a run length most of its rows share (see `patterns._split_runs`).
     """
     k = privacy.min_value_count
     found: dict[tuple[str, ...], list[Pattern]] = {}
     for index, (path, _) in enumerate(targets):
         column = patterns.column_at(columns, path)
         excluded = patterns.top_value_counts(column, row_count)
-        shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded)
+        shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded, split_runs=split_runs)
         dotted = ".".join(path)
         semantic = (semantics or {}).get(dotted)
         protected = _literal_free(f"{table}.{dotted}", semantic, pii_policy)
@@ -1489,7 +1497,12 @@ def _approx_top_k(column: Column, prefix: str, items: int) -> Column:
 
 
 def _order_sensitive_expressions(
-    column: Column, data_type: T.DataType, index: int, exact_quantile_support: int | None = None
+    column: Column,
+    data_type: T.DataType,
+    index: int,
+    exact_quantile_support: int | None = None,
+    *,
+    string_stddev: bool = False,
 ) -> tuple[list[Column], list[Column]]:
     """Returns a column's order-sensitive aggregates and the orderable inputs they are computed from.
 
@@ -1511,7 +1524,8 @@ def _order_sensitive_expressions(
         ]
     if isinstance(data_type, _string_types()):
         length = F.length(column)
-        return [length], [F.avg(length).alias(f"{prefix}_length_mean")]
+        stddev = [F.stddev_samp(length).alias(f"{prefix}_length_stddev")] if string_stddev else []
+        return [length], [F.avg(length).alias(f"{prefix}_length_mean"), *stddev]
     if isinstance(data_type, _temporal_types()):
         key = _temporal_quantile_key(column, data_type)
         return [key], [F.percentile_approx(key, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles")]
@@ -1584,6 +1598,7 @@ def _column_from_aggregate(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -1604,7 +1619,9 @@ def _column_from_aggregate(
         attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy, quantile_width)
     elif isinstance(field.dataType, _string_types()):
         attributes["string"] = StringStats(
-            length=_length_stats(values, prefix, include_stddev=False),
+            length=_length_stats(
+                values, prefix, include_stddev=string_fidelity and non_null >= privacy.min_value_count
+            ),
             top_values=_top_values(values, prefix, non_null),
         )
     elif isinstance(field.dataType, _temporal_types()):
@@ -1624,6 +1641,7 @@ def _column_from_aggregate(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     return ColumnProfile(**attributes)
 
@@ -1637,6 +1655,7 @@ def _profile_children(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
@@ -1654,6 +1673,7 @@ def _profile_children(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
@@ -1666,6 +1686,7 @@ def _profile_children(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -1682,6 +1703,7 @@ def _profile_children(
         max_top_values,
         categorical_structure,
         numeric_fidelity,
+        string_fidelity,
     )
 
 
@@ -1694,6 +1716,7 @@ def _profile_nested_fields(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
@@ -1739,6 +1762,7 @@ def _profile_nested_fields(
                         field.dataType,
                         index,
                         _exact_quantile_support(field.dataType, values[f"c{index}_non_null"], numeric_fidelity),
+                        string_stddev=string_fidelity,
                     ),
                 )
                 for index, (field, column) in enumerate(children)
@@ -1760,6 +1784,7 @@ def _profile_nested_fields(
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
+            string_fidelity=string_fidelity,
         )
         for index, (field, column) in enumerate(children)
     ]

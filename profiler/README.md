@@ -56,7 +56,7 @@ names fail loudly. Allowed groups:
 
 | Group | Scope |
 |---|---|
-| `string_fidelity` | String length variance and later string work |
+| `string_fidelity` | String length spread; string patterns split by a shared run length |
 | `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
@@ -73,7 +73,15 @@ behaviour kept) or the group is discarded (code deleted).
 have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
 values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
-extra Spark job per table with an eligible column. The other groups are empty plumbing and do not change profiles.
+extra Spark job per table with an eligible column.
+
+`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, with at least
+`privacy.min_value_count` non-null values, and lets each string
+shape split once into two patterns by a run length that most of its rows share, such as house numbers that are mostly
+four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one `\d{1,4}[ ][A-Z][a-z]{3,5}`.
+Both parts need at least `privacy.min_value_count` rows, and each must pass the same language and short-code rules as any
+other pattern, so splits add no literals and no smaller languages than those rules allow. It adds no Spark job.
+The other groups are empty plumbing and do not change profiles.
 
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
