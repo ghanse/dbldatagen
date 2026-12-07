@@ -56,8 +56,8 @@ names fail loudly. Allowed groups:
 
 | Group | Scope |
 |---|---|
-| `string_fidelity` | String length variance and later string work |
-| `categorical_structure` | Categorical pair dependence and wide categorical levels |
+| `string_fidelity` | String length spread; string patterns split by a shared run length |
+| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -73,7 +73,15 @@ behaviour kept) or the group is discarded (code deleted).
 have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
 values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
-extra Spark job per table with an eligible column. The other groups are empty plumbing and do not change profiles.
+extra Spark job per table with an eligible column.
+
+`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, with at least
+`privacy.min_value_count` non-null values, and lets each string
+shape split once into two patterns by a run length that most of its rows share, such as house numbers that are mostly
+four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one `\d{1,4}[ ][A-Z][a-z]{3,5}`.
+Both parts need at least `privacy.min_value_count` rows, and each must pass the same language and short-code rules as any
+other pattern, so splits add no literals and no smaller languages than those rules allow. It adds no Spark job.
+The other groups are empty plumbing and do not change profiles.
 
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
@@ -100,7 +108,7 @@ high-dimensional combinations of individually frequent literals from recreating 
 
 ### Categorical structure (`categorical_structure` flag)
 
-With the flag on, two changes apply. Both use the `max_top_values` cap for eligibility.
+With the flag on, three changes apply. The first two use the `max_top_values` cap for eligibility.
 
 - **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
   emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
@@ -127,6 +135,21 @@ With the flag on, two changes apply. Both use the `max_top_values` cap for eligi
   cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
   `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
   can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+- **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
+  patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
+  already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
+  a small FK lookup: the column must be a discovered foreign key (not a primary/unique key), its parent key's distinct
+  count must be at most `max_top_values`, both the child and parent key names (lowercased) must equal an allowlisted
+  lookup concept (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
+  `type`, `segment`, `channel`, `tier`, `department`) — whole-name match only, no token or substring matching —
+  neither name may be id/key-like (`id`, `key`, `*_id`, `*_key`), and every emitted value must be categorical-shaped
+  (letters, spaces, and basic punctuation only — no digits). Lexical shape alone cannot tell `France` from `Alice`,
+  so all-letter usernames, handles, person-name dimensions, and non-allowlisted labels stay suppressed. Exact
+  `country`→`country` / `status`→`status` FKs qualify; `user_type`, `customer_status`, `owner_country`,
+  `customer`→`customer`, `username`→`username`, `customer`→`customer_id`, short alphanumeric ids like `C1042`, and
+  UUID / numeric-string FKs stay suppressed even when k-safe. Direct identifiers, secrets, free text, and
+  PII-policy columns never publish literals here — profile-time protection clears them first. Numeric and temporal
+  key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
 
 The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 

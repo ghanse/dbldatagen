@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -101,10 +102,35 @@ _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
 # categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
-# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget.
+# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The same flag also
+# keeps already-emitted k-safe string top_values on low-cardinality categorical FK children into small lookup
+# tables (not PKs; allowlisted lookup concept names on both sides; neither side id/key-like; every emitted value
+# categorical-shaped; PII floors still clear sensitive columns). Lexical shape alone cannot tell "France" from
+# "Alice", so FK vocab stays suppressed unless the whole parent and child key names equal an allowlist entry.
 _CATEGORICAL_STRUCTURE = "categorical_structure"
+_CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
+    {
+        "country",
+        "region",
+        "state",
+        "province",
+        "currency",
+        "language",
+        "locale",
+        "status",
+        "category",
+        "type",
+        "segment",
+        "channel",
+        "tier",
+        "department",
+    }
+)
+# Category labels only: letters, spaces, and basic punctuation — no digits (so C1042 / A-17 / UUIDs fail closed).
+_CATEGORICAL_SHAPED_VALUE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z \-'.&,/]+$")
 _NUMERIC_FIDELITY = "numeric_fidelity"
 _TEMPORAL_STRUCTURE = "temporal_structure"
+_STRING_FIDELITY = "string_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
 # wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
 _DOUBLE_EXACT_DIGITS = 15
@@ -187,6 +213,7 @@ def profile_tables(
     features = normalize_features(features)
     categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
     numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
+    string_fidelity = enabled(features, _STRING_FIDELITY)
     temporal_structure = enabled(features, _TEMPORAL_STRUCTURE)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
@@ -206,13 +233,19 @@ def profile_tables(
                 max_top_values=max_top_values,
                 categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
+                string_fidelity=string_fidelity,
                 temporal_structure=temporal_structure,
             )
             for name, frame in tables.items()
         ]
         keyed_tables = _discover_keys(tables, profiled_tables)
         relationships = _discover_relationships(tables, keyed_tables, policy)
-        published = _suppress_key_literals(keyed_tables, relationships)
+        published = _suppress_key_literals(
+            keyed_tables,
+            relationships,
+            keep_categorical_top_values=categorical_structure,
+            max_top_values=max_top_values,
+        )
         relationships = condition_relationships(tables, published, relationships, policy)
         if enabled(features, "identifier_statistics"):
             keys = _key_references(published, relationships)
@@ -306,6 +339,7 @@ def _profile_table(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
     temporal_structure: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
@@ -355,6 +389,7 @@ def _profile_table(
                         field.dataType,
                         index,
                         _exact_quantile_support(field.dataType, support[index], numeric_fidelity),
+                        string_stddev=string_fidelity,
                     ),
                 )
                 for index, field in enumerate(fields)
@@ -387,6 +422,7 @@ def _profile_table(
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
+            string_fidelity=string_fidelity,
         )
         for index, field in enumerate(df.schema.fields)
     ]
@@ -408,6 +444,7 @@ def _profile_table(
         pii_policy,
         [(path, expr) for path, expr, _ in targets],
         count_shapes(df, [(expr, levels) for _, expr, levels in targets], privacy.min_value_count),
+        split_runs=string_fidelity,
     )
     quasi = [
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
@@ -829,12 +866,33 @@ def _verify_relationships(
     return relationships
 
 
-def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relationship]) -> list[TableProfile]:
+def _suppress_key_literals(
+    tables: list[TableProfile],
+    relationships: list[Relationship],
+    *,
+    keep_categorical_top_values: bool = False,
+    max_top_values: int = DEFAULT_MAX_TOP_VALUES,
+) -> list[TableProfile]:
     """Removes exact literals from every discovered key and foreign-key column.
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
+
+    When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
+    `string.top_values` stay only with affirmative categorical evidence on both sides of a small
+    FK lookup: the column must be a discovered FK (not a PK/unique key), its single parent key must
+    have `distinct_count <= max_top_values`, both the child and parent key names (lowercased) must
+    equal an allowlisted lookup concept (`_CATEGORICAL_LOOKUP_CONCEPTS`) — whole-name match only,
+    no token or substring matching — neither name may be id/key-like, and every emitted value must
+    be categorical-shaped (letters, spaces, and basic punctuation only — no digits). Names outside
+    the allowlist stay suppressed — shape alone cannot tell country labels from person names.
+    Direct identifiers, secrets, free text, and PII-policy columns never reach this step with top
+    values — `_protect_column` cleared them. Numeric and temporal key literals remain suppressed
+    either way; patterns beside kept top values are still dropped.
     """
     references = _key_references(tables, relationships)
+    discovered_keys = _discovered_key_columns(tables)
+    fk_parents = _foreign_key_parents(relationships)
+    by_name = {table.name: table for table in tables}
     result = []
     for table in tables:
         columns = []
@@ -850,11 +908,90 @@ def _suppress_key_literals(tables: list[TableProfile], relationships: list[Relat
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
             if column.string is not None:
-                patterns_kept = column.string.patterns if column.string.top_values is None else None
-                updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
+                keep_top_values = keep_categorical_top_values and _keep_categorical_fk_top_values(
+                    table.name,
+                    column,
+                    discovered_keys=discovered_keys,
+                    fk_parents=fk_parents,
+                    tables_by_name=by_name,
+                    max_top_values=max_top_values,
+                )
+                if keep_top_values:
+                    updates["string"] = column.string.model_copy(update={"patterns": None})
+                else:
+                    patterns_kept = column.string.patterns if column.string.top_values is None else None
+                    updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
             columns.append(column.model_copy(update=updates) if updates else column)
         result.append(table.model_copy(update={"columns": columns}))
     return result
+
+
+def _discovered_key_columns(tables: list[TableProfile]) -> dict[str, set[str]]:
+    """Returns each table's primary-key and unique-key column names."""
+    keys: dict[str, set[str]] = {table.name: set() for table in tables}
+    for table in tables:
+        for key in ([table.primary_key] if table.primary_key else []) + (table.unique_keys or []):
+            keys[table.name].update(key.columns)
+    return keys
+
+
+def _foreign_key_parents(relationships: list[Relationship]) -> dict[tuple[str, str], tuple[str, str]]:
+    """Maps each single-column FK child `(table, column)` to its `(parent_table, parent_column)`."""
+    parents: dict[tuple[str, str], tuple[str, str]] = {}
+    for relationship in relationships:
+        if len(relationship.child_columns) != 1 or len(relationship.parent_columns) != 1:
+            continue
+        parents[(relationship.child_table, relationship.child_columns[0])] = (
+            relationship.parent_table,
+            relationship.parent_columns[0],
+        )
+    return parents
+
+
+def _categorical_shaped_value(value: str) -> bool:
+    """True when a string is a category label: letters, spaces, and basic punctuation only (no digits)."""
+    text = value.strip()
+    return bool(text) and _CATEGORICAL_SHAPED_VALUE.fullmatch(text) is not None
+
+
+def _categorical_lookup_name(name: str) -> bool:
+    """True when the whole column name (lowercased) equals an allowlisted lookup concept."""
+    return name.casefold() in _CATEGORICAL_LOOKUP_CONCEPTS
+
+
+def _keep_categorical_fk_top_values(
+    table_name: str,
+    column: ColumnProfile,
+    *,
+    discovered_keys: Mapping[str, set[str]],
+    fk_parents: Mapping[tuple[str, str], tuple[str, str]],
+    tables_by_name: Mapping[str, TableProfile],
+    max_top_values: int,
+) -> bool:
+    """True when `categorical_structure` may retain this FK child's already-emitted string top values."""
+    top_values = None if column.string is None else column.string.top_values
+    parent = fk_parents.get((table_name, column.name))
+    if top_values is None or column.name in discovered_keys.get(table_name, ()) or parent is None:
+        return False
+    parent_table, parent_column_name = parent
+    # Affirmative gate: whole parent and child names must equal an allowlisted concept. Shape alone is not enough.
+    if not _categorical_lookup_name(parent_column_name) or not _categorical_lookup_name(column.name):
+        return False
+    if _key_like_name(column.name) or _key_like_name(parent_column_name):
+        return False
+    parent_profile = tables_by_name.get(parent_table)
+    parent_column = (
+        None
+        if parent_profile is None
+        else next((item for item in parent_profile.columns if item.name == parent_column_name), None)
+    )
+    if (
+        parent_column is None
+        or parent_column.distinct_count is None
+        or parent_column.distinct_count.value > max_top_values
+    ):
+        return False
+    return all(_categorical_shaped_value(item.value) for item in top_values)
 
 
 def _key_references(tables: list[TableProfile], relationships: list[Relationship]) -> dict[str, set[str]]:
@@ -1201,6 +1338,7 @@ def _with_string_patterns(
     pii_policy: PiiPolicy | None,
     targets: list[tuple[tuple[str, ...], Column]],
     shape_counts: Mapping[str, Any],
+    split_runs: bool = False,
 ) -> list[ColumnProfile]:
     """Adds privacy-safe `string.patterns` to the string columns in `targets` from their shape-key counts.
 
@@ -1211,14 +1349,15 @@ def _with_string_patterns(
     literal-free. Semantics and PII policy rules are keyed by dotted path, which is ambiguous when a field name
     contains a dot, so such columns are literal-free too. Columns known to be sensitive or covered by a PII policy rule
     get no short-code patterns below `patterns.MIN_LANGUAGE`, and columns covered by a PII policy rule get no literal
-    email domains. Free-text columns are not in `targets`.
+    email domains. Free-text columns are not in `targets`. With `split_runs` (feature `string_fidelity`) a shape may
+    split once by a run length most of its rows share (see `patterns._split_runs`).
     """
     k = privacy.min_value_count
     found: dict[tuple[str, ...], list[Pattern]] = {}
     for index, (path, _) in enumerate(targets):
         column = patterns.column_at(columns, path)
         excluded = patterns.top_value_counts(column, row_count)
-        shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded)
+        shapes = patterns.shapes_from_counts(shape_counts, index, k, excluded, split_runs=split_runs)
         dotted = ".".join(path)
         semantic = (semantics or {}).get(dotted)
         protected = _literal_free(f"{table}.{dotted}", semantic, pii_policy)
@@ -1430,7 +1569,12 @@ def _approx_top_k(column: Column, prefix: str, items: int) -> Column:
 
 
 def _order_sensitive_expressions(
-    column: Column, data_type: T.DataType, index: int, exact_quantile_support: int | None = None
+    column: Column,
+    data_type: T.DataType,
+    index: int,
+    exact_quantile_support: int | None = None,
+    *,
+    string_stddev: bool = False,
 ) -> tuple[list[Column], list[Column]]:
     """Returns a column's order-sensitive aggregates and the orderable inputs they are computed from.
 
@@ -1452,7 +1596,8 @@ def _order_sensitive_expressions(
         ]
     if isinstance(data_type, _string_types()):
         length = F.length(column)
-        return [length], [F.avg(length).alias(f"{prefix}_length_mean")]
+        stddev = [F.stddev_samp(length).alias(f"{prefix}_length_stddev")] if string_stddev else []
+        return [length], [F.avg(length).alias(f"{prefix}_length_mean"), *stddev]
     if isinstance(data_type, _temporal_types()):
         key = _temporal_quantile_key(column, data_type)
         return [key], [F.percentile_approx(key, list(_QUANTILE_GRID), _QUANTILE_ACCURACY).alias(f"{prefix}_quantiles")]
@@ -1525,6 +1670,7 @@ def _column_from_aggregate(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -1545,7 +1691,9 @@ def _column_from_aggregate(
         attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy, quantile_width)
     elif isinstance(field.dataType, _string_types()):
         attributes["string"] = StringStats(
-            length=_length_stats(values, prefix, include_stddev=False),
+            length=_length_stats(
+                values, prefix, include_stddev=string_fidelity and non_null >= privacy.min_value_count
+            ),
             top_values=_top_values(values, prefix, non_null),
         )
     elif isinstance(field.dataType, _temporal_types()):
@@ -1565,6 +1713,7 @@ def _column_from_aggregate(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     return ColumnProfile(**attributes)
 
@@ -1578,6 +1727,7 @@ def _profile_children(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
@@ -1595,6 +1745,7 @@ def _profile_children(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
@@ -1607,6 +1758,7 @@ def _profile_children(
             max_top_values,
             categorical_structure,
             numeric_fidelity,
+            string_fidelity,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -1623,6 +1775,7 @@ def _profile_children(
         max_top_values,
         categorical_structure,
         numeric_fidelity,
+        string_fidelity,
     )
 
 
@@ -1635,6 +1788,7 @@ def _profile_nested_fields(
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
+    string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
@@ -1680,6 +1834,7 @@ def _profile_nested_fields(
                         field.dataType,
                         index,
                         _exact_quantile_support(field.dataType, values[f"c{index}_non_null"], numeric_fidelity),
+                        string_stddev=string_fidelity,
                     ),
                 )
                 for index, (field, column) in enumerate(children)
@@ -1701,6 +1856,7 @@ def _profile_nested_fields(
             max_top_values=max_top_values,
             categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
+            string_fidelity=string_fidelity,
         )
         for index, (field, column) in enumerate(children)
     ]

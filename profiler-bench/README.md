@@ -482,6 +482,16 @@ Integer and decimal draws stay exact and never pass through float: decimal quant
 a local `Decimal` context with `precision + scale + 17` digits and quantized to the column's scale, and spans wider than
 2^53 units pick their unit with exact integer arithmetic, so `decimal(38, s)` columns keep all 38 digits.
 When only min/max/mean/stddev are available, numeric draws use a truncated normal (inverse-CDF within the observed bounds) rather than clipping, so exact profiled extrema are not piled as point masses.
+String columns with published `patterns` draw every non-top value from the pattern mixture: pattern `i` has weight
+`coverage_i / (1 - top-value share)`, and the share no pattern covers is a residual (`string.pattern_residual`) drawn
+at the length the overall length moments leave for it, from the largest pattern's character-class runs with literals
+dropped and run lengths free (`[A-Z][a-z]{5,7}` gives `[A-Z][a-z]+`), else from the patterns' character classes. Target lengths come from the
+published length distribution (a rounded normal with a mean and stddev, else the maximum-entropy distribution on
+`[min, max]` with the mean), restricted to each pattern's feasible width; the sampler keeps the first of up to 32
+pattern draws with the target length. A published distinct count and unique keys are met by re-drawing from the mixture,
+never by `_<index>` or `synthetic_<n>` values: when random re-draws stall, the sampler enumerates the pattern
+values in a fixed order, and when the pattern language is too small it keeps the value and reports `unique_keys` /
+`primary_key` or `distinct_count` as `unmet`. Columns without patterns are sampled as before.
 Pearson and Spearman dependencies use a Gaussian copula with a nearest-positive-semidefinite correlation matrix.
 Cramér's V is approximated by replacing the requested share of sampled right-hand categories through a deterministic
 left-to-right category mapping; the requested coefficient controls the mixture strength but is not guaranteed to equal

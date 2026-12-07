@@ -95,6 +95,8 @@ class Shape:
         count: Rows with this shape.
         flags: Character classes seen in the shape's rows, used to size the coarse alphanumeric class.
         domain: Literal email domain after the shape's runs (which then describe only the local part), or empty.
+        variant: Which part of a run-length split of its token sequence the shape is (see `_split_runs`); shapes of
+            different variants never merge.
     """
 
     level: int
@@ -104,6 +106,7 @@ class Shape:
     count: int
     flags: frozenset[str] = frozenset()
     domain: str = ""
+    variant: int = 0
 
     def without_domain(self) -> Shape:
         """Returns the fine shape of the whole value, with `@` and the domain as runs."""
@@ -220,7 +223,12 @@ def collect_shape_counts(df: DataFrame, targets: Sequence[tuple[Column, Sequence
 
 
 def shapes_from_counts(
-    values: Mapping[str, object], index: int, k: int, excluded: Sequence[tuple[str, int]] = ()
+    values: Mapping[str, object],
+    index: int,
+    k: int,
+    excluded: Sequence[tuple[str, int]] = (),
+    *,
+    split_runs: bool = False,
 ) -> list[Shape]:
     """Returns the shapes of one expression from its shape-key counts, without the `excluded` value counts.
 
@@ -235,6 +243,7 @@ def shapes_from_counts(
         index: Expression index used in the aggregate aliases.
         k: Fewest rows a shape must cover.
         excluded: Values and their exact counts to leave out, such as the column's emitted top values.
+        split_runs: Whether each token sequence may split once by run length (see `_split_runs`).
 
     Returns:
         At most `4 * MAX_PATTERNS` shapes per level with at least `k` rows, by count and then tokens, then the
@@ -247,7 +256,9 @@ def shapes_from_counts(
         fine = _without_rare_short_codes(fine, counts[SHORT], k)
         domains = _domain_shapes(fine, counts[COARSE], counts[DOMAIN] or {}, k)
         counts[FINE] = fine
-    return [shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k)] + domains
+    return [
+        shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k, split_runs=split_runs)
+    ] + domains
 
 
 def _domain_shapes(
@@ -488,35 +499,58 @@ def _exact_counts(items: object, keyed: object) -> dict[str, int] | None:
     return counts if sum(counts.values()) == keyed else None
 
 
-def _merge_keys(level: int, counts: Mapping[str, int], k: int) -> list[Shape]:
+def _merge_keys(level: int, counts: Mapping[str, int], k: int, *, split_runs: bool = False) -> list[Shape]:
     """Merges shape-key counts into shapes with the shortest and longest run at each position."""
-    merged: dict[str, tuple[int, list[int], list[int], set[int]]] = {}
+    grouped: dict[str, list[tuple[list[int], int, set[int]]]] = {}
     for key, count in counts.items():
         if count <= 0:
             continue
         lengths_text, flags, tokens = key.split(";", 2)
         lengths = [int(length) for length in lengths_text.split(",")] if lengths_text else []
         seen = {position for position, bit in enumerate(flags) if bit == "1"}
-        if tokens in merged:
-            total, low, high, flagged = merged[tokens]
-            low = [min(a, b) for a, b in zip(low, lengths, strict=True)]
-            high = [max(a, b) for a, b in zip(high, lengths, strict=True)]
-            merged[tokens] = (total + count, low, high, flagged | seen)
-        else:
-            merged[tokens] = (count, lengths, lengths, seen)
+        grouped.setdefault(tokens, []).append((lengths, count, seen))
     shapes = [
         Shape(
             level=level,
             tokens=tokens,
-            low=tuple(low),
-            high=tuple(high),
-            count=total,
-            flags=frozenset(_FLAGS[position] for position in flagged),
+            low=tuple(min(lengths[i] for lengths, _, _ in part) for i in range(len(part[0][0]))),
+            high=tuple(max(lengths[i] for lengths, _, _ in part) for i in range(len(part[0][0]))),
+            count=sum(count for _, count, _ in part),
+            flags=frozenset(_FLAGS[position] for _, _, seen in part for position in seen),
+            variant=variant,
         )
-        for tokens, (total, low, high, flagged) in merged.items()
-        if total >= k
+        for tokens, entries in grouped.items()
+        for variant, part in enumerate(_split_runs(entries, k) if split_runs else [entries])
+        if sum(count for _, count, _ in part) >= k
     ]
     return sorted(shapes, key=lambda shape: (-shape.count, shape.tokens))[: 4 * MAX_PATTERNS]
+
+
+def _split_runs(entries: list[tuple[list[int], int, set[int]]], k: int) -> list[list[tuple[list[int], int, set[int]]]]:
+    """Splits the keys of one token sequence by the run length most of its rows share at one position.
+
+    The position is the one whose most common run length covers the most rows, provided that length covers more than
+    half of the rows and both parts keep at least `k` rows; otherwise the keys stay together. Each part is a shape of
+    its own: `patterns_for` checks its row count and language like any other shape's.
+    """
+    total = sum(count for _, count, _ in entries)
+    best: tuple[int, int, int] | None = None
+    for position in range(len(entries[0][0])):
+        shares: dict[int, int] = {}
+        for lengths, count, _ in entries:
+            shares[lengths[position]] = shares.get(lengths[position], 0) + count
+        if len(shares) < 2:
+            continue
+        length, share = max(shares.items(), key=lambda item: (item[1], -item[0]))
+        if 2 * share > total and total - share >= k and share >= k and (best is None or share > best[2]):
+            best = (position, length, share)
+    if best is None:
+        return [entries]
+    position, length = best[0], best[1]
+    return [
+        [entry for entry in entries if entry[0][position] == length],
+        [entry for entry in entries if entry[0][position] != length],
+    ]
 
 
 def patterns_for(
@@ -580,7 +614,7 @@ def _merge_atoms(
         atoms = _atoms(shape, literal_free=literal_free)
         if atoms is None:
             continue
-        key = tuple(a for a, _, _, _ in atoms)
+        key = (str(shape.variant), *(a for a, _, _, _ in atoms))
         if key in merged:
             count, previous = merged[key]
             atoms = [
@@ -595,7 +629,7 @@ def _merge_atoms(
 
 def _atom_key(shape: Shape, *, literal_free: bool) -> tuple[str, ...] | None:
     atoms = _atoms(shape, literal_free=literal_free)
-    return None if atoms is None else tuple(a for a, _, _, _ in atoms)
+    return None if atoms is None else (str(shape.variant), *(a for a, _, _, _ in atoms))
 
 
 def with_patterns(columns: Sequence[ColumnProfile], found: dict[tuple[str, ...], list[Pattern]]) -> list[ColumnProfile]:
