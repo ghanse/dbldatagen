@@ -92,3 +92,15 @@ def test_string_fidelity_off_keeps_the_profile(spark: SparkSession) -> None:
     assert column.string.length.stddev is None
     assert [p.regex for p in column.string.patterns or []] == [r"\d{2,4}[ ][A-Z][a-z]{6}[ ][A-Z][a-z]"]
     assert _strip(profile_dataframe("t", df, privacy=POLICY, features=[])) == _strip(baseline)
+
+
+@pytest.mark.spark
+@pytest.mark.parametrize(("rows", "published"), [(9, False), (10, True)])
+def test_string_length_stddev_needs_k_non_null_values(spark: SparkSession, rows: int, published: bool) -> None:
+    values = [(f"{'x' * (3 + i % 4)}",) for i in range(rows)] + [(None,)] * 20
+    df = spark.createDataFrame(values, "code string")
+
+    (column,) = profile_dataframe("t", df, privacy=POLICY, features=FEATURES).tables[0].columns
+
+    assert column.string is not None and column.string.length is not None
+    assert (column.string.length.stddev is not None) is published

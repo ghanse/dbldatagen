@@ -1619,7 +1619,9 @@ def _column_from_aggregate(
         attributes["numeric"] = _numeric_stats(field.dataType, values, prefix, privacy, quantile_width)
     elif isinstance(field.dataType, _string_types()):
         attributes["string"] = StringStats(
-            length=_length_stats(values, prefix, include_stddev=string_fidelity),
+            length=_length_stats(
+                values, prefix, include_stddev=string_fidelity and non_null >= privacy.min_value_count
+            ),
             top_values=_top_values(values, prefix, non_null),
         )
     elif isinstance(field.dataType, _temporal_types()):

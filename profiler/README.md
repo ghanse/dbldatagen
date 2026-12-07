@@ -75,7 +75,8 @@ values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privac
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
 extra Spark job per table with an eligible column.
 
-`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, and lets each string
+`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, with at least
+`privacy.min_value_count` non-null values, and lets each string
 shape split once into two patterns by a run length that most of its rows share, such as house numbers that are mostly
 four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one `\d{1,4}[ ][A-Z][a-z]{3,5}`.
 Both parts need at least `privacy.min_value_count` rows, and each must pass the same language and short-code rules as any
