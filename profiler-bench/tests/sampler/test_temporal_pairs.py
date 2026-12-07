@@ -91,9 +91,15 @@ def test_absent_temporal_pairs_leave_generated_rows_byte_identical(
 ) -> None:
     request = profile(_table(with_pair=False))
 
-    candidate = sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").toJSON().collect()
+    candidate = [
+        row.asDict(recursive=True)
+        for row in sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").collect()
+    ]
     monkeypatch.setattr(core, "_apply_temporal_pairs", lambda *_: None)
-    baseline = sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").toJSON().collect()
+    baseline = [
+        row.asDict(recursive=True)
+        for row in sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").collect()
+    ]
 
     assert candidate == baseline
 
