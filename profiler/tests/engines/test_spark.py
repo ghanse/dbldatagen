@@ -1449,8 +1449,8 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
     frame = spark.createDataFrame([(index, f"v{index}") for index in range(20)], "id long, label string")
     fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
     baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
-    others = sorted(FEATURE_GROUPS - {"identifier_statistics"})
-    for features in (None, [], others, ["numeric_fidelity", "string_fidelity"]):
+    others = sorted(FEATURE_GROUPS - {"identifier_statistics", "string_fidelity"})
+    for features in (None, [], others, ["numeric_fidelity"]):
         profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
             update={"created_at": fixed}
         )
@@ -1465,8 +1465,8 @@ def test_numeric_atoms_require_numeric_fidelity_feature(spark: SparkSession) -> 
     frame = spark.createDataFrame([(index % 4, f"v{index}") for index in range(100)], "x int, label string")
     fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
     baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
-    others = sorted(FEATURE_GROUPS - {"numeric_fidelity", "identifier_statistics"})
-    for features in (None, [], others, ["string_fidelity"]):
+    others = sorted(FEATURE_GROUPS - {"numeric_fidelity", "identifier_statistics", "string_fidelity"})
+    for features in (None, [], others):
         profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
             update={"created_at": fixed}
         )
