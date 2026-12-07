@@ -7,7 +7,7 @@ import pytest
 from pyspark.sql import SparkSession
 
 from dbldatagen_profiler.model import LogicalType, Quantile, TableProfile, TemporalPair, TemporalStats
-from profiler_bench.sampler import sample
+from profiler_bench.sampler import core, sample
 
 from .profiles import column, profile
 
@@ -86,13 +86,16 @@ def test_sampler_reproduces_ordering_and_lag_quantiles_without_changing_earlier_
         assert "temporal_pairs.lag_quantiles" in result.report.columns[name].used
 
 
-def test_absent_temporal_pairs_leave_generated_rows_byte_identical(spark: SparkSession) -> None:
+def test_absent_temporal_pairs_leave_generated_rows_byte_identical(
+    spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
     request = profile(_table(with_pair=False))
 
-    first = sample(request, spark, seed=92).tables["stays"].toJSON().collect()
-    second = sample(request.model_copy(deep=True), spark, seed=92).tables["stays"].toJSON().collect()
+    candidate = sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").toJSON().collect()
+    monkeypatch.setattr(core, "_apply_temporal_pairs", lambda *_: None)
+    baseline = sample(request, spark, seed=92).tables["stays"].orderBy("__row_id").toJSON().collect()
 
-    assert first == second
+    assert candidate == baseline
 
 
 def test_date_pair_honors_ordering_share_and_lag_quantiles(spark: SparkSession) -> None:
