@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sre_parse
 import string
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -65,6 +66,10 @@ def _emit(tokens: Any, rng: np.random.Generator, budget: int, stretch: bool = Fa
 
 
 def _emit_class(tokens: Any, rng: np.random.Generator) -> str:  # noqa: ANN401
+    return _pick(_class_choices(tokens), rng)
+
+
+def _class_choices(tokens: Any) -> list[str]:  # noqa: ANN401
     negate = any(op is sre_parse.NEGATE for op, _ in tokens)
     choices: list[str] = []
     for op, arg in tokens:
@@ -78,7 +83,7 @@ def _emit_class(tokens: Any, rng: np.random.Generator) -> str:  # noqa: ANN401
         choices = [char for char in _PRINTABLE if char not in choices]
     if not choices:
         raise UnsupportedRegex("empty or unsupported character class")
-    return _pick(choices, rng)
+    return choices
 
 
 def _category_chars(category: Any) -> str:  # noqa: ANN401
@@ -161,3 +166,59 @@ def _class_text(token: Any) -> str | None:  # noqa: ANN401
     if not chars:
         return None
     return "[" + "".join(re.escape(char) for char in sorted(chars)) + "]"
+
+
+def iter_matches(pattern: str, max_length: int) -> Iterator[str]:
+    """Yields the full matches of the supported regex subset with at most `max_length` characters, in a fixed order.
+
+    The order follows the pattern: earlier branches, shorter repeats, and earlier class characters first.
+    """
+    compiled = re.compile(pattern)
+    tokens: Any = sre_parse.parse(pattern)
+    for value in _sequence(list(tokens), max_length):
+        if compiled.fullmatch(value):
+            yield value
+
+
+def _sequence(tokens: list[Any], budget: int) -> Iterator[str]:
+    if not tokens:
+        yield ""
+        return
+    (op, arg), rest = tokens[0], tokens[1:]
+    for head in _token_strings(op, arg, budget):
+        for tail in _sequence(rest, budget - len(head)):
+            yield head + tail
+
+
+def _token_strings(op: Any, arg: Any, budget: int) -> Iterator[str]:  # noqa: ANN401
+    if op is sre_parse.AT:
+        yield ""
+        return
+    if op is sre_parse.SUBPATTERN:
+        yield from _sequence(list(arg[-1]), budget)
+        return
+    if op is sre_parse.BRANCH:
+        for branch in arg[1]:
+            yield from _sequence(list(branch), budget)
+        return
+    if op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
+        low, high, child = arg
+        for count in range(low, min(high, budget) + 1):
+            yield from _sequence(list(child) * count, budget)
+        return
+    if budget >= 1:
+        yield from _char_choices(op, arg)
+
+
+def _char_choices(op: Any, arg: Any) -> str | list[str]:  # noqa: ANN401
+    if op is sre_parse.LITERAL:
+        return chr(arg)
+    if op is sre_parse.NOT_LITERAL:
+        return [char for char in _PRINTABLE if ord(char) != arg]
+    if op is sre_parse.ANY:
+        return _PRINTABLE
+    if op is sre_parse.IN:
+        return _class_choices(arg)
+    if op is sre_parse.CATEGORY:
+        return _category_chars(arg)
+    raise UnsupportedRegex(f"unsupported regex operation: {op}")

@@ -12,10 +12,11 @@ import numpy as np
 
 from dbldatagen_profiler.model import LengthStats, Pattern, StringStats
 
-from .regex import UnsupportedRegex, class_runs, generate_regex, pattern_alphabet
+from .regex import UnsupportedRegex, class_runs, generate_regex, iter_matches, pattern_alphabet
 
 
 CANDIDATES = 32
+ENUMERATION_LIMIT = 1_000_000
 DEFAULT_MAX_LENGTH = 12
 _TILT_STEPS = 60
 _TILT_BOUND = 60.0
@@ -38,6 +39,7 @@ class StringMixture:
         residual_regex: Class runs of the largest pattern (see `class_runs`) the residual draws from, when it has any.
         alphabet: Characters the residual draws from otherwise: the character classes of the published patterns.
         min_length: Shortest published length; draws below it are avoided.
+        max_length: Longest published length; `first_unused` enumerates values up to it.
         unsupported: Published patterns the generator cannot draw; their share moves to the residual.
     """
 
@@ -45,6 +47,7 @@ class StringMixture:
     residual_regex: str | None
     alphabet: str
     min_length: int
+    max_length: int
     unsupported: tuple[str, ...]
 
     @property
@@ -64,6 +67,27 @@ class StringMixture:
             except UnsupportedRegex:
                 pass
         return "".join(rng.choice(list(self.alphabet), max(target, 1)))
+
+    def first_unused(self, taken: set[str]) -> str | None:
+        """Returns the first value of the patterns, then the residual's class runs, that is not in `taken`.
+
+        The residual's runs count only when the residual has weight; values are at least `min_length` long.
+
+        Enumerates in a fixed order and gives up after `ENUMERATION_LIMIT` candidates; None means no unused value was
+        found within that bound.
+        """
+        regexes = [component.regex for component in self.components if component.regex is not None]
+        if self.residual_regex is not None and self.residual > 0:
+            regexes.append(self.residual_regex)
+        scanned = 0
+        for regex in regexes:
+            for value in iter_matches(regex, self.max_length):
+                if len(value) >= self.min_length and value not in taken:
+                    return value
+                scanned += 1
+                if scanned >= ENUMERATION_LIMIT:
+                    return None
+        return None
 
 
 def string_mixture(stats: StringStats, top_share: float) -> StringMixture:
@@ -99,6 +123,7 @@ def string_mixture(stats: StringStats, top_share: float) -> StringMixture:
         residual_regex=runs if runs is not None and _supported(runs, high) else None,
         alphabet=alphabet or string.ascii_lowercase,
         min_length=low,
+        max_length=max(high, 1),
         unsupported=tuple(pattern.regex for pattern in unsupported),
     )
 
