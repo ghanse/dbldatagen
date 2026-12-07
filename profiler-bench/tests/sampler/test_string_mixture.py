@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import re
 import statistics
 
@@ -207,29 +208,19 @@ def test_too_small_pattern_space_reports_unmet_without_suffixes(spark: SparkSess
     assert {"unique_keys", "distinct_count"} <= set(result.report.columns["t.code"].unmet)
 
 
-def test_enumeration_lists_every_match_up_to_the_length_bound() -> None:
-    assert list(iter_matches(r"[ab]\d?", 2)) == [
-        "a",
-        "a0",
-        "a1",
-        "a2",
-        "a3",
-        "a4",
-        "a5",
-        "a6",
-        "a7",
-        "a8",
-        "a9",
-        "b",
-        "b0",
-        "b1",
-        "b2",
-        "b3",
-        "b4",
-        "b5",
-        "b6",
-        "b7",
-        "b8",
-        "b9",
-    ]
-    assert list(iter_matches(r"(x|yz)+", 3)) == ["x", "yz", "xx", "xyz", "yzx", "xxx"]
+def test_enumeration_lists_every_match_in_the_length_range_shortest_first() -> None:
+    assert list(iter_matches(r"[ab]\d?", 0, 2)) == ["a", "b"] + [f"{c}{d}" for c in "ab" for d in range(10)]
+    assert list(iter_matches(r"[ab]\d?", 2, 2)) == [f"{c}{d}" for c in "ab" for d in range(10)]
+    assert list(iter_matches(r"(x|yz)+", 0, 3)) == ["x", "yz", "xx", "xyz", "yzx", "xxx"]
+
+
+def test_enumeration_skips_lengths_below_the_published_minimum() -> None:
+    stats = StringStats(length=LengthStats(min=20, max=20, mean=20), patterns=[Pattern(regex=r"[01]+", coverage=1.0)])
+    mixture = string_mixture(stats, 0.0)
+    taken = set(itertools.islice(iter_matches(r"[01]+", 20, 20), 5_000))
+
+    value = mixture.first_unused(taken)
+
+    assert value is not None
+    assert value not in taken
+    assert re.fullmatch(r"[01]{20}", value)

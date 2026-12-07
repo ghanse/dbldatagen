@@ -168,45 +168,50 @@ def _class_text(token: Any) -> str | None:  # noqa: ANN401
     return "[" + "".join(re.escape(char) for char in sorted(chars)) + "]"
 
 
-def iter_matches(pattern: str, max_length: int) -> Iterator[str]:
-    """Yields the full matches of the supported regex subset with at most `max_length` characters, in a fixed order.
+def iter_matches(pattern: str, min_length: int, max_length: int) -> Iterator[str]:
+    """Yields the full matches of the supported regex subset with `min_length` to `max_length` characters.
 
-    The order follows the pattern: earlier branches, shorter repeats, and earlier class characters first.
+    Values come shortest first, then in pattern order: earlier branches, fewer repeats, and earlier class characters.
+    Only lengths in range are generated, so every candidate is usable.
     """
     compiled = re.compile(pattern)
-    tokens: Any = sre_parse.parse(pattern)
-    for value in _sequence(list(tokens), max_length):
-        if compiled.fullmatch(value):
-            yield value
+    parsed: Any = sre_parse.parse(pattern)
+    low, high = parsed.getwidth()
+    for length in range(max(min_length, low), min(max_length, high) + 1):
+        for value in _exact(parsed.state, list(parsed), length):
+            if compiled.fullmatch(value):
+                yield value
 
 
-def _sequence(tokens: list[Any], budget: int) -> Iterator[str]:
+def _exact(state: Any, tokens: list[Any], length: int) -> Iterator[str]:  # noqa: ANN401
+    """Yields the strings of exactly `length` characters that the token sequence can produce."""
     if not tokens:
-        yield ""
+        if length == 0:
+            yield ""
         return
-    (op, arg), rest = tokens[0], tokens[1:]
-    for head in _token_strings(op, arg, budget):
-        for tail in _sequence(rest, budget - len(head)):
-            yield head + tail
+    head, rest = tokens[0], tokens[1:]
+    head_low, head_high = sre_parse.SubPattern(state, [head]).getwidth()
+    rest_low, rest_high = sre_parse.SubPattern(state, rest).getwidth() if rest else (0, 0)
+    for size in range(max(head_low, length - rest_high), min(head_high, length - rest_low) + 1):
+        for prefix in _token_exact(state, head, size):
+            yield from (prefix + suffix for suffix in _exact(state, rest, length - size))
 
 
-def _token_strings(op: Any, arg: Any, budget: int) -> Iterator[str]:  # noqa: ANN401
+def _token_exact(state: Any, token: Any, length: int) -> Iterator[str]:  # noqa: ANN401
+    op, arg = token
     if op is sre_parse.AT:
-        yield ""
-        return
-    if op is sre_parse.SUBPATTERN:
-        yield from _sequence(list(arg[-1]), budget)
-        return
-    if op is sre_parse.BRANCH:
+        if length == 0:
+            yield ""
+    elif op is sre_parse.SUBPATTERN:
+        yield from _exact(state, list(arg[-1]), length)
+    elif op is sre_parse.BRANCH:
         for branch in arg[1]:
-            yield from _sequence(list(branch), budget)
-        return
-    if op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
+            yield from _exact(state, list(branch), length)
+    elif op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
         low, high, child = arg
-        for count in range(low, min(high, budget) + 1):
-            yield from _sequence(list(child) * count, budget)
-        return
-    if budget >= 1:
+        for count in range(low, min(high, max(low, length)) + 1):
+            yield from _exact(state, list(child) * count, length)
+    elif length == 1:
         yield from _char_choices(op, arg)
 
 
