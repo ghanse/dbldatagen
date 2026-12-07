@@ -18,7 +18,7 @@ from dbldatagen_profiler.model import (
     ValueFrequency,
 )
 from profiler_bench.sampler import sample
-from profiler_bench.sampler.regex import class_runs, pattern_alphabet
+from profiler_bench.sampler.regex import class_runs, iter_matches, pattern_alphabet
 from profiler_bench.sampler.strings import string_mixture
 
 from .profiles import column, profile
@@ -179,3 +179,57 @@ def test_pattern_alphabet_ignores_literals() -> None:
 )
 def test_class_runs_drop_literals_and_free_repeats(pattern: str, runs: str | None) -> None:
     assert class_runs(pattern) == runs
+
+
+def _small_space(rows: int) -> TableProfile:
+    stats = StringStats(length=LengthStats(min=2, max=2, mean=2), patterns=[Pattern(regex=r"\d{2}", coverage=1.0)])
+    code = column("code", LogicalType.STRING, string=stats, distinct_count=DistinctCount(value=rows, exact=True))
+    return TableProfile(
+        name="t", row_count=rows, columns=[code], unique_keys=[KeyCandidate(columns=["code"], confidence=1.0)]
+    )
+
+
+def test_near_full_small_pattern_space_gets_every_value_without_suffixes(spark: SparkSession) -> None:
+    result = sample(profile(_small_space(100)), spark, seed=3)
+    values = [row.code for row in result.tables["t"].collect()]
+
+    assert sorted(values) == [f"{number:02d}" for number in range(100)]
+    assert "unique_keys" in result.report.columns["t.code"].used
+    assert "distinct_count" in result.report.columns["t.code"].used
+
+
+def test_too_small_pattern_space_reports_unmet_without_suffixes(spark: SparkSession) -> None:
+    result = sample(profile(_small_space(120)), spark, seed=3)
+    values = [row.code for row in result.tables["t"].collect()]
+
+    assert len(set(values)) == 100
+    assert all(re.fullmatch(r"\d{2}", value) for value in values)
+    assert {"unique_keys", "distinct_count"} <= set(result.report.columns["t.code"].unmet)
+
+
+def test_enumeration_lists_every_match_up_to_the_length_bound() -> None:
+    assert list(iter_matches(r"[ab]\d?", 2)) == [
+        "a",
+        "a0",
+        "a1",
+        "a2",
+        "a3",
+        "a4",
+        "a5",
+        "a6",
+        "a7",
+        "a8",
+        "a9",
+        "b",
+        "b0",
+        "b1",
+        "b2",
+        "b3",
+        "b4",
+        "b5",
+        "b6",
+        "b7",
+        "b8",
+        "b9",
+    ]
+    assert list(iter_matches(r"(x|yz)+", 3)) == ["x", "yz", "xx", "xyz", "yzx", "xxx"]
