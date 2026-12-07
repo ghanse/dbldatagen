@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import string
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
@@ -39,8 +38,8 @@ from dbldatagen_profiler.model import (
     parse_temporal,
 )
 
-from .regex import UnsupportedRegex, generate_regex
 from .report import ReportBuilder, SampleReport
+from .strings import StringMixture, string_mixture
 
 
 @dataclass(frozen=True)
@@ -915,26 +914,16 @@ def _string_values(
     if top_values:
         report.add(path, "used", "string.top_values")
     remaining = max(0, count - len(result))
-    patterns = stats.patterns if stats and stats.patterns else []
-    weights = np.asarray([pattern.coverage for pattern in patterns], dtype=float)
-    if weights.size and weights.sum() > 0:
-        weights /= weights.sum()
-        report.add(path, "used", "string.patterns")
+    if stats and stats.patterns:
+        result.extend(_pattern_values(column, remaining, rng, report, path))
+        rng.shuffle(result)
+        return result[:count]
     length = stats.length if stats else None
     if length:
         report.add(path, "used", "string.length")
     for _index in range(remaining):
-        target_length = _draw_length(length, rng)
-        if patterns:
-            pattern = patterns[int(rng.choice(len(patterns), p=weights))].regex
-            try:
-                max_length = length.max if length and length.max is not None else target_length
-                result.append(generate_regex(pattern, rng, max_length=max(max_length, 1)))
-                continue
-            except (UnsupportedRegex, re.error):
-                report.add(path, "unmet", f"string.patterns:{pattern}")
-        result.append("".join(rng.choice(list(string.ascii_lowercase), max(target_length, 1))))
-    if remaining and not patterns:
+        result.append("".join(rng.choice(list(string.ascii_lowercase), max(_draw_length(length, rng), 1))))
+    if remaining:
         report.add(path, "approximated", "string.random_fallback")
     if column.distinct_count and remaining:
         target_other = max(1, min(remaining, column.distinct_count.value - len(top_values)))
@@ -946,6 +935,73 @@ def _string_values(
         report.add(path, "used", "distinct_count")
     rng.shuffle(result)
     return result[:count]
+
+
+def _pattern_values(
+    column: ColumnProfile, count: int, rng: np.random.Generator, report: ReportBuilder, path: str
+) -> list[str]:
+    """Draws `count` values from the column's pattern mixture, holding the distinct count when one is published."""
+    stats = column.string
+    assert stats is not None
+    mixture = _column_mixture(column)
+    report.add(path, "used", "string.patterns")
+    if stats.length:
+        report.add(path, "used", "string.length")
+    for regex in mixture.unsupported:
+        report.add(path, "unmet", f"string.patterns:{regex}")
+    if mixture.residual > 0:
+        report.add(path, "approximated", "string.pattern_residual")
+    values = [mixture.draw(rng) for _ in range(count)]
+    if column.distinct_count and count:
+        top = len(stats.top_values or [])
+        values, held = _hold_distinct(values, max(1, min(count, column.distinct_count.value - top)), mixture, rng)
+        report.add(path, "used" if held else "unmet", "distinct_count")
+    return values
+
+
+def _column_mixture(column: ColumnProfile) -> StringMixture:
+    stats = column.string
+    assert stats is not None
+    return string_mixture(stats, sum(item.frequency for item in stats.top_values or []))
+
+
+def _hold_distinct(
+    values: list[str], target: int, mixture: StringMixture, rng: np.random.Generator
+) -> tuple[list[str], bool]:
+    """Returns `values` with `target` distinct values where reachable, every value from the mixture, and whether
+    `target` was reached.
+
+    Extra distinct values are folded onto the first `target`; missing ones replace repeats with fresh values.
+    """
+    pool = list(dict.fromkeys(values))
+    if len(pool) > target:
+        kept = pool[:target]
+        allowed = set(kept)
+        return [value if value in allowed else kept[int(rng.integers(len(kept)))] for value in values], True
+    taken = set(pool)
+    seen: set[str] = set()
+    result = []
+    missing = target - len(pool)
+    for value in values:
+        chosen = value
+        if value in seen and missing > 0:
+            fresh = _fresh_value(mixture, rng, taken)
+            if fresh is not None:
+                taken.add(fresh)
+                missing -= 1
+                chosen = fresh
+        seen.add(chosen)
+        result.append(chosen)
+    return result, missing <= 0
+
+
+def _fresh_value(mixture: StringMixture, rng: np.random.Generator, taken: set[str]) -> str | None:
+    """Returns a mixture value not in `taken`: a random draw, else the first unused value in enumeration order."""
+    for _ in range(_FRESH_ATTEMPTS):
+        value = mixture.draw(rng)
+        if value not in taken:
+            return value
+    return mixture.first_unused(taken)
 
 
 def _draw_length(stats: LengthStats | None, rng: np.random.Generator) -> int:
@@ -1349,6 +1405,11 @@ def _apply_keys(table: TableProfile, columns: dict[str, list[Any]], report: Repo
                 column = next(column for column in table.columns if column.name == last)
                 columns[last][index] = _unique_value(columns[last][index], index, column, columns[last])
                 value = tuple(columns[name][index] for name in key.columns)
+                if value in seen or (key is table.primary_key and any(item is None for item in value)):
+                    unmet = True
+                    report.add(
+                        f"{table.name}.{last}", "unmet", "primary_key" if key is table.primary_key else "unique_keys"
+                    )
             seen.add(value)
         for name in key.columns:
             if not unmet:
@@ -1358,6 +1419,9 @@ def _apply_keys(table: TableProfile, columns: dict[str, list[Any]], report: Repo
 def _unique_value(value: Any, index: int, column: ColumnProfile, existing: list[Any]) -> Any:  # noqa: ANN401, PLR0911
     kind = column.logical_type
     if kind == LogicalType.STRING:
+        if column.string and column.string.patterns:
+            fresh = _fresh_value(_column_mixture(column), np.random.default_rng(index), set(existing))
+            return value if fresh is None else fresh
         return f"{value or ''}_{index}"
     if kind in _INTEGER_TYPES:
         present = [item for item in existing if item is not None]
@@ -2233,6 +2297,7 @@ _INTEGER_TYPES = {
     LogicalType.UINT64,
 }
 _MAX_DECIMAL_PRECISION = 38
+_FRESH_ATTEMPTS = 64
 _FLOAT_DIGITS = 17
 _FLOAT_EXACT_INTEGERS = 2**53
 _TEMPORAL_TYPES = {LogicalType.DATE, LogicalType.TIME, LogicalType.TIMESTAMP, LogicalType.TIMESTAMP_NTZ}
