@@ -31,7 +31,7 @@ from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
 
 ON = ["categorical_structure"]
-OTHERS = ["string_fidelity", "numeric_fidelity"]
+OTHERS = ["numeric_fidelity"]
 IDENTIFIERS = "identifier_statistics"
 
 
