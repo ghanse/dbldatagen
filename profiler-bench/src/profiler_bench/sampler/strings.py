@@ -71,7 +71,8 @@ class StringMixture:
     def first_unused(self, taken: set[str]) -> str | None:
         """Returns the first value of the patterns, then the residual's class runs, that is not in `taken`.
 
-        The residual's runs count only when the residual has weight; values are at least `min_length` long.
+        The residual's runs count only when the residual has weight. Only values of `min_length` to `max_length`
+        characters are enumerated, and only those count toward the bound.
 
         Enumerates in a fixed order and gives up after `ENUMERATION_LIMIT` candidates; None means no unused value was
         found within that bound.
@@ -81,8 +82,8 @@ class StringMixture:
             regexes.append(self.residual_regex)
         scanned = 0
         for regex in regexes:
-            for value in iter_matches(regex, self.max_length):
-                if len(value) >= self.min_length and value not in taken:
+            for value in iter_matches(regex, self.min_length, self.max_length):
+                if value not in taken:
                     return value
                 scanned += 1
                 if scanned >= ENUMERATION_LIMIT:
