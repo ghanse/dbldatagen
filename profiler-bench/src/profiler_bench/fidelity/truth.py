@@ -5,7 +5,9 @@ The metrics read catalog concepts only through this module, so a catalog schema 
 - Each column has a privacy class (`direct_identifier`, `quasi_identifier`, `secret`, `free_text`) or none.
 - Tables declare quasi-identifier sets: column combinations whose joint values can single out a row.
 - A dataset instance has a structure seed (generating parameters and vocabularies, which the manifest depends on)
-  and a sample seed (rows). The ceiling and the privacy holdout are other sample seeds of the same structure.
+  and a sample seed (rows). The profiled privacy part is that ordinary sample. The ceiling and holdout are
+  additional samples that reuse sequence-keyed dimension catalogs and aligned FK usage ranks from it (see
+  `profiler_bench.catalog.privacy_parts`).
 - Manifest values are generating parameters. Structure recovery compares a profile against them; reconstruction
   compares synthetic data against the realized real data and never reads distribution parameters.
 """
@@ -43,6 +45,11 @@ def sensitive_columns(table: Table) -> dict[str, str]:
 def quasi_identifier_sets(table: Table) -> tuple[tuple[str, ...], ...]:
     """Returns the declared quasi-identifier column sets of `table`."""
     return tuple(qi.columns for qi in table.quasi_identifiers)
+
+
+def inference_secrets(table: Table) -> tuple[str, ...]:
+    """Returns inference-only targets, which do not participate in profile value-leak checks."""
+    return table.inference_secrets
 
 
 def _walk(columns: tuple[Column, ...], prefix: str) -> Iterator[tuple[str, Column]]:

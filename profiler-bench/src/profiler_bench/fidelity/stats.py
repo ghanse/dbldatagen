@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.inspection import permutation_importance
 from threadpoolctl import threadpool_limits
 
 from profiler_bench.catalog.verification import _cramers_v
@@ -261,12 +262,18 @@ class Discrimination:
             [`LOG_LOSS_EPS`, 1 - `LOG_LOSS_EPS`]; ln 2 for a classifier that always says 0.5.
         n_test: Test rows per side.
         histogram: Counts of the predicted synthetic probability in equal-width bins over [0, 1], per side.
+        importances: Mean test AUC drop when each feature column is permuted, as `(column index, drop)` pairs, largest
+            drop first; None when not computed.
     """
 
     auc: float
     log_loss: float
     n_test: int
     histogram: dict[str, list[int]]
+    importances: list[tuple[int, float]] | None = None
+
+
+IMPORTANCE_REPEATS = 3
 
 
 FIT, VALIDATION, TEST, DROPPED = 0, 1, 2, -1
@@ -312,6 +319,8 @@ def discriminate(
     max_iter: int,
     min_samples_leaf: int,
     bins: int,
+    importance_top: int = 0,
+    importance_min_auc: float = 0.0,
 ) -> Discrimination | None:
     """Trains a gradient-boosted classifier on the fit fold of each side and scores it on the test fold.
 
@@ -331,6 +340,10 @@ def discriminate(
         max_iter: Most boosting iterations.
         min_samples_leaf: Fewest training rows per leaf.
         bins: Histogram bins of the predicted probabilities.
+        importance_top: Most features kept in the permutation importances; 0 computes none.
+        importance_min_auc: Smallest test AUC for which the permutation importances are computed. They are measured
+            on the test fold at the chosen boosting iteration, `IMPORTANCE_REPEATS` permutations per feature seeded by
+            `seed`, and never change the AUC or log-loss.
 
     Returns:
         None when the fit or test fold has no row of one side.
@@ -359,21 +372,39 @@ def discriminate(
             losses = [log_loss(np.full(len(y_val), 0.5), y_val)]
             losses += [log_loss(p[:, 1], y_val) for p in model.staged_predict_proba(x_val)]
             best = int(np.argmin(losses))
-        scores = np.full(len(y_test), 0.5)
-        for iteration, staged in enumerate(model.staged_predict_proba(x_test), start=1):
-            if iteration == best:
-                scores = staged[:, 1]
-                break
+        scores = _predict(model, x_test, best)
+        test_auc = auc(scores, y_test)
+        importances = None
+        if importance_top > 0 and test_auc >= importance_min_auc:
+            drops = permutation_importance(
+                model,
+                x_test,
+                y_test,
+                scoring=lambda m, x, y: auc(_predict(m, x, best), y),
+                n_repeats=IMPORTANCE_REPEATS,
+                random_state=seed,
+            ).importances_mean
+            ranked = sorted(enumerate(drops.tolist()), key=lambda item: (-item[1], item[0]))
+            importances = ranked[:importance_top]
     edges = np.linspace(0.0, 1.0, bins + 1)
     return Discrimination(
-        auc=auc(scores, y_test),
+        auc=test_auc,
         log_loss=log_loss(scores, y_test),
         n_test=len(y_test) // 2,
         histogram={
             side: np.histogram(scores[y_test == label], bins=edges)[0].tolist()
             for side, label in (("real", 0), ("synth", 1))
         },
+        importances=importances,
     )
+
+
+def _predict(model: HistGradientBoostingClassifier, x: np.ndarray, iteration: int) -> np.ndarray:
+    """Returns the synthetic probability of `x` after `iteration` boosting iterations; 0.5 for none."""
+    for i, staged in enumerate(model.staged_predict_proba(x), start=1):
+        if i == iteration:
+            return np.asarray(staged[:, 1])
+    return np.full(len(x), 0.5)
 
 
 def log_loss(probabilities: np.ndarray, labels: np.ndarray) -> float:

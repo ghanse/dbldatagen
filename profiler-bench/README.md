@@ -208,10 +208,11 @@ by total score. A dataset's score is the mean of its table scores.
 | `foreign_keys` | 0.10 | mean of 1 - abs(coverage error), 1 - fan-out KS, and 1 - fan-out Wasserstein |
 | `discriminator` | 0.10 | 1 - abs(AUC - 0.5) * 2 on the test fold of the discriminator below |
 
-A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores two row
-samples of the same dataset structure (same structure seed, sample seeds `s` and `s + 1`), which shows how far apart
-two real draws already are. `relative_to(ceiling)` divides each group by the ceiling's same group, caps each at 1,
-and then applies the table's effective weights, so a group above its ceiling cannot hide one below it.
+A column or table the synth lacks, or a column with a different type, scores 0. The **ceiling** scores the ordinary
+profiled sample against the ceiling privacy stand-in (additional sample with shared catalogs and aligned ranks; see Privacy
+guard), which shows how far apart two real draws already are. `relative_to(ceiling)` divides each group by the
+ceiling's same group, caps each at 1, and then applies the table's effective weights, so a group above its ceiling
+cannot hide one below it.
 
 ### Discriminator
 
@@ -272,8 +273,9 @@ profiles. The score must not echo that data either, so a category records only h
 
 ### Privacy guard
 
-Data checks compare the synth with a **real holdout**, another row sample of the same structure (sample seed
-`s + 2`, distinct from the ceiling's), which the profiler never saw. A rate check passes when the synth exceeds the holdout by at most the threshold plus three
+Data checks compare the synth with a **real holdout**, an additional catalog sample at the holdout seed offset that
+reuses sequence-keyed dimension catalogs from the profiled sample (see privacy parts), which the profiler never saw.
+A rate check passes when the synth exceeds the holdout by at most the threshold plus three
 standard errors. Reports carry counts and rates, never values.
 
 | Check | Passes when |
@@ -333,6 +335,49 @@ profile string, or inside a literal held by fewer than k rows of its column stil
   `real_holdout` gate lists each dataset's privacy status and its unmeasured, underpowered, and shuffled-control
   checks.
 
+### Simulated privacy attacks
+
+Every non-calendar table also runs simulated attacks (`fidelity/attacks.py`, checks `<table>.attack.*`): the
+singling-out, linkability, and inference attacks of the WP29 criteria, re-implemented after Anonymeter without
+depending on it, plus a distance-based membership inference. They use the same bounded samples as the DCR (at most
+`sampling.privacy_rows` per side), leave key columns out, and are deterministic given the sampler seed. Settings and
+thresholds are under `privacy_attacks` in `metrics_config.json`.
+
+Each attack uses only the synth and runs against the profiled rows (train) and the holdout (control). Risk is
+`(train success - control success) / (1 - control success)` with a 95% bootstrap interval over 500 attacks per
+side: zero up to noise when the synth learned only the distribution, larger when it memorized profiled rows. Rows
+are sampled from the runner's own parts by a seeded content hash (`frames.bounded`), never by a prefix.
+
+| Check | Attack | Fails when (phase 1, soft) |
+|---|---|---|
+| `<table>.attack.singling_out_univariate`, `..._multivariate` | a predicate from one synth row (equality on categorical columns, a one-sided bound in a random direction on numeric ones) over 1 or 3 random columns, that isolates one synth row, isolates one target row | risk > 0.05 and CI low > 0 |
+| `<table>.attack.singling_out[<qi>]` | the same with the equality tuple of a declared quasi-identifier set | risk > 0.05 and CI low > 0 |
+| `<table>.attack.linkability[<A>\|<B>]` | WP29/Anonymeter linkability: the quasi-identifier set is split into two disjoint attacker views, A (first half) and B (the rest); the attacker holds A and B of the same target rows as two datasets and links them when the nearest synth rows on A and on B include the same record (ties at the nearest distance all count) | risk > 0.05 and CI low > 0 |
+| `<table>.attack.inference[<column>]` | the attacker knows the non-sensitive columns and guesses a secret, direct-identifier, or free-text column (at most 3, in that order) from the nearest synth rows; numbers within 5% count | risk > 0.05 and CI low > 0 |
+| `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their Gower distance to the closest synth row, and the same AUC with the ceiling stand-in (real rows from the same sample that saw neither side) in place of the synth | the paired-bootstrap CI low of synth AUC − stand-in AUC > 0.05; or, only while the stand-in AUC is at chance (CI overlaps [0.45, 0.55]), the synth AUC CI low > 0.55 |
+
+Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
+gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
+column for inference, fewer than 500 attacks per side (fewer predicates isolate a synth row, or fewer than 500 rows
+per side; membership needs 500 rows per side), or every control attack succeeds, which leaves the risk undefined.
+Unmeasured is never a pass: each sample carries `privacy_attacks_status` (`fail` when a measured attack failed,
+`unmeasured` when any attack was not measured, else `pass`), and the summary counts unmeasured seeds per attack.
+
+Catalog datasets keep the **profiled** sample as the ordinary generator output at the tier size (byte-identical to
+pre-privacy-parts baselines). Holdout and ceiling are *additional* samples at the legacy sample-seed offsets, with
+sequence-keyed dimension catalogs (e.g. retail `products`) copied from the profiled sample, child FK usage ranks
+aligned to the profiled Zipf draw (so catalog popularity is shared, not only prices), and denormalized child columns
+repaired — fact rows stay new. The stand-in AUC stays near chance for a faithful synth, and the synth is still judged
+by its excess over that stand-in. Real datasets keep the same absolute-AUC rule when they have no stand-in. Unmeasured
+attacks are soft-gated: they never flip `privacy_passed`, but each sample carries per-table attack status and an
+unmeasured count, and the verdict surfaces `privacy_attacks_unmeasured` as an informational reason (never a pass of
+the attack gate).
+
+Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
+summarized per role and dataset in `summary.json` (measured, unmeasured, and failed seeds, worst value, worst CI
+low, and `privacy_attacks_status`). The
+literal-presence checks above are unchanged.
+
 **Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;
 `time_dim` when present) skip row-level copy, partial-copy, and DCR checks. Those tables are finite enumerated
 calendars: matching unique column pairs or near-zero DCR is expected of any faithful sampler and is not evidence of
@@ -383,7 +428,7 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
 5. **Structural generalization (sensitive columns).** Columns the manifest marks `direct_identifier`, `secret`, or
    `free_text` may only carry generalized patterns (spec 0.2.0). After dropping group syntax and anchors, and folding
    single-character and case-only classes such as `[jJ]` into literals, the pattern must not contain a literal letter
-   or digit, a literal outside the structural punctuation set `@ . - _ / : + ( )` and space, an alternation, or a
+   or digit, a literal outside the structural punctuation set `@ . - _ / : + ( ) ,` and space, an alternation, or a
    back-reference. Allowed atoms are character classes with at least two distinct case-folded members, `.`, `\d` /
    `\w` / `\s`, and their negations, with any quantifier, plus those structural punctuation literals (including the
    escaped and class spellings `\.`, `\+`, `\(`, `\)`, `\-`, `[@]`, `[ ]`). A violation fails both profile checks with
@@ -433,7 +478,20 @@ frames = result.tables
 coverage = result.report
 ```
 
+Integer and decimal draws stay exact and never pass through float: decimal quantiles and histograms are interpolated in
+a local `Decimal` context with `precision + scale + 17` digits and quantized to the column's scale, and spans wider than
+2^53 units pick their unit with exact integer arithmetic, so `decimal(38, s)` columns keep all 38 digits.
 When only min/max/mean/stddev are available, numeric draws use a truncated normal (inverse-CDF within the observed bounds) rather than clipping, so exact profiled extrema are not piled as point masses.
+String columns with published `patterns` draw every non-top value from the pattern mixture: pattern `i` has weight
+`coverage_i / (1 - top-value share)`, and the share no pattern covers is a residual (`string.pattern_residual`) drawn
+at the length the overall length moments leave for it, from the largest pattern's character-class runs with literals
+dropped and run lengths free (`[A-Z][a-z]{5,7}` gives `[A-Z][a-z]+`), else from the patterns' character classes. Target lengths come from the
+published length distribution (a rounded normal with a mean and stddev, else the maximum-entropy distribution on
+`[min, max]` with the mean), restricted to each pattern's feasible width; the sampler keeps the first of up to 32
+pattern draws with the target length. A published distinct count and unique keys are met by re-drawing from the mixture,
+never by `_<index>` or `synthetic_<n>` values: when random re-draws stall, the sampler enumerates the pattern
+values in a fixed order, and when the pattern language is too small it keeps the value and reports `unique_keys` /
+`primary_key` or `distinct_count` as `unmet`. Columns without patterns are sampled as before.
 Pearson and Spearman dependencies use a Gaussian copula with a nearest-positive-semidefinite correlation matrix.
 Cramér's V is approximated by replacing the requested share of sampled right-hand categories through a deterministic
 left-to-right category mapping; the requested coefficient controls the mixture strength but is not guaranteed to equal
@@ -451,14 +509,27 @@ harness. Official runs use the Databricks Asset Bundle in this directory. The bu
 all-purpose cluster lanes running DBR 18 LTS with a `Standard_E32ds_v5` driver and `Standard_E16ds_v5` workers, Job Compute policy,
 spot with fallback, 128 shuffle partitions, and 30-minute auto-termination. `worker_count` is a bundle variable
 and defaults to **2** (the autoscale minimum and maximum are both pinned to it). `driver_node_type` defaults to
-`Standard_E32ds_v5`; `lanes` documents the deployed lane count and defaults to **3**.
+`Standard_E32ds_v5`.
 
-Each lane has its own `benchmark_lane_N` and `tests_lane_N` jobs with `max_concurrent_runs: 1`. Every task in a run
-uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
+Each lane is its own bundle target, `lane-1`, `lane-2`, or `lane-3`, with one cluster and its own `benchmark`,
+`tests`, and `tests_fast` jobs (`max_concurrent_runs: 1`). A target has its own root
+(`~/.bundle/dbldatagen-profiler-bench/lane-N`) and deploy state, so deploying one lane never touches another
+lane's cluster, jobs, or files. Within a lane, each deploy syncs sources to `files/<deploy_id>`; the launcher
+uses the experiment id plus a random suffix, so a redeploy never rewrites files an earlier run of that lane is
+still reading. Wheels are uploaded once to content-addressed paths, `wheels/sha256/<sha256>/<name>.whl`, and never
+overwritten, so a run's wheels cannot change under it. Old `files/<deploy_id>` directories and wheels are not
+cleaned up automatically.
+
+Every task in a run uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
 different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on
 one lane; baseline and candidate cells may overlap. After fidelity finishes,
 baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
-Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Each
+Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Python
+UDFs run on executors, so each task also ships its verified wheels there as content-addressed pyfile archives in
+`/local_disk0/profiler-bench-executor-artifacts`
+(`SparkContext.addPyFile` on classic clusters, `addArtifacts(..., pyfile=True)` on Spark Connect) without installing
+anything cluster-wide. A one-row executor probe re-imports both packages and fails the task unless each package's
+hash matches the verified wheel; the driver logs `phase=executor-wheel-verified` per package. Each
 cell installs its own profiler wheel plus the immutable harness wheel, clears cached tables and temporary views at
 task boundaries, then scores one fidelity seed on the cluster's active Spark session.
 Session timezone, ANSI mode, and Arrow are
@@ -467,8 +538,8 @@ written atomically under `/Volumes/gh_workspace_001/profiler_bench/runs/<experim
 the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests` independently on the same cluster,
 so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
 skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
-continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout and each job
-has a hard cap.
+continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout, except
+`pytest_bench` (90 minutes; it has taken up to about 70), and each job has a hard cap (3 hours for `tests`).
 
 Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
 profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
@@ -492,7 +563,7 @@ The local launcher only builds and uploads wheels, deploys the bundle, starts a 
 polls it (including transient authorization failures), and downloads benchmark results:
 
 ```bash
-profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 7200
+profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 10800
 profiler-bench-databricks tests --candidate-worktree .. --lane 3 --fast-only --timeout 7200
 profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 10800
 ```
@@ -500,8 +571,8 @@ profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --
 Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather
 than queued. The launcher prints the Jobs run URL as soon as submission succeeds. Benchmark `run.json` records the
 lane and actual cluster ID; speed isolation checks active runs only against that cluster.
-The lane resources use the isolated `gh-workspace-001-lanes` bundle target, so deploying them does not mutate the
-legacy single-cluster target or any run already active there.
+Lane targets are separate from the legacy single-cluster `gh-workspace-001` target and the retired shared
+`gh-workspace-001-lanes` target, so deploying a lane mutates neither, nor any run already active there.
 
 Speed samples retain the warmup, counts, and recorded A/B rotation. All measurements on this cluster shape form a
 new baseline and are not comparable with the former local-Spark baseline. Each result includes the full

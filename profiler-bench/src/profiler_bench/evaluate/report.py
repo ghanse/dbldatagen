@@ -70,6 +70,21 @@ def build_summary(
             values = [float(row[name]) for row in rows if row.get(name) is not None]
             if values:
                 fidelity[f"{role}/{dataset}"][f"{name}_mean"] = sum(values) / len(values)
+        importances = _importance_summary(rows)
+        if importances:
+            fidelity[f"{role}/{dataset}"]["discriminator_importances"] = importances
+        attacks = _attack_summary(rows)
+        if attacks:
+            fidelity[f"{role}/{dataset}"]["privacy_attacks"] = attacks
+            failed = any(a["failed"] for a in attacks.values())
+            unmeasured = any(a["unmeasured"] for a in attacks.values())
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_status"] = (
+                "fail" if failed else "unmeasured" if unmeasured else "pass"
+            )
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_unmeasured_count"] = sum(
+                int(row.get("privacy_attacks_unmeasured_count") or 0) for row in rows
+            )
+            fidelity[f"{role}/{dataset}"]["privacy_attacks_coverage"] = _attack_coverage(attacks)
 
     summary: dict[str, Any] = {
         "experiment_id": run.get("experiment_id"),
@@ -85,6 +100,92 @@ def build_summary(
         record.get("subset") is not None for record in fidelity_records
     ):
         summary["input_fractions"] = _input_fraction_summary(fidelity_records)
+    return summary
+
+
+IMPORTANCE_REPORT_DATASETS = 5
+IMPORTANCE_REPORT_FEATURES = 5
+
+
+def _importance_summary(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Returns, per discriminator unit, its top features by permutation importance averaged over the seeds that have it.
+
+    Units are table names and foreign-key join labels; see `DiscriminatorScore.importances`.
+    """
+    by_unit: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        reconstruction = (row.get("detail") or {}).get("reconstruction") or {}
+        units = [(t.get("name"), t.get("discriminator")) for t in reconstruction.get("tables") or []]
+        units += [(j.get("label"), j.get("discriminator")) for j in reconstruction.get("joins") or []]
+        for unit, discriminator in units:
+            for item in (discriminator or {}).get("importances") or []:
+                by_unit[str(unit)][str(item["feature_path"])].append(float(item["importance"]))
+    summary = {}
+    for unit, features in sorted(by_unit.items()):
+        means = sorted(((path, sum(v) / len(v)) for path, v in features.items()), key=lambda f: (-f[1], f[0]))
+        summary[unit] = [{"feature_path": p, "importance": m} for p, m in means[:IMPORTANCE_REPORT_FEATURES]]
+    return summary
+
+
+def _importance_lines(fidelity: dict[str, Any]) -> list[str]:
+    """Returns the REPORT.md lines of the top discriminator features of the datasets with the highest mean AUC."""
+    found = [(key, row) for key, row in fidelity.items() if row.get("discriminator_importances")]
+    if not found:
+        return []
+    worst = sorted(found, key=lambda item: (-float(item[1].get("discriminator_auc_mean") or 0.0), item[0]))
+    lines = ["", "## Discriminator feature importances (diagnostic; AUC drop when the feature is permuted)", ""]
+    for key, row in worst[:IMPORTANCE_REPORT_DATASETS]:
+        lines.append(f"- `{key}` (mean AUC {_number(row.get('discriminator_auc_mean'))})")
+        for unit, features in row["discriminator_importances"].items():
+            top = ", ".join(f"`{f['feature_path']}` {_number(f['importance'])}" for f in features)
+            lines.append(f"  - `{unit}`: {top}")
+    return lines
+
+
+def _attack_coverage(attacks: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Aggregates named check counts into measured shares and outcomes per attack type."""
+    totals: dict[str, dict[str, int]] = defaultdict(lambda: {"measured": 0, "unmeasured": 0, "failed": 0})
+    for name, result in attacks.items():
+        attack = name.partition(".attack.")[2].split("[", 1)[0] or "all"
+        totals[attack]["measured"] += int(result["measured"])
+        totals[attack]["unmeasured"] += int(result["unmeasured"])
+        totals[attack]["failed"] += int(result["failed"])
+    coverage = {}
+    for attack, counts in sorted(totals.items()):
+        total = counts["measured"] + counts["unmeasured"]
+        coverage[attack] = {**counts, "total": total, "measured_share": counts["measured"] / total}
+    return coverage
+
+
+def _attack_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Returns, per simulated attack, over the seeds: how many measured, unmeasured, and failed, and the worst value
+    and CI low of the measured ones."""
+    by_name: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        for name, result in (row.get("privacy_attacks") or {}).items():
+            by_name[name].append(result)
+    summary: dict[str, Any] = {}
+    for name, results in sorted(by_name.items()):
+        measured = [r for r in results if r.get("measured")]
+        entry: dict[str, Any] = {
+            "n": len(results),
+            "measured": len(measured),
+            "unmeasured": len(results) - len(measured),
+            "failed": sum(1 for r in measured if not r.get("passed")),
+            "max_value": max((float(r["value"]) for r in measured), default=None),
+            "max_ci_low": max((float(r["ci_low"]) for r in measured if r.get("ci_low") is not None), default=None),
+        }
+        if any("reference_auc" in r for r in measured):
+            entry["max_reference_auc"] = max(
+                (float(r["reference_auc"]) for r in measured if r.get("reference_auc") is not None), default=None
+            )
+            entry["max_excess"] = max(
+                (float(r["excess"]) for r in measured if r.get("excess") is not None), default=None
+            )
+            entry["max_excess_ci_low"] = max(
+                (float(r["excess_ci_low"]) for r in measured if r.get("excess_ci_low") is not None), default=None
+            )
+        summary[name] = entry
     return summary
 
 
@@ -233,6 +334,7 @@ def render_report(
     if verdict.get("accuracy_metric"):
         lines.extend(["", f"Accuracy metric: `{verdict['accuracy_metric']}`"])
     lines.extend(_discriminator_lines(verdict.get("discriminator")))
+    lines.extend(_importance_lines(summary.get("fidelity") or {}))
     n_star = verdict.get("n_star")
     if isinstance(n_star, dict) and n_star:
         lines.extend(["", "## n* (grid f and realized overall input fraction)", ""])

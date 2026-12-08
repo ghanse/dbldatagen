@@ -36,6 +36,8 @@ class GateResult:
         status: `pass`, `fail`, or `inconclusive`.
         reason: Machine-readable reason code.
         detail: Supporting numbers and intervals.
+        informational: When true, the gate is visible in `reasons` but excluded from the accept/reject combine
+            (soft-gated signals such as unmeasured privacy attacks in phase 1).
     """
 
     name: str
@@ -43,6 +45,7 @@ class GateResult:
     status: Literal["pass", "fail", "inconclusive"]
     reason: str
     detail: dict[str, Any] = field(default_factory=dict)
+    informational: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Returns a JSON-serializable mapping."""
@@ -52,6 +55,7 @@ class GateResult:
             "status": self.status,
             "reason": self.reason,
             "detail": self.detail,
+            **({"informational": True} if self.informational else {}),
         }
 
 
@@ -85,6 +89,7 @@ def evaluate_gates(
     expected = expected_sample_keys(run)
     gates.append(_sample_completeness(speed_records, fidelity_records, expected))
     gates.append(_privacy_guard(fidelity_records, expected))
+    gates.extend(_privacy_attacks_gates(fidelity_records, expected))
     gates.append(_control_guard(run))
 
     accuracy_path: Literal["mean", "targeted"] | None = None
@@ -419,6 +424,95 @@ def _privacy_guard(fidelity_records: Sequence[dict[str, Any]], expected: dict[st
             detail={"failed": failures},
         )
     return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed")
+
+
+def _privacy_attacks_gate(fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]) -> GateResult:
+    """Compatibility wrapper: returns the primary (blocking or sole) privacy-attacks gate."""
+    return _privacy_attacks_gates(fidelity_records, expected)[0]
+
+
+def _privacy_attacks_gates(
+    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]
+) -> list[GateResult]:
+    """Measured attack failures block; unmeasured attacks are a separate informational gate.
+
+    Unmeasured attacks do not flip `privacy_passed` (phase-1 soft gate). They remain visible via per-attack
+    coverage, an unmeasured count, and the informational verdict reason `privacy_attacks_unmeasured`, which
+    never counts as a pass of the attack gate and never flips accept/reject on its own.
+    """
+    detail = _privacy_attack_gate_detail(fidelity_records, expected)
+    failed, has_unmeasured = detail["failed"], bool(detail["unmeasured_samples"] or detail["unmeasured_count"])
+    gates: list[GateResult] = []
+    if failed:
+        gates.append(
+            GateResult(
+                name="privacy_attacks",
+                passed=False,
+                status="fail",
+                reason="privacy_attacks_failed",
+                detail=detail,
+            )
+        )
+    elif not has_unmeasured:
+        gates.append(
+            GateResult(
+                name="privacy_attacks", passed=True, status="pass", reason="privacy_attacks_passed", detail=detail
+            )
+        )
+    if has_unmeasured:
+        gates.append(
+            GateResult(
+                name="privacy_attacks",
+                passed=True,
+                status="inconclusive",
+                reason="privacy_attacks_unmeasured",
+                detail=detail,
+                informational=True,
+            )
+        )
+    return gates
+
+
+def _privacy_attack_gate_detail(
+    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]
+) -> dict[str, Any]:
+    """Aggregates measured failures, unmeasured counts, and per-attack coverage across candidate samples."""
+    from profiler_bench.runner.scorer import attack_coverage  # noqa: PLC0415
+
+    by_key = {_sample_key(record): record for record in fidelity_records}
+    failed: list[str] = []
+    unmeasured_keys: list[str] = []
+    unmeasured_count = 0
+    by_attack: dict[str, dict[str, int | float]] = {}
+    for key in sorted(expected["fidelity"]):
+        if "/candidate/" not in key:
+            continue
+        record = by_key.get(key)
+        if record is None or not record.get("ok"):
+            continue
+        attacks = record.get("privacy_attacks") or {}
+        coverage = attack_coverage(attacks)
+        sample_unmeasured = record.get("privacy_attacks_unmeasured_count")
+        if sample_unmeasured is None:
+            sample_unmeasured = sum(1 for result in attacks.values() if not result.get("measured"))
+        sample_unmeasured = int(sample_unmeasured or 0)
+        unmeasured_count += sample_unmeasured
+        if any(result.get("measured") and not result.get("passed") for result in attacks.values()):
+            failed.append(key)
+        if sample_unmeasured > 0:
+            unmeasured_keys.append(key)
+        for attack, values in coverage.items():
+            aggregate = by_attack.setdefault(attack, {"measured": 0, "unmeasured": 0, "failed": 0, "total": 0})
+            for name in ("measured", "unmeasured", "failed", "total"):
+                aggregate[name] += int(values[name])
+    for values in by_attack.values():
+        values["measured_share"] = int(values["measured"]) / int(values["total"])
+    return {
+        "unmeasured_count": unmeasured_count,
+        "unmeasured_samples": unmeasured_keys,
+        "coverage": by_attack,
+        "failed": failed,
+    }
 
 
 def identical_profiler_builds(run: dict[str, Any]) -> bool:
@@ -1052,11 +1146,12 @@ def _improvement_gate(name: str, ci: BootstrapCI, min_improvement: float, ci_flo
 
 
 def _combine(gates: Sequence[GateResult]) -> Verdict:
-    if any(gate.status == "fail" for gate in gates):
+    blocking = [gate for gate in gates if not gate.informational]
+    if any(gate.status == "fail" for gate in blocking):
         return "rejected"
-    if any(gate.status == "inconclusive" for gate in gates):
+    if any(gate.status == "inconclusive" for gate in blocking):
         return "inconclusive"
-    if all(gate.passed for gate in gates):
+    if all(gate.passed for gate in blocking):
         return "accepted"
     return "inconclusive"
 

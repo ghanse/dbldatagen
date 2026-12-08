@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import string
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, localcontext
@@ -33,14 +33,15 @@ from dbldatagen_profiler.model import (
     LengthStats,
     LogicalType,
     Profile,
+    Quantile,
     RangeConstraint,
     Relationship,
     TableProfile,
     parse_temporal,
 )
 
-from .regex import UnsupportedRegex, generate_regex
 from .report import ReportBuilder, SampleReport
+from .strings import StringMixture, string_mixture
 
 
 @dataclass(frozen=True)
@@ -165,12 +166,95 @@ def _generate_table(table: TableProfile, count: int, seed: int, report: ReportBu
         columns[column.name] = _generate_column(
             column, count, _rng(seed, table.name, column.name), report, path, uniforms.get(column.name)
         )
+    _apply_temporal_pairs(table, columns, seed, report)
     for dependency in table.dependencies or []:
         if dependency.method == DependenceMethod.CORRELATION_RATIO:
             for name in dependency.columns:
                 report.add(f"{table.name}.{name}", "ignored", "dependencies.correlation_ratio")
     _apply_categorical_dependencies(table, columns, seed, report)
     return columns
+
+
+def _apply_temporal_pairs(table: TableProfile, columns: dict[str, list[Any]], seed: int, report: ReportBuilder) -> None:
+    """Couples ordered temporal columns with their published same-row lag distribution."""
+    if not table.temporal_pairs:
+        return
+    by_name = {column.name: column for column in table.columns}
+    positions = {column.name: index for index, column in enumerate(table.columns)}
+    pairs = sorted(
+        table.temporal_pairs,
+        key=lambda pair: (
+            positions[pair.columns[1]],
+            abs(positions[pair.columns[1]] - positions[pair.columns[0]]),
+            positions[pair.columns[0]],
+        ),
+    )
+    generated: set[str] = set()
+    for pair in pairs:
+        earlier_name, later_name = pair.columns
+        if later_name in generated:
+            for name in pair.columns:
+                report.add(f"{table.name}.{name}", "approximated", "temporal_pairs.overlap")
+            continue
+        earlier = columns[earlier_name]
+        later = columns[later_name]
+        later_column = by_name[later_name]
+        eligible = [index for index, values in enumerate(zip(earlier, later, strict=True)) if None not in values]
+        if not eligible:
+            continue
+        rng = _rng(seed, table.name, earlier_name, later_name, "temporal_pair")
+        rng.shuffle(eligible)
+        ordered_count = min(len(eligible), round(pair.ordering_fraction * len(eligible)))
+        ordered = set(eligible[:ordered_count])
+        uniforms = rng.random(len(eligible))
+        lags = [_lag_quantile(float(value), pair.lag_quantiles) for value in uniforms]
+        low, high = _temporal_bounds(later_column)
+        for index, lag in zip(eligible, lags, strict=True):
+            value = _add_lag(earlier[index], lag if index in ordered else -max(lag, 1), later_column.logical_type)
+            if low is not None:
+                value = max(low, value)
+            if high is not None:
+                value = min(high, value)
+            later[index] = value
+        generated.add(later_name)
+        for name in pair.columns:
+            report.add(
+                f"{table.name}.{name}", "used", "temporal_pairs.ordering_fraction", "temporal_pairs.lag_quantiles"
+            )
+
+
+def _lag_quantile(uniform: float, quantiles: list[Quantile]) -> int:
+    """Interpolates an anonymous non-negative microsecond lag from interior quantiles."""
+    ordered = sorted(quantiles, key=lambda quantile: quantile.q)
+    position = uniform
+    if position <= ordered[0].q:
+        return int(ordered[0].value)
+    for left, right in pairwise(ordered):
+        if position <= right.q:
+            fraction = (position - left.q) / (right.q - left.q)
+            return int(max(0, round(int(left.value) + fraction * (int(right.value) - int(left.value)))))
+    return int(ordered[-1].value)
+
+
+def _add_lag(value: Any, microseconds: int, kind: LogicalType) -> Any:  # noqa: ANN401
+    if kind == LogicalType.DATE:
+        if microseconds == 0:
+            return value
+        day = 24 * 60 * 60 * 1_000_000
+        days = max(1, round(abs(microseconds) / day))
+        days = days if microseconds > 0 else -days
+        return value + timedelta(days=days)
+    return value + timedelta(microseconds=microseconds)
+
+
+def _temporal_bounds(column: ColumnProfile) -> tuple[Any | None, Any | None]:
+    stats = column.temporal
+    if stats is None:
+        return None, None
+    return (
+        _literal(stats.min, column) if stats.min is not None else None,
+        _literal(stats.max, column) if stats.max is not None else None,
+    )
 
 
 def _generate_column(
@@ -211,6 +295,31 @@ def _generate_column(
 
 
 def _generate_scalar(
+    column: ColumnProfile,
+    count: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+    uniforms: np.ndarray | None,
+) -> list[Any]:
+    with localcontext() as context:
+        context.prec = max(context.prec, _decimal_precision(column))
+        return _scalar_values(column, count, rng, report, path, uniforms)
+
+
+def _decimal_precision(column: ColumnProfile) -> int:
+    """Returns the Decimal context precision that keeps a decimal column's arithmetic exact at its scale.
+
+    Interpolating between two values of a column multiplies a span of `precision` digits by a float fraction of up
+    to 17 significant digits and adds an offset of `scale` fraction digits, so that much precision rounds only far
+    below the column's quantum. Non-decimal columns need no more than the default.
+    """
+    if column.logical_type != LogicalType.DECIMAL:
+        return 0
+    return (column.precision or _MAX_DECIMAL_PRECISION) + (column.scale or 0) + _FLOAT_DIGITS
+
+
+def _scalar_values(
     column: ColumnProfile,
     count: int,
     rng: np.random.Generator,
@@ -259,7 +368,7 @@ def _apply_repetition(
     report: ReportBuilder,
     path: str,
 ) -> list[Any]:
-    """Assigns anonymous generated values to rows with the declared frequency-of-frequencies."""
+    """Relabels the generated values so their frequency-of-frequencies matches the declared buckets."""
     buckets = column.repetition or []
     if not buckets or not count:
         return values
@@ -291,22 +400,166 @@ def _apply_repetition(
     while int(maximums.sum()) < count:
         minimums = np.append(minimums, buckets[-1].min)
         maximums = np.append(maximums, buckets[-1].max if buckets[-1].max is not None else count)
-    counts = minimums.copy()
+    capacity = _integer_capacity(column)
+    if capacity is not None and len(minimums) > capacity:
+        positions = np.linspace(0, len(minimums) - 1, capacity, dtype=int)
+        minimums, maximums = minimums[positions], maximums[positions]
+        report.add(path, "approximated", "repetition.distinct_count")
+    if int(maximums.sum()) < count:
+        maximums[-1] = count
+        report.add(path, "approximated", "repetition.distinct_count")
+    atoms = _repetition_atoms(column, values, len(minimums), rng, report, path)
+    ranked = [value for value, _ in atoms]
+    if not ranked:
+        report.add(path, "unmet", "repetition")
+        return values
+    if len(ranked) < len(minimums):
+        positions = np.linspace(0, len(minimums) - 1, len(ranked), dtype=int)
+        minimums, maximums = minimums[positions], maximums[positions]
+        maximums[-1] = count
+        report.add(path, "approximated", "repetition.distinct_count")
+    order = np.argsort(-minimums, kind="stable")
+    minimums, maximums = minimums[order], maximums[order]
+    counts = np.clip(np.array([repeats for _, repeats in atoms[: len(minimums)]]), minimums, maximums)
     _adjust_variable_counts(counts, count, minimums, maximums, rng)
-    pool: list[Any] = []
-    for index in range(len(counts)):
-        candidate = values[index % len(values)]
-        if candidate in pool:
-            candidate = _unique_value(candidate, index, column, pool)
-            while candidate in pool:
-                candidate = _unique_value(candidate, index + len(pool), column, pool)
-        pool.append(candidate)
-    result = [value for value, repeats in zip(pool, counts, strict=True) for _ in range(int(repeats))]
-    rng.shuffle(result)
+    result = _relabel(column, values, ranked, [int(repeats) for repeats in counts])
     report.add(path, "used", "repetition")
     if column.distinct_count is not None:
         report.add(path, "used", "distinct_count")
     return result
+
+
+def _repetition_atoms(
+    column: ColumnProfile,
+    values: list[Any],
+    target: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[tuple[Any, int]]:
+    """Returns distinct generated values with their generated counts, most frequent first, topped up to `target`.
+
+    Nulls and values outside published integer bounds are skipped. Top-up values come from the column's normal
+    generator and have count 0.
+    """
+    bounds = _integer_bounds(column)
+    frequencies: Counter[Any] = Counter()
+    if bounds is None or _has_integer_distribution(column):
+        frequencies.update(
+            value for value in values if value is not None and (bounds is None or bounds[0] <= value <= bounds[1])
+        )
+    atoms = frequencies.most_common()
+    if len(atoms) < target:
+        extra = _distinct_repetition_values(column, target + len(atoms), rng, report, path)
+        atoms += [(value, 0) for value in extra if value not in frequencies][: target - len(atoms)]
+    return atoms
+
+
+def _relabel(column: ColumnProfile, values: list[Any], ranked: list[Any], counts: list[int]) -> list[Any]:
+    """Relabels rows so the i-th most frequent generated value occurs `counts[i]` times.
+
+    Ordered columns get the target values in row-rank order, so copula ranks are kept. Other columns keep every row
+    they can and move released rows to under-represented values in frequency-rank order.
+    """
+    result = list(values)
+    if _is_ordered(column):
+        targets = sorted(value for value, repeats in zip(ranked, counts, strict=False) for _ in range(repeats))
+        for index, value in zip(sorted(range(len(values)), key=values.__getitem__), targets, strict=True):
+            result[index] = value
+        return result
+    rank = {value: index for index, value in enumerate(ranked)}
+    goal = dict(zip(ranked, counts, strict=False))
+    rows: dict[Any, list[int]] = defaultdict(list)
+    for index, value in enumerate(values):
+        rows[value].append(index)
+    released = [index for value, indexes in rows.items() for index in indexes[goal.get(value, 0) :]]
+    released.sort(key=lambda index: rank.get(values[index], len(rank)))
+    slots = [value for value in ranked for _ in range(goal.get(value, 0) - len(rows.get(value, [])))]
+    for index, value in zip(released, slots, strict=True):
+        result[index] = value
+    return result
+
+
+def _distinct_repetition_values(
+    column: ColumnProfile,
+    target: int,
+    rng: np.random.Generator,
+    report: ReportBuilder,
+    path: str,
+) -> list[Any]:
+    """Draws distinct repetition atoms from the column's normal value generator."""
+    bounds = _integer_bounds(column)
+    pool: list[Any] = []
+    seen: set[Any] = set()
+
+    def accept(candidates: Iterable[Any]) -> None:
+        for candidate in candidates:
+            if candidate is None or candidate in seen:
+                continue
+            if bounds is not None and not bounds[0] <= candidate <= bounds[1]:
+                continue
+            seen.add(candidate)
+            pool.append(candidate)
+            if len(pool) == target:
+                return
+
+    generator_column = column.model_copy(update={"repetition": None, "distinct_count": None})
+    if bounds is not None and not _has_integer_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
+        accept(bounds[0] + index for index in range(target))
+        return pool
+    stalled = 0
+    while len(pool) < target and stalled < 8:
+        before = len(pool)
+        batch_size = max(32, (target - len(pool)) * 4)
+        if column.logical_type == LogicalType.STRING:
+            candidates = _string_values(generator_column, batch_size, rng, report, path)
+        else:
+            candidates = _ordered_values(generator_column, batch_size, rng, report, path, None)
+        accept(candidates)
+        stalled = stalled + 1 if len(pool) == before else 0
+    if len(pool) < target and bounds is not None and _has_integer_range_distribution(column):
+        report.add(path, "approximated", "repetition.integer_sequence")
+        accept(bounds[0] + index for index in range(target))
+    return pool
+
+
+def _has_integer_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(stats and (stats.histogram or stats.quantiles or (stats.min is not None and stats.max is not None)))
+
+
+def _has_integer_range_distribution(column: ColumnProfile) -> bool:
+    stats = column.numeric
+    return bool(
+        stats and not stats.histogram and not stats.quantiles and stats.min is not None and stats.max is not None
+    )
+
+
+def _integer_capacity(column: ColumnProfile) -> int | None:
+    bounds = _integer_bounds(column)
+    return None if bounds is None else bounds[1] - bounds[0] + 1
+
+
+def _integer_bounds(column: ColumnProfile) -> tuple[int, int] | None:
+    limits = {
+        LogicalType.INT8: (-(2**7), 2**7 - 1),
+        LogicalType.INT16: (-(2**15), 2**15 - 1),
+        LogicalType.INT32: (-(2**31), 2**31 - 1),
+        LogicalType.INT64: (-(2**63), 2**63 - 1),
+        LogicalType.UINT8: (0, 2**8 - 1),
+        LogicalType.UINT16: (0, 2**16 - 1),
+        LogicalType.UINT32: (0, 2**32 - 1),
+        LogicalType.UINT64: (0, 2**64 - 1),
+    }
+    if column.logical_type not in limits:
+        return None
+    low, high = limits[column.logical_type]
+    if column.numeric and column.numeric.min is not None:
+        low = max(low, int(_literal(column.numeric.min, column)))
+    if column.numeric and column.numeric.max is not None:
+        high = min(high, int(_literal(column.numeric.max, column)))
+    return low, high
 
 
 def _ordered_values(
@@ -335,9 +588,11 @@ def _ordered_values(
     report.add(path, "used", "numeric.top_values")
 
     remaining = count - len(atoms)
-    remaining_uniforms = uniforms[-remaining:] if uniforms is not None and remaining else None
     atom_set = set(atoms)
-    residual = _ordered_residual(column, remaining, rng, report, path, remaining_uniforms, top_values)
+    # Build the complete empirical inverse CDF, then assign its ordered values
+    # by copula-uniform rank. This keeps exact atom counts without disconnecting
+    # atom rows from the dependence model.
+    residual = _ordered_residual(column, remaining, rng, report, path, None, top_values)
     if len(residual) < remaining:
         atom_counts = _largest_remainder_counts(top_values, count)
         atoms = [
@@ -355,8 +610,11 @@ def _ordered_values(
             pool = [unique[index] for index in positions]
             residual = [*pool, *[pool[int(index)] for index in rng.integers(0, len(pool), len(residual) - target)]]
         report.add(path, "used", "distinct_count")
-    result = [*atoms, *residual]
-    rng.shuffle(result)
+    ordered = sorted([*atoms, *residual])
+    assignment_uniforms = rng.random(count) if uniforms is None else uniforms
+    result = ordered.copy()
+    for index, value in zip(np.argsort(assignment_uniforms, kind="stable"), ordered, strict=True):
+        result[int(index)] = value
     return result
 
 
@@ -679,11 +937,11 @@ def _exact_between(
     if column.logical_type in _INTEGER_TYPES:
         lower, upper = int(low), int(high)
         width = upper - lower + int(closed)
-        return lower if width <= 0 else lower + min(width - 1, int(uniform * width))
+        return lower if width <= 0 else lower + min(width - 1, _unit_offset(uniform, width))
     quantum = Decimal(1).scaleb(-(column.scale or 0))
     lower, upper = int(low / quantum), int(high / quantum)
     width = upper - lower + int(closed)
-    units = lower if width <= 0 else lower + min(width - 1, int(uniform * width))
+    units = lower if width <= 0 else lower + min(width - 1, _unit_offset(uniform, width))
     return _convert_exact(Decimal(units) * quantum, column)
 
 
@@ -705,12 +963,20 @@ def _exact_between_excluding(
     available = width - len(omitted)
     if available <= 0:
         raise ValueError("numeric.top_values remove all values from a non-empty residual histogram bin")
-    rank = min(available - 1, int(uniform * available))
+    rank = min(available - 1, _unit_offset(uniform, available))
     unit = rank
     for offset in omitted:
         if offset <= unit:
             unit += 1
     return _convert_exact(Decimal(lower + unit) * quantum, column)
+
+
+def _unit_offset(uniform: float, width: int) -> int:
+    """Returns `floor(uniform * width)`, exactly for widths beyond the integers a float represents."""
+    if width <= _FLOAT_EXACT_INTEGERS:
+        return int(uniform * width)
+    numerator, denominator = uniform.as_integer_ratio()
+    return numerator * width // denominator
 
 
 def _convert_exact(value: Decimal, column: ColumnProfile) -> int | Decimal:
@@ -733,26 +999,16 @@ def _string_values(
     if top_values:
         report.add(path, "used", "string.top_values")
     remaining = max(0, count - len(result))
-    patterns = stats.patterns if stats and stats.patterns else []
-    weights = np.asarray([pattern.coverage for pattern in patterns], dtype=float)
-    if weights.size and weights.sum() > 0:
-        weights /= weights.sum()
-        report.add(path, "used", "string.patterns")
+    if stats and stats.patterns:
+        result.extend(_pattern_values(column, remaining, rng, report, path))
+        rng.shuffle(result)
+        return result[:count]
     length = stats.length if stats else None
     if length:
         report.add(path, "used", "string.length")
     for _index in range(remaining):
-        target_length = _draw_length(length, rng)
-        if patterns:
-            pattern = patterns[int(rng.choice(len(patterns), p=weights))].regex
-            try:
-                max_length = length.max if length and length.max is not None else target_length
-                result.append(generate_regex(pattern, rng, max_length=max(max_length, 1)))
-                continue
-            except (UnsupportedRegex, re.error):
-                report.add(path, "unmet", f"string.patterns:{pattern}")
-        result.append("".join(rng.choice(list(string.ascii_lowercase), max(target_length, 1))))
-    if remaining and not patterns:
+        result.append("".join(rng.choice(list(string.ascii_lowercase), max(_draw_length(length, rng), 1))))
+    if remaining:
         report.add(path, "approximated", "string.random_fallback")
     if column.distinct_count and remaining:
         target_other = max(1, min(remaining, column.distinct_count.value - len(top_values)))
@@ -764,6 +1020,73 @@ def _string_values(
         report.add(path, "used", "distinct_count")
     rng.shuffle(result)
     return result[:count]
+
+
+def _pattern_values(
+    column: ColumnProfile, count: int, rng: np.random.Generator, report: ReportBuilder, path: str
+) -> list[str]:
+    """Draws `count` values from the column's pattern mixture, holding the distinct count when one is published."""
+    stats = column.string
+    assert stats is not None
+    mixture = _column_mixture(column)
+    report.add(path, "used", "string.patterns")
+    if stats.length:
+        report.add(path, "used", "string.length")
+    for regex in mixture.unsupported:
+        report.add(path, "unmet", f"string.patterns:{regex}")
+    if mixture.residual > 0:
+        report.add(path, "approximated", "string.pattern_residual")
+    values = [mixture.draw(rng) for _ in range(count)]
+    if column.distinct_count and count:
+        top = len(stats.top_values or [])
+        values, held = _hold_distinct(values, max(1, min(count, column.distinct_count.value - top)), mixture, rng)
+        report.add(path, "used" if held else "unmet", "distinct_count")
+    return values
+
+
+def _column_mixture(column: ColumnProfile) -> StringMixture:
+    stats = column.string
+    assert stats is not None
+    return string_mixture(stats, sum(item.frequency for item in stats.top_values or []))
+
+
+def _hold_distinct(
+    values: list[str], target: int, mixture: StringMixture, rng: np.random.Generator
+) -> tuple[list[str], bool]:
+    """Returns `values` with `target` distinct values where reachable, every value from the mixture, and whether
+    `target` was reached.
+
+    Extra distinct values are folded onto the first `target`; missing ones replace repeats with fresh values.
+    """
+    pool = list(dict.fromkeys(values))
+    if len(pool) > target:
+        kept = pool[:target]
+        allowed = set(kept)
+        return [value if value in allowed else kept[int(rng.integers(len(kept)))] for value in values], True
+    taken = set(pool)
+    seen: set[str] = set()
+    result = []
+    missing = target - len(pool)
+    for value in values:
+        chosen = value
+        if value in seen and missing > 0:
+            fresh = _fresh_value(mixture, rng, taken)
+            if fresh is not None:
+                taken.add(fresh)
+                missing -= 1
+                chosen = fresh
+        seen.add(chosen)
+        result.append(chosen)
+    return result, missing <= 0
+
+
+def _fresh_value(mixture: StringMixture, rng: np.random.Generator, taken: set[str]) -> str | None:
+    """Returns a mixture value not in `taken`: a random draw, else the first unused value in enumeration order."""
+    for _ in range(_FRESH_ATTEMPTS):
+        value = mixture.draw(rng)
+        if value not in taken:
+            return value
+    return mixture.first_unused(taken)
 
 
 def _draw_length(stats: LengthStats | None, rng: np.random.Generator) -> int:
@@ -1167,6 +1490,11 @@ def _apply_keys(table: TableProfile, columns: dict[str, list[Any]], report: Repo
                 column = next(column for column in table.columns if column.name == last)
                 columns[last][index] = _unique_value(columns[last][index], index, column, columns[last])
                 value = tuple(columns[name][index] for name in key.columns)
+                if value in seen or (key is table.primary_key and any(item is None for item in value)):
+                    unmet = True
+                    report.add(
+                        f"{table.name}.{last}", "unmet", "primary_key" if key is table.primary_key else "unique_keys"
+                    )
             seen.add(value)
         for name in key.columns:
             if not unmet:
@@ -1176,6 +1504,9 @@ def _apply_keys(table: TableProfile, columns: dict[str, list[Any]], report: Repo
 def _unique_value(value: Any, index: int, column: ColumnProfile, existing: list[Any]) -> Any:  # noqa: ANN401, PLR0911
     kind = column.logical_type
     if kind == LogicalType.STRING:
+        if column.string and column.string.patterns:
+            fresh = _fresh_value(_column_mixture(column), np.random.default_rng(index), set(existing))
+            return value if fresh is None else fresh
         return f"{value or ''}_{index}"
     if kind in _INTEGER_TYPES:
         present = [item for item in existing if item is not None]
@@ -2114,5 +2445,9 @@ _INTEGER_TYPES = {
     LogicalType.UINT32,
     LogicalType.UINT64,
 }
+_MAX_DECIMAL_PRECISION = 38
+_FRESH_ATTEMPTS = 64
+_FLOAT_DIGITS = 17
+_FLOAT_EXACT_INTEGERS = 2**53
 _TEMPORAL_TYPES = {LogicalType.DATE, LogicalType.TIME, LogicalType.TIMESTAMP, LogicalType.TIMESTAMP_NTZ}
 _ORDERED_TYPES = _INTEGER_TYPES | {LogicalType.FLOAT32, LogicalType.FLOAT64, LogicalType.DECIMAL} | _TEMPORAL_TYPES

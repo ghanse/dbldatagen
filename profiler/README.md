@@ -56,9 +56,9 @@ names fail loudly. Allowed groups:
 
 | Group | Scope |
 |---|---|
-| `string_fidelity` | String length variance and later string work |
-| `categorical_structure` | Categorical pair dependence and wide categorical levels |
-| `numeric_fidelity` | k-safe numeric atoms |
+| `string_fidelity` | String length spread; string patterns split by a shared run length |
+| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
+| `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
 With a group off, profile output is byte-identical to a build without that group's code. Use
@@ -66,11 +66,22 @@ With a group off, profile output is byte-identical to a build without that group
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
 behaviour kept) or the group is discarded (code deleted).
 
+`categorical_structure` adds categorical pairs and wide categorical levels (see
+[Categorical structure](#categorical-structure-categorical_structure-flag)).
+
 `identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
 have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
 values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
-extra Spark job per table with an eligible column. The other groups are empty plumbing and do not change profiles.
+extra Spark job per table with an eligible column.
+
+`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, with at least
+`privacy.min_value_count` non-null values, and lets each string
+shape split once into two patterns by a run length that most of its rows share, such as house numbers that are mostly
+four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one `\d{1,4}[ ][A-Z][a-z]{3,5}`.
+Both parts need at least `privacy.min_value_count` rows, and each must pass the same language and short-code rules as any
+other pattern, so splits add no literals and no smaller languages than those rules allow. It adds no Spark job.
+The other groups are empty plumbing and do not change profiles.
 
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
@@ -94,6 +105,53 @@ Values are omitted when enumerations are suppressed or PII detection is disabled
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
 threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
 high-dimensional combinations of individually frequent literals from recreating rare row pairs.
+
+### Categorical structure (`categorical_structure` flag)
+
+With the flag on, three changes apply. The first two use the `max_top_values` cap for eligibility.
+
+- **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
+  emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
+  position. Up to 50 eligible columns, a column is admitted only when, for every already admitted column and for every
+  integer column with 2 to 64 distinct values or boolean column in the same level (the sampler reproduces those values
+  exactly), independent sampling of the two would put at most 0.005 of its mass on real cells with fewer than
+  `privacy.min_value_count` rows.
+  Zero-count cells count as below k, which rejects duplicate columns and other structural zeros. Every cell involving a
+  residual bucket also counts as below k, because patterns can regenerate a real tail value while the bucket hides its
+  exact joint count. Above 50 columns, columns are admitted while the product of their cardinalities stays within
+  `row_count // privacy.min_value_count`. A candidate's pair with a partner is skipped when marginals alone prove it
+  safe (a cell holds at least `n_a + n_v - row_count` rows). A candidate with more than 16 partners that cannot be
+  proven safe this way, booleans included, is not admitted. All of a level's remaining pairs, at most
+  `50 * 49 / 2 + 50 * 16 = 2,025`, are counted in one stream of 300-pair grouped scans over the cached level frame,
+  so at most seven scans. On small tables this admits little: at 500 rows, `nested.wide` admits no extra column.
+- **Categorical pairs.** The engine measures bias-corrected Cramér's V for at most 32 pairs of top-level string or
+  boolean columns with 2 to `max_top_values` distinct values, chosen in schema-distance order and counted in one
+  grouped job per table. ID/key-named columns, detected direct identifiers, secrets, and free text, columns covered by
+  a non-`keep` PII rule, detected two-column quasi-identifier sets, and pairs of two detected quasi-identifiers are not
+  candidates. V uses only non-null cells with at least `privacy.min_value_count` rows; pairs with V below 0.1 are
+  omitted, and each column joins at most one emitted pair, the strongest. A pair is emitted only when its worst-case
+  coupled mass `p_a * p_b + V * min(p_a, p_b)`, summed over its below-k cells in the sampler's buckets (emitted top
+  values or booleans, a residual bucket, and null), stays within 0.005. Here, unlike wide-level admission, zero-count
+  cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
+  `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
+  can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+- **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
+  patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
+  already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
+  a small FK lookup: the column must be a discovered foreign key (not a primary/unique key), its parent key's distinct
+  count must be at most `max_top_values`, both the child and parent key names (lowercased) must equal an allowlisted
+  lookup concept (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
+  `type`, `segment`, `channel`, `tier`, `department`) — whole-name match only, no token or substring matching —
+  neither name may be id/key-like (`id`, `key`, `*_id`, `*_key`), and every emitted value must be categorical-shaped
+  (letters, spaces, and basic punctuation only — no digits). Lexical shape alone cannot tell `France` from `Alice`,
+  so all-letter usernames, handles, person-name dimensions, and non-allowlisted labels stay suppressed. Exact
+  `country`→`country` / `status`→`status` FKs qualify; `user_type`, `customer_status`, `owner_country`,
+  `customer`→`customer`, `username`→`username`, `customer`→`customer_id`, short alphanumeric ids like `C1042`, and
+  UUID / numeric-string FKs stay suppressed even when k-safe. Direct identifiers, secrets, free text, and
+  PII-policy columns never publish literals here — profile-time protection clears them first. Numeric and temporal
+  key extrema stay suppressed either way. Flag off keeps byte-identical key suppression.
+
+The 0.005 margin is half of the frozen guard's 0.01 copy-rate excess threshold.
 
 ### String patterns
 
@@ -122,7 +180,7 @@ exact emits no patterns.
 
 On columns detected as direct identifiers, secrets, or free text, covered by a PII policy rule, or named with a dot
 (their dotted PII path is ambiguous), and on every column when PII detection is off, patterns carry no data
-characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : + ( )` and the space,
+characters as literals: letters and digits are always classes, structural punctuation (`@ . - _ / : + ( ) ,` and the space,
 written `[ ]`) stays literal because it is formatting rather than data, other punctuation becomes `[^\w\s]`, other
 whitespace becomes `\s`, and other non-ASCII characters become `.`. Elsewhere, other characters stay literal (each occurs in every row of a
 shape with at least `min_value_count` rows), spaces are written `[ ]`, and other whitespace `\s`. Patterns use only
@@ -320,6 +378,19 @@ however they are partitioned or ordered; the cost is a single-task sort of up to
 level, a cap chosen to bound that sort's time and memory on wide tables. Columns and pairs above the threshold share one
 distributed aggregate; their moments and quantiles may vary slightly from run to run. Counts, distinct counts, min, max,
 and histograms are exact and stay in the distributed aggregates.
+
+`percentile_approx` computes through double, which loses digits beyond 15 and overflows at the `decimal(38, s)`
+extremes, so such columns publish no quantiles by default. With `numeric_fidelity`, decimals with precision above 15
+and at most 1,000,000 non-null values take exact quantiles in the same single-task aggregate instead: the value at the
+nearest rank `max(1, ceil(q * non_null))` of their sorted values for every grid point, then the same k thinning and
+extremes suppression. The sort holds the column's non-null values in memory in that one task.
+
+With the `numeric_fidelity` feature enabled on Spark 4.1+, numeric columns with 2 to 1,024 exact distinct values also
+use folded `approx_top_k` counts from the existing aggregate. The profiler emits typed `numeric.top_values` only when
+values occurring at least k times cover at least 90% of the non-null rows; remaining mass continues to use the
+column's histogram or quantiles. Under suppressed extremes, exact min and max values are removed before the coverage
+gate. Int64 and decimal atoms use the same lossless string encoding as other numeric literals, and PII-protected
+columns publish no atoms.
 
 Integer columns with 2 to 64 distinct values get an exact histogram instead of quantiles. Spark 4.1+ folds their
 counts into the same chunked aggregate as string counts; older sessions use one grouped fallback job per table or

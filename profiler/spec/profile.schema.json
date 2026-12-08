@@ -1797,6 +1797,21 @@
           ],
           "default": null,
           "title": "Quasi Identifier Sets"
+        },
+        "temporal_pairs": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/TemporalPair"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Temporal Pairs"
         }
       },
       "required": [
@@ -1805,6 +1820,52 @@
         "columns"
       ],
       "title": "TableProfile",
+      "type": "object"
+    },
+    "TemporalPair": {
+      "description": "Privacy-safe same-row ordering and lag distribution for two temporal columns.\n\nLag values are integer microseconds. Only interior quantiles are allowed, so the\nexact minimum and maximum lag are never published.",
+      "properties": {
+        "columns": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Columns",
+          "type": "array"
+        },
+        "paired_count": {
+          "minimum": 0,
+          "title": "Paired Count",
+          "type": "integer"
+        },
+        "ordering_fraction": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Ordering Fraction",
+          "type": "number"
+        },
+        "lag_quantiles": {
+          "items": {
+            "$ref": "#/$defs/Quantile"
+          },
+          "minItems": 1,
+          "title": "Lag Quantiles",
+          "type": "array"
+        }
+      },
+      "required": [
+        "columns",
+        "paired_count",
+        "ordering_fraction",
+        "lag_quantiles"
+      ],
+      "title": "TemporalPair",
       "type": "object"
     },
     "TemporalStats": {

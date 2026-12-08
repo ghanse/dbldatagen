@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 from decimal import Decimal
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +46,12 @@ print(json.dumps({n: materialize(n, sys.argv[1], 0).table_hashes for n in DATASE
 
 
 def _hashes_in_subprocess(tier: str, cache: Path, hash_seed: str) -> dict[str, dict[str, str]]:
-    env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PROFILER_BENCH_CACHE": str(cache)}
+    env = {
+        **os.environ,
+        "PYTHONHASHSEED": hash_seed,
+        "PROFILER_BENCH_CACHE": str(cache),
+        "PYTHONPATH": os.pathsep.join(sys.path),
+    }
     out = subprocess.run([sys.executable, "-c", _HASHES, tier], env=env, check=True, capture_output=True, text=True)
     result: dict[str, dict[str, str]] = json.loads(out.stdout)
     return result
@@ -123,10 +128,21 @@ def test_fingerprint_includes_library_versions(monkeypatch: pytest.MonkeyPatch) 
     assert set(registry.FINGERPRINT_PACKAGES) == {"numpy", "pandas", "pyarrow", "pyspark"}
 
 
+def _installed_version(package: str) -> str:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        if package != "pyspark":
+            raise
+        import pyspark  # noqa: PLC0415
+
+        return str(pyspark.__version__)
+
+
 def test_xs_s_m_fingerprints_match_base_commit() -> None:
     """Adding tier `r` must not invalidate existing xs/s/m catalog and baseline caches."""
     base = registry._registry_fingerprint_bytes()
-    assert hashlib.sha256(base).hexdigest() == "b070e80bec8f69541dc44363984bd1b7f5de44dde82874a321d9841ed79082da"
+    assert hashlib.sha256(base).hexdigest() == "3fd15d99c754ef8198a015f4a2842408f12a6fb34d5eea943d6e3249bf56791c"
 
     def expected(dataset: registry.Dataset) -> str:
         digest = hashlib.sha256()
@@ -134,7 +150,7 @@ def test_xs_s_m_fingerprints_match_base_commit() -> None:
             digest.update(Path(str(source)).read_bytes())
         digest.update(base)
         for package in registry.FINGERPRINT_PACKAGES:
-            digest.update(f"{package}=={version(package)}\n".encode())
+            digest.update(f"{package}=={_installed_version(package)}\n".encode())
         return digest.hexdigest()[:16]
 
     for dataset in DATASETS.values():

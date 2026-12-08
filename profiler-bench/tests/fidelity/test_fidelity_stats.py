@@ -210,18 +210,22 @@ def test_every_count_entry_point_takes_the_budget() -> None:
         (r"[a-z]{4,6}@[a-z]{4,7}\.[a-z]{3,4}", True),
         (r"\d{3} \d{3}-\d{4}", True),
         (r"\(\d{3}\)[ ]\d{3}-\d{4}", True),
+        (r"[A-Za-z]{2,15},[ ]{1,2}[A-Za-z]{2,12}", True),
         (r"\.", True),
         (r"\+", True),
         (r"\(", True),
         (r"\)", True),
         (r"\-", True),
+        (r",", True),
         (r"[ ]", True),
         (r"[@]", True),
+        (r"[,]", True),
         (r"john@[a-z]+\.com", False),
         (r"[a-z]+@gmail\.com", False),
         (r"\d{3}-555-\d{4}", False),
         (r"[jJ][oO][hH][nN]@x\.com.*", False),
         (r"(?:(j)(o)(h)(n)[@](x)[.](c)(o)(m)|[a-z0-9@.]{10})", False),
+        (r"Smith,[ ]{1,2}[A-Za-z]{2,12}", False),
     ],
 )
 def test_is_generalized(pattern: str, generalized: bool) -> None:
@@ -285,3 +289,20 @@ def test_expand_branches_splits_decoy_alternation() -> None:
 )
 def test_required_literals(pattern: str, required: list[str]) -> None:
     assert regex.required_literals(pattern) == required
+
+
+def test_permutation_importances_rank_the_shifted_feature_and_leave_the_scores_alone() -> None:
+    rng = np.random.default_rng(0)
+    real, synth = rng.normal(size=(2000, 3)), rng.normal(size=(2000, 3)) + np.array([0.0, 3.0, 0.0])
+    folds = (stats.entity_folds([pd.Series(np.arange(2000))], 0), stats.entity_folds([pd.Series(np.arange(2000))], 0))
+    flags = np.zeros(3, dtype=bool)
+    plain = stats.discriminate(real, synth, flags, folds, 0, 100, 50, 10)
+    ranked = stats.discriminate(real, synth, flags, folds, 0, 100, 50, 10, 2, 0.75)
+    again = stats.discriminate(real, synth, flags, folds, 0, 100, 50, 10, 2, 0.75)
+    above = stats.discriminate(real, synth, flags, folds, 0, 100, 50, 10, 2, 1.0)
+    assert plain is not None and ranked is not None and again is not None and above is not None
+    assert plain.importances is None and above.importances is None
+    assert (ranked.auc, ranked.log_loss, ranked.histogram) == (plain.auc, plain.log_loss, plain.histogram)
+    assert ranked.importances is not None and len(ranked.importances) == 2
+    assert ranked.importances[0][0] == 1 and ranked.importances[0][1] > 0.3
+    assert ranked.importances == again.importances

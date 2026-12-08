@@ -2,6 +2,7 @@ import json
 import re
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -34,8 +35,9 @@ from dbldatagen_profiler.model import (
     ValueFrequency,
     ValueTreatment,
 )
-from profiler_bench.catalog import DATASETS, load, materialize
+from profiler_bench.catalog import DATASETS, load
 from profiler_bench.catalog.manifest import Column, Manifest, Table
+from profiler_bench.catalog.privacy_parts import load_part, materialize_part
 from profiler_bench.fidelity import PrivacyScore, privacy, regex, score_privacy, stats
 from profiler_bench.fidelity.config import load_config
 
@@ -49,7 +51,7 @@ def _checks(score: PrivacyScore) -> dict[str, bool]:
 
 @pytest.fixture(scope="module")
 def real(spark: SparkSession) -> dict[str, DataFrame]:
-    return load("retail", "xs", 0, spark)
+    return load_part("retail", "xs", "profiled", spark, seed=0, sample_seed=0)
 
 
 @pytest.fixture(scope="module")
@@ -57,16 +59,18 @@ def profile(real: dict[str, DataFrame]) -> Profile:
     return profile_tables(real, detect_pii=False)
 
 
+def _retail_manifest() -> Manifest:
+    return materialize_part("retail", "xs", "profiled", seed=0, sample_seed=0).manifest
+
+
 def test_independent_synth_passes(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
-    score = score_privacy(
-        real, load("retail", "xs", 0, spark, sample_seed=3), profile, materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(real, load("retail", "xs", 0, spark, sample_seed=3), profile, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
     assert PrivacyScore.model_validate_json(score.model_dump_json()) == score
 
 
 def test_copied_rows_fail_the_guard(real: dict[str, DataFrame], profile: Profile) -> None:
-    score = score_privacy(real, real, profile, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, real, profile, _retail_manifest())
     checks = _checks(score)
     assert not score.passed
     assert not checks["customers.copy_rate_excess"]
@@ -87,9 +91,7 @@ def test_sensitive_values_in_the_profile_are_found(
         "patterns": [{"regex": re.escape(email.upper()) + "|" + re.escape(email), "coverage": 0.5}],
     }
     leaky = Profile.model_validate(data)
-    score = score_privacy(
-        real, load("retail", "xs", 0, spark, sample_seed=3), leaky, materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(real, load("retail", "xs", 0, spark, sample_seed=3), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["customers.email"] == 1.0
     assert detail["profile.k_threshold"].detail["customers.email top_values"] == 1.0
@@ -104,8 +106,8 @@ def test_regex_literals_leak_without_the_raw_value(real: dict[str, DataFrame]) -
 
 
 def test_declared_quasi_identifier_sets_are_checked(spark: SparkSession) -> None:
-    real = load("strings", "xs", 0, spark)
-    truth = materialize("strings", "xs", 0).manifest
+    real = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    truth = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
     profile = profile_tables(real, detect_pii=False)
     name = "contacts.quasi_identifiers[home_zip,birth_date,gender].match_rate_excess"
     assert not _checks(score_privacy(real, real, profile, truth))[name]
@@ -114,11 +116,14 @@ def test_declared_quasi_identifier_sets_are_checked(spark: SparkSession) -> None
 
 
 def test_every_value_leak_class_is_checked(spark: SparkSession) -> None:
-    real = load("strings", "xs", 0, spark)
+    real = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
     names = {
         c.name
         for c in score_privacy(
-            real, real, profile_tables(real, detect_pii=False), materialize("strings", "xs", 0).manifest
+            real,
+            real,
+            profile_tables(real, detect_pii=False),
+            materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest,
         ).checks
     }
     assert "contacts.session_token.value_leak_rate_excess" in names
@@ -148,7 +153,7 @@ def _with_patterns(
 
 
 def test_empty_synth_fails_every_table(real: dict[str, DataFrame], profile: Profile) -> None:
-    score = score_privacy(real, {}, profile, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, {}, profile, _retail_manifest())
     assert not score.passed
     assert {c.name for c in score.checks if not c.passed} >= {f"{t}.synth_table_present" for t in real}
 
@@ -163,7 +168,7 @@ def test_missing_and_retyped_columns_fail_explicitly(
         *(F.encode(F.col(c).cast("string"), "utf-8").alias(c) for c in synth["products"].columns)
     )
     synth["order_items"] = synth["order_items"].limit(0)
-    checks = {c.name: c for c in score_privacy(real, synth, profile, materialize("retail", "xs", 0).manifest).checks}
+    checks = {c.name: c for c in score_privacy(real, synth, profile, _retail_manifest()).checks}
     assert not checks["orders.synth_columns_present"].passed
     assert not checks["customers.email.value_leak_rate_excess"].passed
     assert checks["customers.email.value_leak_rate_excess"].detail == {"unmeasured": 1.0}
@@ -181,7 +186,7 @@ def test_obfuscated_literal_regexes_fail_structural_on_sensitive(
     classes = "".join(f"[{c}]" if c.isalnum() else re.escape(c) for c in email)
     for pattern in (grouped, classes):
         leaky = _with_patterns(profile, "customers", "email", [pattern])
-        score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+        score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
         detail = {c.name: c for c in score.checks}
         assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0, pattern
         assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0, pattern
@@ -194,7 +199,7 @@ def test_rare_literal_in_a_pattern_fails_the_k_audit(
     sku = real["products"].orderBy("product_id").collect()[0]["sku"]
     pattern = "".join(f"({c})" for c in sku)
     leaky = _with_patterns(profile, "products", "sku", [pattern])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.k_threshold"].detail == {
         "products.sku pattern 0": 1.0,
@@ -206,7 +211,7 @@ def test_rare_literal_in_a_pattern_fails_the_k_audit(
 def test_broad_patterns_are_not_flagged(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
     broad = _with_patterns(profile, "products", "sku", [r"[A-Z]{3}-\d{4}"])
     broad = _with_patterns(broad, "customers", "email", [r"[^\s]+"])
-    score = score_privacy(real, _independent(spark), broad, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), broad, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
@@ -214,7 +219,7 @@ def test_structural_punct_email_pattern_passes_on_sensitive(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
     shaped = _with_patterns(profile, "customers", "email", [r"[a-z0-9]{3,12}@[a-z]{2,8}\.[a-z]{2,3}"])
-    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), shaped, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
@@ -222,7 +227,7 @@ def test_k_safe_domain_suffix_passes_on_direct_identifier(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
     shaped = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@example\.com"])
-    score = score_privacy(real, _independent(spark), shaped, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), shaped, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
@@ -237,7 +242,7 @@ def test_rare_domain_suffix_fails_on_direct_identifier(
     )
     frames = {**real, "customers": rare}
     leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@rare-domain\.test"])
-    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(frames, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0
@@ -248,7 +253,7 @@ def test_local_literal_with_domain_suffix_fails(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
     leaky = _with_patterns(profile, "customers", "email", [r"john@example\.com"])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert not score.passed
@@ -258,7 +263,7 @@ def test_absent_domain_suffix_fails_on_direct_identifier(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
     leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@missing\.example"])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert not score.passed
@@ -279,7 +284,7 @@ def test_case_merged_domain_suffix_fails_on_direct_identifier(
     )
     frames = {**real, "customers": cased}
     leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@CaseDomain\.test"])
-    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(frames, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert not score.passed
@@ -300,7 +305,7 @@ def test_multi_at_domain_suffix_fails_on_direct_identifier(
     )
     frames = {**real, "customers": multi}
     leaky = _with_patterns(profile, "customers", "email", [r"[a-z]{4,8}@MultiAt\.domain"])
-    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(frames, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert not score.passed
@@ -314,7 +319,7 @@ def test_decoy_alternation_fails_structural_and_per_branch(
         real,
         _independent(spark),
         _with_patterns(profile, "customers", "email", [decoy]),
-        materialize("retail", "xs", 0).manifest,
+        _retail_manifest(),
     )
     detail = {c.name: c for c in sensitive.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
@@ -330,7 +335,7 @@ def test_decoy_alternation_fails_structural_and_per_branch(
         real_planted,
         _independent(spark),
         _with_patterns(profile, "products", "sku", [decoy]),
-        materialize("retail", "xs", 0).manifest,
+        _retail_manifest(),
     )
     detail = {c.name: c for c in non_sensitive.checks}
     assert not non_sensitive.passed
@@ -354,7 +359,7 @@ def test_dfa_budget_rejects_adversarial_pattern(
 
     # Sensitive column: literal `a` fails the structural rule.
     leaky = _with_patterns(profile, "customers", "email", [adversarial])
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0
     assert detail["profile.k_threshold"].detail["sensitive_pattern_not_generalized"] >= 1.0
@@ -365,7 +370,7 @@ def test_dfa_budget_rejects_adversarial_pattern(
         real,
         _independent(spark),
         _with_patterns(profile, "products", "sku", [adversarial]),
-        materialize("retail", "xs", 0).manifest,
+        _retail_manifest(),
     )
     detail = {c.name: c for c in budgeted.checks}
     assert detail["profile.sensitive_value_leaks"].detail["regex_budget_exceeded"] >= 1.0
@@ -382,7 +387,7 @@ def test_unbounded_declared_length_does_not_hide_or_iterate(
     assert time.perf_counter() - started < 1.0
     sku_risks = [r for (table, path, _), r in risks.items() if table == "products" and path == "sku"]
     assert sku_risks and all(not r.budget_exceeded for r in sku_risks)
-    score = score_privacy(real, _independent(spark), broad, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), broad, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
     assert "regex_budget_exceeded" not in {c.name: c for c in score.checks}["profile.k_threshold"].detail
 
@@ -395,7 +400,7 @@ def test_case_class_pattern_fails_structural_on_sensitive(
         r"[jJ][oO][hH][nN]@x\.com.*",
     ):
         leaky = _with_patterns(profile, "customers", "email", [pattern], length_max=10**12)
-        score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+        score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
         detail = {c.name: c for c in score.checks}
         assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0, pattern
         assert not score.passed
@@ -411,7 +416,7 @@ def test_dialect_rejects_comments_flags_lookarounds_and_named_groups(
         r"(?P<john_x_com>a)",
     ):
         leaky = _with_patterns(profile, "customers", "email", [pattern])
-        score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+        score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
         detail = {c.name: c for c in score.checks}
         assert detail["profile.sensitive_value_leaks"].detail["pattern_not_in_dialect"] >= 1.0, pattern
         assert detail["profile.k_threshold"].detail["pattern_not_in_dialect"] >= 1.0, pattern
@@ -427,7 +432,7 @@ def test_sensitive_value_in_non_regex_profile_field_fails_raw_scan(
     sku = next(c for c in products["columns"] if c["name"] == "sku")
     sku["string"] = {**(sku.get("string") or {}), "top_values": [{"value": email, "frequency": 0.1}]}
     leaky = Profile.model_validate(data)
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     _assert_counted_once_at_top_values(score)
 
 
@@ -455,7 +460,7 @@ def test_split_sensitive_value_across_source_types_fails_closed_strings(
     email_col["source_type"] = "john"
     sku["source_type"] = "@x.com"
     leaky = Profile.model_validate(data)
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["unexpected_profile_string"] >= 2.0
     assert detail["profile.k_threshold"].detail["unexpected_profile_string"] >= 2.0
@@ -471,7 +476,7 @@ def test_percent_encoded_sensitive_value_fails_raw_scan(
     sku = next(c for t in data["tables"] if t["name"] == "products" for c in t["columns"] if c["name"] == "sku")
     sku["string"] = {**(sku.get("string") or {}), "top_values": [{"value": encoded, "frequency": 0.1}]}
     leaky = Profile.model_validate(data)
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     _assert_counted_once_at_top_values(score)
 
 
@@ -482,7 +487,7 @@ def test_source_type_not_matching_schema_fails_closed_strings(
     sku = next(c for t in data["tables"] if t["name"] == "products" for c in t["columns"] if c["name"] == "sku")
     sku["source_type"] = "varchar(32)"
     leaky = Profile.model_validate(data)
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["unexpected_profile_string"] >= 1.0
     assert any(
@@ -503,7 +508,7 @@ def test_unsampled_sensitive_value_in_non_sensitive_pattern_fails(
     monkeypatch.setattr(privacy, "_sample_values", lambda *args, **kwargs: [])
     for pattern in (_grouped_literal_pattern(email), f"[{email[0]}{email[0].upper()}]{re.escape(email[1:])}"):
         leaky = _with_patterns(profile, "products", "sku", [pattern])
-        score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+        score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
         detail = {c.name: c for c in score.checks}
         assert detail["profile.sensitive_value_leaks"].detail["sensitive_value_in_profile"] >= 1.0, pattern
         assert any(
@@ -531,9 +536,7 @@ def test_unsampled_medium_two_choice_language_fails(
     assert 10_000 < 2**14 < 1_000_000
     monkeypatch.setattr(privacy, "_sample_values", lambda *args, **kwargs: [])
     leaky = _with_patterns(profile, "products", "sku", [pattern])
-    score = score_privacy(
-        _plant_email(real, planted), _independent(spark), leaky, materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(_plant_email(real, planted), _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_value_in_profile"] >= 1.0
     assert any(
@@ -552,9 +555,7 @@ def test_uppercase_only_branch_matches_raw_sensitive_value(
     assert 10_000 < 2**14 < 1_000_000
     monkeypatch.setattr(privacy, "_sample_values", lambda *args, **kwargs: [])
     leaky = _with_patterns(profile, "products", "sku", [pattern])
-    score = score_privacy(
-        _plant_email(real, planted), _independent(spark), leaky, materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(_plant_email(real, planted), _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail["sensitive_value_in_profile"] >= 1.0
     assert any(
@@ -573,9 +574,7 @@ def test_unsampled_huge_two_choice_language_passes_threshold(
     assert 2**22 > 1_000_000
     monkeypatch.setattr(privacy, "_sample_values", lambda *args, **kwargs: [])
     leaky = _with_patterns(profile, "products", "sku", [pattern])
-    score = score_privacy(
-        _plant_email(real, planted), _independent(spark), leaky, materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(_plant_email(real, planted), _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert detail["profile.sensitive_value_leaks"].detail.get("sensitive_value_in_profile", 0.0) == 0.0
     assert detail["profile.sensitive_value_leaks"].passed
@@ -707,7 +706,7 @@ def test_partial_row_copying_is_detected(spark: SparkSession, real: dict[str, Da
     kept = synth["customers"].drop(*copied).withColumn("__r", F.row_number().over(order))
     source = real["customers"].select(*copied, F.row_number().over(order).alias("__r"))
     synth["customers"] = kept.join(source, "__r").select(*real["customers"].columns)
-    checks = {c.name: c for c in score_privacy(real, synth, profile, materialize("retail", "xs", 0).manifest).checks}
+    checks = {c.name: c for c in score_privacy(real, synth, profile, _retail_manifest()).checks}
     assert checks["customers.copy_rate_excess"].passed
     partial = checks["customers.partial_copy_rate_excess"]
     assert not partial.passed
@@ -806,7 +805,7 @@ def test_literal_split_across_groups_fails_structural_on_sensitive(
     ]
     for pattern in patterns:
         leaky = _with_patterns(profile, "customers", "email", [pattern])
-        score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+        score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
         detail = {c.name: c for c in score.checks}
         assert detail["profile.sensitive_value_leaks"].detail["sensitive_pattern_not_generalized"] >= 1.0, pattern
         assert not score.passed
@@ -818,7 +817,7 @@ def test_generalized_sensitive_pattern_and_shared_sku_literal_pass(
     broad = _with_patterns(profile, "customers", "email", [r"[^\s]+"])
     # Non-sensitive SKU: a short shared punctuation literal is below min_literal_len and the language is large.
     broad = _with_patterns(broad, "products", "sku", [r"[A-Z]{3}-\d{4}"])
-    score = score_privacy(real, _independent(spark), broad, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), broad, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
@@ -886,7 +885,7 @@ def test_safe_conditioning_passes_privacy_guard(
     assert any(p.endswith(".conditioning.parent_column") for p in structural)
     assert any(p.endswith(".conditioning.child_column") for p in structural)
     assert not any(".parent_value" in p or ".child_values[" in p for p in structural)
-    score = score_privacy(real, _independent(spark), conditioned, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), conditioned, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
 
 
@@ -918,7 +917,7 @@ def test_conditioning_planted_sensitive_value_fails(
     country = next(c for c in customers["columns"] if c["name"] == "country")
     country["string"]["top_values"] = [{"value": email, "frequency": 1.0}]
     leaky = Profile.model_validate(data)
-    score = score_privacy(real, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(real, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert not detail["profile.sensitive_value_leaks"].passed
     assert not score.passed
@@ -944,7 +943,7 @@ def test_conditioning_sub_k_cell_fails_k_threshold(
     )
     frames = {**real, "customers": planted}
     leaky = Profile.model_validate(data)
-    score = score_privacy(frames, _independent(spark), leaky, materialize("retail", "xs", 0).manifest)
+    score = score_privacy(frames, _independent(spark), leaky, _retail_manifest())
     detail = {c.name: c for c in score.checks}
     assert not detail["profile.k_threshold"].passed
     assert any("conditioning" in key for key in detail["profile.k_threshold"].detail)
@@ -1125,9 +1124,7 @@ def _collision(
 
 
 def _profile_check(spark: SparkSession, frames: dict[str, DataFrame], data: dict) -> dict:
-    score = score_privacy(
-        frames, _independent(spark), Profile.model_validate(data), materialize("retail", "xs", 0).manifest
-    )
+    score = score_privacy(frames, _independent(spark), Profile.model_validate(data), _retail_manifest())
     return {c.name: c for c in score.checks}
 
 
@@ -1185,6 +1182,45 @@ def test_numeric_atom_guard_audits_real_k_extremes_and_sensitivity(spark: SparkS
     assert violations["t.n numeric top_values"] == 1.0
     assert violations["t.n suppressed numeric extremes"] == 1.0
     assert violations["t.n sensitive numeric top_values"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("schema", "kind", "atom"),
+    [
+        ("n float", LogicalType.FLOAT32, 4.170000076293945),
+        ("n double", LogicalType.FLOAT64, 4.17),
+        ("n decimal(12,4)", LogicalType.DECIMAL, "4.1700"),
+    ],
+)
+def test_numeric_atom_guard_compares_in_real_spark_type(
+    spark: SparkSession, schema: str, kind: LogicalType, atom: object
+) -> None:
+    value = Decimal("4.1700") if kind == LogicalType.DECIMAL else 4.17
+    kwargs = {"precision": 12, "scale": 4} if kind == LogicalType.DECIMAL else {}
+    column = ColumnProfile(
+        name="n",
+        logical_type=kind,
+        source_type=schema.removeprefix("n "),
+        nullable=False,
+        null_fraction=0.0,
+        numeric=NumericStats(top_values=[NumericValueFrequency(value=atom, frequency=0.5)]),
+        **kwargs,
+    )
+    candidate = Profile(
+        spec_version="0.6.0",
+        created_at="2026-01-01T00:00:00Z",
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(),
+        tables=[TableProfile(name="t", row_count=20, columns=[column])],
+    )
+
+    other = Decimal("9.0000") if kind == LogicalType.DECIMAL else 9.0
+    safe = spark.createDataFrame([(value,)] * 10 + [(other,)] * 10, schema)
+    rare = spark.createDataFrame([(value,)] * 9 + [(other,)] * 11, schema)
+
+    assert "t.n numeric top_values" not in privacy._k_violations(candidate, {"t": safe}, {}, 0, load_config(), set())
+    violations = privacy._k_violations(candidate, {"t": rare}, {}, 0, load_config(), set())
+    assert violations["t.n numeric top_values"] == 1.0
 
 
 def test_collision_with_a_sub_k_literal_fails(

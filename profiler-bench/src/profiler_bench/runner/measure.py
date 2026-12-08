@@ -123,15 +123,23 @@ def _profile_once(
     _prepare_profiler_import(Path(build.worktree))
     from dbldatagen_profiler.engines.spark.engine import profile_tables
     from dbldatagen_profiler.model import dump_profile, load_profile
-    from profiler_bench.catalog import REAL_DATASETS, load
+    from profiler_bench.catalog import REAL_DATASETS
     from profiler_bench.catalog.real import load_part
+    from profiler_bench.catalog.store import materialize, spark_fs_path
 
     spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     if dataset in REAL_DATASETS:
         tables = load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache_dir)
     else:
-        tables = load(dataset, tier, seed=dataset_seed, spark=spark, sample_seed=dataset_seed)
+        # Ordinary catalog sample (not a privacy-parts split): byte-identical to pre-privacy-parts baselines.
+        instance = materialize(dataset, tier, dataset_seed, root=cache_dir, sample_seed=dataset_seed)
+        tables = {
+            table.name: spark.read.option("datetimeRebaseMode", "CORRECTED").parquet(
+                spark_fs_path(instance.table_path(table.name))
+            )
+            for table in instance.manifest.tables
+        }
     for frame in tables.values():
         frame.count()
     profile_tables(tables, features=features or None)

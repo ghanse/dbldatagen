@@ -100,6 +100,7 @@ def test_synthetic_verdict_has_no_holdout_gate() -> None:
     assert [g["name"] for g in verdict["gates"]] == [
         "sample_completeness",
         "privacy",
+        "privacy_attacks",
         "control",
         "accuracy_mean",
         "discriminator_per_dataset",

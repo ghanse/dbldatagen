@@ -80,7 +80,12 @@ class Dataset:
 
 
 def generate(
-    dataset: Dataset, tier: str, seed: int, sample_seed: int | None = None
+    dataset: Dataset,
+    tier: str,
+    seed: int,
+    sample_seed: int | None = None,
+    *,
+    base_rows: int | None = None,
 ) -> tuple[dict[str, pa.Table], Manifest]:
     """Generates a dataset in memory and returns its tables with the completed manifest.
 
@@ -90,15 +95,23 @@ def generate(
         seed: Structure seed: generating parameters and vocabularies. Also the sample seed when
             `sample_seed` is None.
         sample_seed: Seed for the rows drawn from the structure.
+        base_rows: Base row count passed to the generator; defaults to `TIERS[tier]`. Privacy parts
+            generate a larger pool (`TIERS[tier] * 3`) then split so each part stays near the tier size.
 
     Raises:
         KeyError: If `tier` is unknown.
-        ValueError: If the declared columns do not match the generated tables.
+        ValueError: If the declared columns do not match the generated tables, or `base_rows` is not positive.
     """
     if tier not in TIERS:
         raise KeyError(f"unknown tier {tier!r}; expected one of {sorted(TIERS)}")
+    if base_rows is not None and base_rows <= 0:
+        raise ValueError(f"base_rows must be positive; got {base_rows}")
     rows = seed if sample_seed is None else sample_seed
-    build = dataset.build(TIERS[tier], rng_factory(rows, dataset.name), rng_factory(seed, dataset.name, STRUCTURE))
+    build = dataset.build(
+        TIERS[tier] if base_rows is None else base_rows,
+        rng_factory(rows, dataset.name),
+        rng_factory(seed, dataset.name, STRUCTURE),
+    )
     if sorted(build.tables) != sorted(t.name for t in build.truth):
         raise ValueError(f"{dataset.name}: declared tables do not match generated tables")
     files = TIER_FILES[tier]
