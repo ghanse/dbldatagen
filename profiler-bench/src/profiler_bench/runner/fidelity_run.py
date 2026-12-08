@@ -131,6 +131,8 @@ def score_one_seed(
             "metrics_config_hash": scores.metrics_config_hash,
         }
     except Exception as error:
+        if _interrupted(error):
+            raise KeyboardInterrupt(f"scoring {role}/{dataset}/seed {seed} was interrupted") from error
         return {
             "kind": "fidelity",
             "role": role,
@@ -142,6 +144,18 @@ def score_one_seed(
             "error_class": type(error).__name__,
             "error": str(error),
         }
+
+
+def _interrupted(error: BaseException) -> bool:
+    """Returns whether `error` was raised while a KeyboardInterrupt was unwinding, e.g. a task timeout."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, KeyboardInterrupt):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _one_seed(

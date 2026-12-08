@@ -72,6 +72,36 @@ def test_scorer_exception_is_a_failed_sample(tmp_path: Path) -> None:
     assert saved == record
 
 
+class _InterruptedScorer:
+    """Mimics PySpark cleanup that fails while a task-timeout KeyboardInterrupt unwinds."""
+
+    def score(self, profile: dict[str, Any], **_kwargs: object) -> FidelityScores:
+        del profile
+        try:
+            raise KeyboardInterrupt
+        finally:
+            sockfile.close()  # type: ignore[name-defined]  # noqa: F821
+
+    def ceiling(self, dataset: str, tier: str, *, structure_seed: int = 0) -> float:
+        del dataset, tier, structure_seed
+        return 1.0
+
+
+def test_interrupted_scoring_writes_no_failed_sample(tmp_path: Path) -> None:
+    with pytest.raises(KeyboardInterrupt, match="interrupted"):
+        _one_seed(
+            role="baseline",
+            dataset="tpcds_sf1",
+            tier="s",
+            seed=3,
+            profile={},
+            scorer=_InterruptedScorer(),
+            samples_dir=tmp_path,
+            dataset_seed=0,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_fidelity_samples_record_features(tmp_path: Path) -> None:
     records = run_fidelity_samples(
         speed_records=[],
