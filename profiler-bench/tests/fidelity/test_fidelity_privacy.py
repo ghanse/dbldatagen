@@ -635,6 +635,71 @@ def test_real_value_substitution_domain_name_fails_closed_strings(real: dict[str
     assert "$.substitution_domains[0].name" not in privacy._structural_paths(data, real)
 
 
+@pytest.fixture(scope="module")
+def temporal_profile(real: dict[str, DataFrame]) -> Profile:
+    profile = profile_tables(real, detect_pii=False, features=["temporal_structure"])
+    assert any(table.temporal_pairs for table in profile.tables)
+    return profile
+
+
+def _orders_pair(data: dict) -> dict:
+    orders = next(t for t in data["tables"] if t["name"] == "orders")
+    pair: dict = orders["temporal_pairs"][0]
+    return pair
+
+
+def test_valid_temporal_pairs_pass(real: dict[str, DataFrame], temporal_profile: Profile) -> None:
+    assert privacy._unexpected_profile_strings(temporal_profile, real) == {}
+    assert privacy._temporal_pair_k_violations(temporal_profile, real, temporal_profile.privacy.min_value_count) == {}
+
+
+def test_sub_k_temporal_lag_interval_fails_the_guard(
+    spark: SparkSession, real: dict[str, DataFrame], temporal_profile: Profile
+) -> None:
+    data = temporal_profile.model_dump(mode="json")
+    pair = _orders_pair(data)
+    lags = real["orders"].select(
+        (
+            F.unix_micros(F.col("ship_date").cast("timestamp")) - F.unix_micros(F.col("order_date").cast("timestamp"))
+        ).alias("lag")
+    )
+    longest = lags.agg(F.max("lag")).first()
+    assert longest is not None
+    pair["lag_quantiles"][-1]["value"] = longest[0] + 1
+    detail = _profile_check(spark, real, data)["profile.k_threshold"]
+    assert detail.detail["orders.order_date->ship_date temporal lag"] == 1.0
+    assert not detail.passed
+
+
+@pytest.mark.parametrize(
+    ("columns", "suffix"),
+    [
+        (["order_date", "fake_ts"], ".columns[1]"),
+        (["order_date", "customer_id"], ".columns[1]"),
+        (["signup_date", "ship_date"], ".columns[0]"),
+    ],
+)
+def test_temporal_pair_columns_must_be_real_temporal_columns(
+    real: dict[str, DataFrame], temporal_profile: Profile, columns: list[str], suffix: str
+) -> None:
+    data = temporal_profile.model_dump(mode="json")
+    _orders_pair(data)["columns"] = columns
+    unexpected = privacy._unexpected_profile_strings(temporal_profile, real, data=data)
+    assert any(key.endswith(f".temporal_pairs[0]{suffix}") for key in unexpected)
+
+
+def test_raw_timestamp_in_temporal_pair_fails_closed_strings(
+    real: dict[str, DataFrame], temporal_profile: Profile
+) -> None:
+    data = temporal_profile.model_dump(mode="json")
+    pair = _orders_pair(data)
+    pair["lag_quantiles"][0]["value"] = "2024-01-03T00:00:00"
+    pair["note"] = "2024-01-03T00:00:00"
+    unexpected = privacy._unexpected_profile_strings(temporal_profile, real, data=data)
+    assert any(key.endswith(".temporal_pairs[0].lag_quantiles[0].value") for key in unexpected)
+    assert any(key.endswith(".temporal_pairs[0].note") for key in unexpected)
+
+
 def test_partial_row_copying_is_detected(spark: SparkSession, real: dict[str, DataFrame], profile: Profile) -> None:
     synth = _independent(spark)
     copied = ["email", "signup_date", "country"]
