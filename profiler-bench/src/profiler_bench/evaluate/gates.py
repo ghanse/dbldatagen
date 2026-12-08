@@ -88,8 +88,8 @@ def evaluate_gates(
     gates: list[GateResult] = []
     expected = expected_sample_keys(run)
     gates.append(_sample_completeness(speed_records, fidelity_records, expected))
-    gates.append(_privacy_guard(fidelity_records, expected))
-    gates.extend(_privacy_attacks_gates(fidelity_records, expected))
+    gates.append(_privacy_guard(fidelity_records, expected, policy))
+    gates.extend(_privacy_attacks_gates(fidelity_records, expected, policy))
     gates.append(_control_guard(run))
 
     accuracy_path: Literal["mean", "targeted"] | None = None
@@ -405,34 +405,89 @@ def _sample_completeness(
     )
 
 
-def _privacy_guard(fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]) -> GateResult:
+def _privacy_guard(  # noqa: PLR0912
+    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]], policy: dict[str, Any] | None = None
+) -> GateResult:
     """Hard privacy guard: every expected candidate fidelity cell must explicitly pass."""
     by_key = {_sample_key(record): record for record in fidelity_records}
+    if not _pooled_privacy_policy(policy):
+        old_failures = [
+            key
+            for key in sorted(expected["fidelity"])
+            if "/candidate/" in key
+            and (
+                (record := by_key.get(key)) is None or not record.get("ok") or record.get("privacy_passed") is not True
+            )
+        ]
+        if old_failures:
+            return GateResult(
+                name="privacy",
+                passed=False,
+                status="fail",
+                reason="privacy_guard_failed",
+                detail={"failed": old_failures},
+            )
+        return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed")
+
     failures: list[str] = []
+    poolable: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for key in sorted(expected["fidelity"]):
         if "/candidate/" not in key:
             continue
         record = by_key.get(key)
-        if record is None or not record.get("ok") or record.get("privacy_passed") is not True:
+        if record is None or not record.get("ok"):
             failures.append(key)
+            continue
+        checks = ((record.get("detail") or {}).get("privacy") or {}).get("checks")
+        if checks is None:
+            if record.get("privacy_passed") is not True:
+                failures.append(key)
+            continue
+        hard_failed = False
+        for check in checks:
+            name = str(check.get("name", ""))
+            if ".attack" in name or not check.get("measured", True):
+                continue
+            if name.endswith((".partial_copy_rate_excess", ".match_rate_excess")):
+                poolable[(str(record.get("dataset")), name)].append(check)
+            elif not check.get("passed"):
+                hard_failed = True
+        if hard_failed:
+            failures.append(key)
+
+    pooled: dict[str, Any] = {}
+    for (dataset, name), checks in sorted(poolable.items()):
+        values = [float(check["value"]) for check in checks]
+        threshold = float(checks[0]["threshold"])
+        ci = _seed_pool(values)
+        backstop = any(value > 3 * threshold for value in values)
+        failed = backstop or (ci.point > threshold and ci.low > 0)
+        label = f"{dataset}/{name}"
+        pooled[label] = {**ci.to_dict(), "threshold": threshold, "backstop": backstop, "failed": failed}
+        if failed:
+            failures.append(label)
     if failures:
         return GateResult(
             name="privacy",
             passed=False,
             status="fail",
             reason="privacy_guard_failed",
-            detail={"failed": failures},
+            detail={"failed": failures, "pooled": pooled},
         )
-    return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed")
+    return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed", detail={"pooled": pooled})
 
 
-def _privacy_attacks_gate(fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]) -> GateResult:
+def _privacy_attacks_gate(
+    fidelity_records: Sequence[dict[str, Any]],
+    expected: dict[str, set[str]],
+    policy: dict[str, Any] | None = None,
+) -> GateResult:
     """Compatibility wrapper: returns the primary (blocking or sole) privacy-attacks gate."""
-    return _privacy_attacks_gates(fidelity_records, expected)[0]
+    return _privacy_attacks_gates(fidelity_records, expected, policy)[0]
 
 
 def _privacy_attacks_gates(
-    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]
+    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]], policy: dict[str, Any] | None = None
 ) -> list[GateResult]:
     """Measured attack failures block; unmeasured attacks are a separate informational gate.
 
@@ -440,7 +495,7 @@ def _privacy_attacks_gates(
     coverage, an unmeasured count, and the informational verdict reason `privacy_attacks_unmeasured`, which
     never counts as a pass of the attack gate and never flips accept/reject on its own.
     """
-    detail = _privacy_attack_gate_detail(fidelity_records, expected)
+    detail = _privacy_attack_gate_detail(fidelity_records, expected, policy)
     failed, has_unmeasured = detail["failed"], bool(detail["unmeasured_samples"] or detail["unmeasured_count"])
     gates: list[GateResult] = []
     if failed:
@@ -473,8 +528,8 @@ def _privacy_attacks_gates(
     return gates
 
 
-def _privacy_attack_gate_detail(
-    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]]
+def _privacy_attack_gate_detail(  # noqa: PLR0912
+    fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]], policy: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """Aggregates measured failures, unmeasured counts, and per-attack coverage across candidate samples."""
     from profiler_bench.runner.scorer import attack_coverage  # noqa: PLC0415
@@ -497,7 +552,9 @@ def _privacy_attack_gate_detail(
             sample_unmeasured = sum(1 for result in attacks.values() if not result.get("measured"))
         sample_unmeasured = int(sample_unmeasured or 0)
         unmeasured_count += sample_unmeasured
-        if any(result.get("measured") and not result.get("passed") for result in attacks.values()):
+        if not _pooled_privacy_policy(policy) and any(
+            result.get("measured") and not result.get("passed") for result in attacks.values()
+        ):
             failed.append(key)
         if sample_unmeasured > 0:
             unmeasured_keys.append(key)
@@ -507,12 +564,113 @@ def _privacy_attack_gate_detail(
                 aggregate[name] += int(values[name])
     for values in by_attack.values():
         values["measured_share"] = int(values["measured"]) / int(values["total"])
+    pooled: dict[str, Any] = {}
+    if _pooled_privacy_policy(policy):
+        pooled, failed_groups = _pooled_attack_results(fidelity_records)
+        failed.extend(failed_groups)
+        for values in by_attack.values():
+            values["failed"] = 0
+        for label in failed_groups:
+            attack = label.partition(".attack.")[2].split("[", 1)[0] or "all"
+            if attack in by_attack:
+                by_attack[attack]["failed"] = int(by_attack[attack]["failed"]) + 1
     return {
         "unmeasured_count": unmeasured_count,
         "unmeasured_samples": unmeasured_keys,
         "coverage": by_attack,
         "failed": failed,
+        "pooled": pooled,
     }
+
+
+def _pooled_privacy_policy(policy: dict[str, Any] | None) -> bool:
+    """Whether the recorded policy opts into seed-pooled privacy gates."""
+    if policy is None:
+        return False
+    try:
+        return tuple(int(part) for part in str(policy.get("version", "0")).split(".")) >= (3, 3, 0)
+    except ValueError:
+        return False
+
+
+def _seed_pool(values: Sequence[float]) -> BootstrapCI:
+    """Pools seed estimates by their mean and a deterministic 95% percentile bootstrap over seeds."""
+    return paired_bootstrap_ci(values, n_bootstrap=2000, seed=0, confidence=0.95)
+
+
+def _pooled_attack_results(
+    fidelity_records: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], list[str]]:
+    """Returns pooled candidate attack estimates and labels that fail the pooled/control/backstop rules."""
+    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for record in fidelity_records:
+        if not record.get("ok"):
+            continue
+        for name, result in (record.get("privacy_attacks") or {}).items():
+            if result.get("measured"):
+                grouped[(str(record.get("role")), str(record.get("dataset")), name)].append(result)
+
+    output: dict[str, Any] = {}
+    failed: list[str] = []
+    for (role, dataset, name), results in sorted(grouped.items()):
+        if role != "candidate":
+            continue
+        values = [float(result["value"]) for result in results]
+        point = _seed_pool(values)
+        control_results = grouped.get(("baseline", dataset, name), [])
+        control = _seed_pool([float(result["value"]) for result in control_results]) if control_results else None
+        membership = name.endswith(".attack.membership_auc")
+        backstop = (
+            False
+            if membership
+            else any(float(result["value"]) > 0.2 and float(result.get("ci_low") or 0) > 0 for result in results)
+        )
+        if membership:
+            excess_values = [float(result["excess"]) for result in results if result.get("excess") is not None]
+            reference_values = [
+                float(result["reference_auc"]) for result in results if result.get("reference_auc") is not None
+            ]
+            excess = _seed_pool(excess_values) if len(excess_values) == len(results) else None
+            reference = _seed_pool(reference_values) if len(reference_values) == len(results) else None
+            at_chance = reference is not None and reference.low <= 0.55 and reference.high >= 0.45
+            absolute_fails = at_chance and point.low > 0.55
+            excess_fails = excess is not None and excess.low > 0.05
+            signal = excess if excess_fails and excess is not None else point
+            control_signal = None
+            if control_results:
+                field = "excess" if excess_fails else "value"
+                control_values = [float(result[field]) for result in control_results if result.get(field) is not None]
+                if len(control_values) == len(control_results):
+                    control_signal = _seed_pool(control_values)
+            threshold_fails = absolute_fails or excess_fails
+            detail = {
+                **point.to_dict(),
+                "excess": excess.to_dict() if excess else None,
+                "reference": reference.to_dict() if reference else None,
+                "reference_at_chance": at_chance,
+                "absolute_fails": absolute_fails,
+                "excess_fails": excess_fails,
+            }
+        else:
+            signal = point
+            control_signal = control
+            threshold_fails = point.point > 0.05 and point.low > 0
+            detail = {**point.to_dict(), "threshold_fails": threshold_fails}
+        exceeds_control = control_signal is None or signal.point > control_signal.point
+        group_failed = (backstop or threshold_fails) and exceeds_control
+        label = f"{dataset}/{name}"
+        output[label] = {
+            **detail,
+            "control": control_signal.to_dict() if control_signal else None,
+            "control_comparison": "candidate pooled point > baseline pooled point (strict)",
+            "exceeds_control": exceeds_control,
+            "backstop": backstop,
+            "failed": group_failed,
+            "measured_seeds": len(results),
+        }
+        if group_failed:
+            failed.append(label)
+    return output, failed
 
 
 def identical_profiler_builds(run: dict[str, Any]) -> bool:

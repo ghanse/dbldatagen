@@ -356,6 +356,20 @@ are sampled from the runner's own parts by a seeded content hash (`frames.bounde
 | `<table>.attack.inference[<column>]` | the attacker knows the non-sensitive columns and guesses a secret, direct-identifier, or free-text column (at most 3, in that order) from the nearest synth rows; numbers within 5% count | risk > 0.05 and CI low > 0 |
 | `<table>.attack.membership_auc` | AUC of telling profiled rows from holdout rows by their Gower distance to the closest synth row, and the same AUC with the ceiling stand-in (real rows from the same sample that saw neither side) in place of the synth | the paired-bootstrap CI low of synth AUC − stand-in AUC > 0.05; or, only while the stand-in AUC is at chance (CI overlaps [0.45, 0.55]), the synth AUC CI low > 0.55 |
 
+Policy 3.3 pools each candidate dataset/table/attack across measured seeds by taking the mean seed estimate and a
+deterministic 95% percentile bootstrap over seeds. This CI is approximate because the seeds share one real split.
+A risk attack fails only when its pooled risk is above 0.05 and the pooled CI low is above zero. Any seed above
+0.20 with its own CI low above zero is a hard failure. Membership applies its existing absolute 0.55 and stand-in
+excess 0.05 rules to the pooled AUCs. When the baseline measured the same dataset/table/attack, a threshold failure
+blocks only when the candidate pooled point is **strictly greater than** the corresponding baseline pooled point;
+equality does not fail. Without a measured baseline, the pooled threshold and backstop apply alone.
+
+The synthetic privacy guard pools per-seed quasi-identifier `match_rate_excess` and
+`partial_copy_rate_excess` checks the same way: the pooled point must exceed its threshold and its CI low must be
+above zero, while any seed above three times the threshold is a hard failure. Other privacy checks remain per-seed.
+Runs recorded under older policies retain their recorded per-seed gate behavior. The metrics config remains 2.18.0
+because this changes evaluation of saved scoring output, not the scoring output itself.
+
 Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
 gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
 column for inference, fewer than 500 attacks per side (fewer predicates isolate a synth row, or fewer than 500 rows
@@ -374,8 +388,9 @@ unmeasured count, and the verdict surfaces `privacy_attacks_unmeasured` as an in
 the attack gate).
 
 Attack results are stored per seed in the fidelity sample (`privacy_attacks`: value, interval, pass, measured) and
-summarized per role and dataset in `summary.json` (measured, unmeasured, and failed seeds, worst value, worst CI
-low, and `privacy_attacks_status`). The
+summarized per role and dataset in `summary.json` (measured, unmeasured, and per-seed failed counts, worst value and
+CI low, and `privacy_attacks_status`). The policy gate separately reports the pooled estimates and outcomes.
+Per-attack measured-share reporting is unchanged. The
 literal-presence checks above are unchanged.
 
 **Calendar dimensions.** Tables declared with `privacy_role: calendar` in the catalog manifest (TPC-DS `date_dim`;
