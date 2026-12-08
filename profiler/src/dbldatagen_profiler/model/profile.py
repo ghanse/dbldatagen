@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.8.0"
+SPEC_VERSION = "0.9.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -817,6 +817,14 @@ class DependenceMethod(str, Enum):
     CORRELATION_RATIO = "correlation_ratio"
 
 
+class PairCell(_SpecModel):
+    """One k-safe cell in a categorical dependency's joint distribution."""
+
+    left_value: str
+    right_value: str
+    count: Annotated[int, Field(ge=1)]
+
+
 class Dependency(_SpecModel):
     """Measured dependence between two columns of a table.
 
@@ -824,11 +832,18 @@ class Dependency(_SpecModel):
         columns: The two column names.
         method: Dependence measure.
         value: Measured value; in [-1, 1] for `pearson` and `spearman` and in [0, 1] otherwise.
+        pair_cells: Optional k-safe cells from a categorical joint distribution.
+        pair_residual_count: Rows not represented by `pair_cells`, without publishing their values.
     """
 
     columns: tuple[str, str]
     method: DependenceMethod
     value: float
+    pair_cells: list[PairCell] | None = None
+    pair_residual_count: Count | None = Field(
+        default=None,
+        description="Rows outside pair_cells; when nonzero this must meet privacy.min_value_count.",
+    )
 
     @model_validator(mode="after")
     def _check_value_range(self) -> Dependency:
@@ -836,6 +851,16 @@ class Dependency(_SpecModel):
         low = -1.0 if signed else 0.0
         if not low <= self.value <= 1.0:
             raise ValueError(f"Dependency.value={self.value} is out of range for method={self.method.value}")
+        if (self.pair_cells is None) != (self.pair_residual_count is None):
+            raise ValueError("Dependency.pair_cells and pair_residual_count must be provided together")
+        if self.pair_cells is not None:
+            if self.method != DependenceMethod.CRAMERS_V:
+                raise ValueError("Dependency.pair_cells require method='cramers_v'")
+            if not self.pair_cells:
+                raise ValueError("Dependency.pair_cells must not be empty")
+            pairs = [(cell.left_value, cell.right_value) for cell in self.pair_cells]
+            if len(set(pairs)) != len(pairs):
+                raise ValueError("Dependency.pair_cells repeat a cell")
         return self
 
 
@@ -937,7 +962,30 @@ class TableProfile(_SpecModel):
                 check_literals(columns[constraint.column], bounds, "range constraint")
             elif isinstance(constraint, EnumerationConstraint):
                 check_literals(columns[constraint.column], constraint.values, "enumeration constraint")
+        for dependency in self.dependencies or []:
+            if dependency.pair_cells is not None:
+                self._check_pair_cells(dependency, columns)
         return self
+
+    def _check_pair_cells(self, dependency: Dependency, columns: dict[str, ColumnProfile]) -> None:
+        left_name, right_name = dependency.columns
+        if left_name == right_name:
+            raise ValueError("Dependency.pair_cells require two distinct columns")
+        left, right = columns[left_name], columns[right_name]
+        if left.logical_type != LogicalType.STRING or right.logical_type != LogicalType.STRING:
+            raise ValueError("Dependency.pair_cells require string columns")
+        left_values = {item.value for item in (left.string or StringStats()).top_values or []}
+        right_values = {item.value for item in (right.string or StringStats()).top_values or []}
+        assert dependency.pair_cells is not None and dependency.pair_residual_count is not None
+        if any(cell.left_value not in left_values for cell in dependency.pair_cells):
+            raise ValueError("Dependency.pair_cells left value is not published in top_values")
+        if any(cell.right_value not in right_values for cell in dependency.pair_cells):
+            raise ValueError("Dependency.pair_cells right value is not published in top_values")
+        if sum(cell.count for cell in dependency.pair_cells) + dependency.pair_residual_count != self.row_count:
+            raise ValueError("Dependency pair cell and residual counts must equal the table row count")
+        for (side, _), leftover in _pair_cell_marginal_leftovers(dependency, columns, self.row_count).items():
+            if leftover < 0:
+                raise ValueError(f"Dependency.pair_cells exceed the published {side} marginal")
 
 
 class FanOutStats(_SpecModel):
@@ -1243,6 +1291,18 @@ class Profile(_SpecModel):
         strict = bool(info.context and info.context.get(STRICT_CONTEXT_KEY))
         for table in self.tables:
             _check_table_privacy(table, self.privacy, strict=strict)
+            for dependency in table.dependencies or []:
+                for cell in dependency.pair_cells or []:
+                    if cell.count < self.privacy.min_value_count:
+                        raise ValueError("Dependency pair cell count is below privacy.min_value_count")
+                if dependency.pair_cells is not None:
+                    assert dependency.pair_residual_count is not None
+                    if 0 < dependency.pair_residual_count < self.privacy.min_value_count:
+                        raise ValueError("Dependency pair residual count is below privacy.min_value_count")
+                    columns = {column.name: column for column in table.columns}
+                    leftovers = _pair_cell_marginal_leftovers(dependency, columns, table.row_count)
+                    if any(0 < count < self.privacy.min_value_count for count in leftovers.values()):
+                        raise ValueError("Dependency pair cell marginal leftover is below privacy.min_value_count")
             if strict:
                 for pair in table.temporal_pairs or []:
                     positions = [0.0, *(quantile.q for quantile in pair.lag_quantiles), 1.0]
@@ -1255,6 +1315,25 @@ class Profile(_SpecModel):
                             f"temporal lag quantile intervals cover fewer than {self.privacy.min_value_count} rows"
                         )
         return self
+
+
+def _pair_cell_marginal_leftovers(
+    dependency: Dependency, columns: dict[str, ColumnProfile], row_count: int
+) -> dict[tuple[str, str], int]:
+    """Returns unpublished rows for every marginal value named by a pair cell."""
+    assert dependency.pair_cells is not None
+    result: dict[tuple[str, str], int] = {}
+    for side, column_name in (("left", dependency.columns[0]), ("right", dependency.columns[1])):
+        column = columns[column_name]
+        frequencies = {item.value: item.frequency for item in (column.string or StringStats()).top_values or []}
+        present = round(row_count * (1.0 - column.null_fraction))
+        cell_counts: dict[str, int] = {}
+        for cell in dependency.pair_cells:
+            value = cell.left_value if side == "left" else cell.right_value
+            cell_counts[value] = cell_counts.get(value, 0) + cell.count
+        for value, count in cell_counts.items():
+            result[(side, value)] = round(present * frequencies[value]) - count
+    return result
 
 
 def interval_holds_k(width: float, rows: float, k: int) -> bool:

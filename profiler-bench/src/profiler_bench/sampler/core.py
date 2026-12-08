@@ -26,6 +26,7 @@ from dbldatagen_profiler.model import (
     ConditionedFanOutStats,
     ConditioningCell,
     DependenceMethod,
+    Dependency,
     EnumerationConstraint,
     ExpressionConstraint,
     FanOutStats,
@@ -1715,17 +1716,87 @@ def _apply_categorical_dependencies(
         if not columns[left] or not columns[right]:
             continue
         rng = _rng(seed, table.name, left, right, "cramers_v")
-        strength = dependency.value
-        mapping: dict[Any, Any] = {}
-        right_pool = list(dict.fromkeys(columns[right]))
-        for index, value in enumerate(dict.fromkeys(columns[left])):
-            mapping[value] = right_pool[index % len(right_pool)]
-        for index, value in enumerate(columns[left]):
-            if rng.random() < strength:
-                columns[right][index] = mapping[value]
+        if dependency.pair_cells is not None:
+            capped = _apply_pair_cells(table, dependency, columns[left], columns[right], rng)
+            report.add(f"{table.name}.{left}", "used", "dependencies.cramers_v", "dependencies.pair_cells")
+            report.add(f"{table.name}.{right}", "used", "dependencies.cramers_v", "dependencies.pair_cells")
+            report.add(f"{table.name}.{right}", "approximated", "dependencies.cramers_v.residual_mixture")
+            if capped:
+                report.add(f"{table.name}.{left}", "approximated", "dependencies.pair_cells.capped")
+                report.add(f"{table.name}.{right}", "approximated", "dependencies.pair_cells.capped")
+            continue
+        _apply_cramers_v(columns[left], columns[right], dependency.value, rng)
         report.add(f"{table.name}.{left}", "used", "dependencies.cramers_v")
         report.add(f"{table.name}.{right}", "used", "dependencies.cramers_v")
         report.add(f"{table.name}.{right}", "approximated", "dependencies.cramers_v.mixture")
+
+
+def _apply_cramers_v(left: list[Any], right: list[Any], strength: float, rng: np.random.Generator) -> None:
+    """Applies the legacy Cramer's V approximation in place."""
+    if not left or not right:
+        return
+    mapping: dict[Any, Any] = {}
+    right_pool = list(dict.fromkeys(right))
+    for index, value in enumerate(dict.fromkeys(left)):
+        mapping[value] = right_pool[index % len(right_pool)]
+    for index, value in enumerate(left):
+        if rng.random() < strength:
+            right[index] = mapping[value]
+
+
+def _apply_pair_cells(
+    table: TableProfile,
+    dependency: Dependency,
+    left: list[Any],
+    right: list[Any],
+    rng: np.random.Generator,
+) -> bool:
+    """Places feasible joint cells and returns whether actual marginals capped a target."""
+    cells = dependency.pair_cells
+    residual_count = dependency.pair_residual_count
+    assert cells is not None and residual_count is not None
+    counts = [cell.count for cell in cells] + [residual_count]
+    quotas = [len(left) * count / table.row_count for count in counts]
+    scaled = [math.floor(quota) for quota in quotas]
+    order = sorted(range(len(quotas)), key=lambda index: (-(quotas[index] - scaled[index]), index))
+    for index in order[: len(left) - sum(scaled)]:
+        scaled[index] += 1
+    targets = scaled[:-1]
+    left_indexes: dict[Any, deque[int]] = defaultdict(deque)
+    right_values: dict[Any, deque[Any]] = defaultdict(deque)
+    for index in rng.permutation(len(left)):
+        left_indexes[left[int(index)]].append(int(index))
+    for index in rng.permutation(len(right)):
+        right_values[right[int(index)]].append(right[int(index)])
+    missing = object()
+    result: list[Any] = [missing] * len(right)
+    used_left: set[int] = set()
+    capped = False
+    for cell, target in zip(cells, targets, strict=True):
+        capacity = min(len(left_indexes[cell.left_value]), len(right_values[cell.right_value]))
+        capped = capped or capacity < target
+        allocated = min(target, capacity)
+        for _ in range(allocated):
+            index = left_indexes[cell.left_value].popleft()
+            result[index] = right_values[cell.right_value].popleft()
+            used_left.add(index)
+    residual_indexes = [index for index in range(len(left)) if index not in used_left]
+    residual_right = [value for values in right_values.values() for value in values]
+    residual_right = [residual_right[int(index)] for index in rng.permutation(len(residual_right))]
+    preferred = list(residual_right)
+    _apply_cramers_v([left[index] for index in residual_indexes], preferred, dependency.value, rng)
+    available: dict[Any, deque[Any]] = defaultdict(deque)
+    for value in residual_right:
+        available[value].append(value)
+    for index, wanted in zip(residual_indexes, preferred, strict=True):
+        if available[wanted]:
+            result[index] = available[wanted].popleft()
+    leftovers = deque(value for values in available.values() for value in values)
+    for index in residual_indexes:
+        if result[index] is missing:
+            result[index] = leftovers.popleft()
+    right[:] = result
+    return capped
 
 
 def _nearest_psd(matrix: np.ndarray) -> tuple[np.ndarray, bool]:

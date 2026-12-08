@@ -1,6 +1,7 @@
 import json
 import re
 import time
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -18,15 +19,20 @@ from dbldatagen_profiler.model import (
     ConditionedFanOutStats,
     ConditioningBin,
     ConditioningCell,
+    DependenceMethod,
+    Dependency,
     EngineInfo,
     LogicalType,
     NumericStats,
     NumericValueFrequency,
+    PairCell,
     PrivacyPolicy,
     Profile,
     Relationship,
     RelationshipConditioning,
+    StringStats,
     TableProfile,
+    ValueFrequency,
     ValueTreatment,
 )
 from profiler_bench.catalog import DATASETS, load
@@ -586,6 +592,208 @@ def test_baseline_profiles_of_every_xs_dataset_pass_closed_strings(spark: SparkS
         real = load(name, "xs", 0, spark)
         profile = profile_tables(real, detect_pii=False)
         assert privacy._unexpected_profile_strings(profile, real) == {}, name
+
+
+def test_pair_cells_are_k_audited_and_their_literals_are_scanned_like_top_values(
+    spark: SparkSession,
+) -> None:
+    strings = lambda name, values: ColumnProfile(  # noqa: E731
+        name=name,
+        logical_type=LogicalType.STRING,
+        source_type="string",
+        nullable=False,
+        null_fraction=0,
+        string=StringStats(top_values=[ValueFrequency(value=value, frequency=0.5) for value in values]),
+    )
+    dependency = Dependency(
+        columns=("country", "region"),
+        method=DependenceMethod.CRAMERS_V,
+        value=1,
+        pair_cells=[PairCell(left_value="US", right_value="NA-US", count=10)],
+        pair_residual_count=10,
+    )
+    pair_profile = Profile(
+        spec_version="0.9.0",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(min_value_count=10),
+        tables=[
+            TableProfile(
+                name="t",
+                row_count=20,
+                columns=[strings("country", ["US", "CA"]), strings("region", ["NA-US", "NA-CA"])],
+                dependencies=[dependency],
+            )
+        ],
+    )
+    manifest = Manifest(
+        dataset="test",
+        tier="xs",
+        structure_seed=0,
+        description="test",
+        tables=[
+            Table(
+                name="t",
+                row_count=20,
+                columns=[Column(name="country", type="string"), Column(name="region", type="string")],
+            )
+        ],
+    )
+    safe_frame = spark.createDataFrame([("US", "NA-US")] * 10 + [("CA", "NA-CA")] * 10, ["country", "region"])
+    safe = privacy._k_safe_top_values(pair_profile, manifest, {"t": safe_frame})
+    assert any(path.endswith("pair_cells[0].left_value") for path in safe)
+    assert privacy._unexpected_profile_strings(pair_profile, {"t": safe_frame}) == {}
+
+    rare_frame = spark.createDataFrame(
+        [("US", "NA-US")] * 9 + [("US", "NA-CA")] + [("CA", "NA-CA")] * 10,
+        ["country", "region"],
+    )
+    violations = privacy._k_violations(pair_profile, {"t": rare_frame}, {}, 0, load_config(), set())
+    assert violations["t.country,region pair_cells"] == 1
+
+
+def test_pair_cell_residual_and_marginal_leftovers_are_k_audited(spark: SparkSession) -> None:
+    stats = StringStats(top_values=[ValueFrequency(value="a", frequency=0.5), ValueFrequency(value="b", frequency=0.5)])
+    dependency = Dependency(
+        columns=("left", "right"),
+        method=DependenceMethod.CRAMERS_V,
+        value=1,
+        pair_cells=[
+            PairCell(left_value="a", right_value="a", count=40),
+            PairCell(left_value="b", right_value="b", count=40),
+        ],
+        pair_residual_count=20,
+    )
+    pair_profile = Profile(
+        spec_version="0.9.0",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(min_value_count=10),
+        tables=[
+            TableProfile(
+                name="t",
+                row_count=100,
+                columns=[
+                    ColumnProfile(
+                        name=name,
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=stats,
+                    )
+                    for name in ("left", "right")
+                ],
+                dependencies=[dependency],
+            )
+        ],
+    )
+    real = spark.createDataFrame([("a", "a")] * 45 + [("b", "b")] * 50 + [("a", "b")] * 5, ["left", "right"])
+
+    violations = privacy._k_violations(pair_profile, {"t": real}, {}, 0, load_config(), set())
+
+    assert violations["t.left,right pair residual"] == 1
+    assert violations["t.left,right pair marginal leftovers"] == 2
+
+
+def _closed_pair_grid_profile() -> Profile:
+    left = StringStats(
+        top_values=[
+            ValueFrequency(value="a", frequency=100 / 170),
+            ValueFrequency(value="b", frequency=70 / 170),
+        ]
+    )
+    right = StringStats(
+        top_values=[
+            ValueFrequency(value="x", frequency=90 / 170),
+            ValueFrequency(value="y", frequency=65 / 170),
+            ValueFrequency(value="z", frequency=15 / 170),
+        ]
+    )
+    dependency = Dependency(
+        columns=("left", "right"),
+        method=DependenceMethod.CRAMERS_V,
+        value=1,
+        pair_cells=[
+            PairCell(left_value="a", right_value="x", count=80),
+            PairCell(left_value="b", right_value="y", count=50),
+        ],
+        pair_residual_count=40,
+    )
+    return Profile(
+        spec_version="0.9.0",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(min_value_count=10),
+        tables=[
+            TableProfile(
+                name="t",
+                row_count=170,
+                columns=[
+                    ColumnProfile(
+                        name="left",
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=left,
+                    ),
+                    ColumnProfile(
+                        name="right",
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=right,
+                    ),
+                ],
+                dependencies=[dependency],
+            )
+        ],
+    )
+
+
+def test_pair_cell_closed_grid_rejects_multistep_sub_k_cell(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80
+        + [("a", "y")] * 15
+        + [("a", "z")] * 5
+        + [("b", "x")] * 10
+        + [("b", "y")] * 50
+        + [("b", "z")] * 10,
+        ["left", "right"],
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert violations["t.left,right pair grid cells"] == 1
+
+
+def test_pair_cell_closed_grid_accepts_zero_or_k_safe_cells(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80
+        + [("a", "y")] * 10
+        + [("a", "z")] * 10
+        + [("b", "x")] * 10
+        + [("b", "y")] * 50
+        + [("b", "z")] * 10,
+        ["left", "right"],
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert "t.left,right pair grid cells" not in violations
+
+
+def test_pair_cell_closed_grid_includes_real_null_cells(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80 + [("b", "y")] * 50 + [(None, "z")] * 5,
+        "left string, right string",
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert violations["t.left,right pair grid cells"] == 1
 
 
 @pytest.mark.parametrize("name", ["customers.email", "domain_3"])

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.8.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.9.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -472,7 +472,7 @@
       "type": "string"
     },
     "Dependency": {
-      "description": "Measured dependence between two columns of a table.\n\nAttributes:\n    columns: The two column names.\n    method: Dependence measure.\n    value: Measured value; in [-1, 1] for `pearson` and `spearman` and in [0, 1] otherwise.",
+      "description": "Measured dependence between two columns of a table.\n\nAttributes:\n    columns: The two column names.\n    method: Dependence measure.\n    value: Measured value; in [-1, 1] for `pearson` and `spearman` and in [0, 1] otherwise.\n    pair_cells: Optional k-safe cells from a categorical joint distribution.\n    pair_residual_count: Rows not represented by `pair_cells`, without publishing their values.",
       "properties": {
         "columns": {
           "maxItems": 2,
@@ -494,6 +494,35 @@
         "value": {
           "title": "Value",
           "type": "number"
+        },
+        "pair_cells": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/PairCell"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pair Cells"
+        },
+        "pair_residual_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Rows outside pair_cells; when nonzero this must meet privacy.min_value_count.",
+          "title": "Pair Residual Count"
         }
       },
       "required": [
@@ -1036,6 +1065,31 @@
         "frequency"
       ],
       "title": "NumericValueFrequency",
+      "type": "object"
+    },
+    "PairCell": {
+      "description": "One k-safe cell in a categorical dependency's joint distribution.",
+      "properties": {
+        "left_value": {
+          "title": "Left Value",
+          "type": "string"
+        },
+        "right_value": {
+          "title": "Right Value",
+          "type": "string"
+        },
+        "count": {
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "left_value",
+        "right_value",
+        "count"
+      ],
+      "title": "PairCell",
       "type": "object"
     },
     "Pattern": {

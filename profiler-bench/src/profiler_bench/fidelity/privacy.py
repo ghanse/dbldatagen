@@ -84,6 +84,7 @@ from dbldatagen_profiler.model import (
     LogicalType,
     NumericStats,
     NumericValueFrequency,
+    PairCell,
     Pattern,
     PiiClass,
     PrivacyPolicy,
@@ -829,7 +830,30 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
                     block = "string" if index < len(string_values) else "numeric"
                     block_index = index if block == "string" else index - len(string_values)
                     safe[f"{prefixes[id(column)]}.{block}.top_values[{block_index}].value"] = literal.lower()
+        for dependency_index, dependency in enumerate(table.dependencies or []):
+            if dependency.pair_cells is None or any(name in covered for name in dependency.columns):
+                continue
+            counts = _pair_cell_counts(real[table.name], dependency)
+            for cell_index, cell in enumerate(dependency.pair_cells):
+                if counts.get((cell.left_value, cell.right_value), 0) >= k:
+                    base = f"$.tables[{table_index}].dependencies[{dependency_index}].pair_cells[{cell_index}]"
+                    safe[f"{base}.left_value"] = cell.left_value.lower()
+                    safe[f"{base}.right_value"] = cell.right_value.lower()
     return safe
+
+
+def _pair_cell_counts(frame: DataFrame, dependency: Dependency) -> dict[tuple[str | None, str | None], int]:
+    left, right = dependency.columns
+    return {
+        (row["left"], row["right"]): row["count"]
+        for row in frame.select(
+            F.col(identifier(left)).cast("string").alias("left"),
+            F.col(identifier(right)).cast("string").alias("right"),
+        )
+        .groupBy("left", "right")
+        .count()
+        .collect()
+    }
 
 
 def _indexed_columns(columns: Sequence[ColumnProfile], prefix: str) -> Iterator[tuple[str, ColumnProfile]]:
@@ -895,6 +919,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "ComparisonConstraint": frozenset(ComparisonConstraint.model_fields),
     "ExpressionConstraint": frozenset(ExpressionConstraint.model_fields),
     "Dependency": frozenset(Dependency.model_fields),
+    "PairCell": frozenset(PairCell.model_fields),
     "Relationship": frozenset(Relationship.model_fields),
     "FanOutStats": frozenset(FanOutStats.model_fields),
     "RelationshipConditioning": frozenset(RelationshipConditioning.model_fields),
@@ -961,6 +986,7 @@ def _is_literal_audit_path(path: str) -> bool:
     """Returns whether `path` is a top_values, enumeration, or conditioning literal (k-threshold audit)."""
     return bool(
         re.search(r"\.top_values\[\d+\]\.value$", path)
+        or re.search(r"\.pair_cells\[\d+\]\.(left_value|right_value)$", path)
         or re.search(r"\.check_constraints\[\d+\]\.values\[\d+\]$", path)
         or re.search(r"\.conditioning\.cells\[\d+\]\.parent_value$", path)
         or re.search(r"\.conditioning\.cells\[\d+\]\.parent_bin\.(lower|upper)$", path)
@@ -1096,6 +1122,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
     ".check_constraints": None,
     ".dependencies": _OBJECT_FIELDS["Dependency"],
+    ".pair_cells": _OBJECT_FIELDS["PairCell"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
     ".substitution_domains": _OBJECT_FIELDS["SubstitutionDomain"],
     ".temporal_pairs": _OBJECT_FIELDS["TemporalPair"],
@@ -2154,6 +2181,7 @@ def _k_violations(
                 values = df.selectExpr(f"{identifier(constraint.column)} AS v")
                 literals = [str(v).lower() if isinstance(v, bool) else str(v) for v in constraint.values]
                 listed.append((f"{constraint.column} enumeration", values, literals))
+        violations.update(_pair_cell_k_violations(table, df, k))
         for label, values, literals in listed:
             counts = {
                 r["v"]: r["count"]
@@ -2171,6 +2199,49 @@ def _k_violations(
     violations.update(_temporal_pair_k_violations(profile, real, k))
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
+    return violations
+
+
+def _pair_cell_k_violations(table: TableProfile, frame: DataFrame, k: int) -> dict[str, float]:
+    violations: dict[str, float] = {}
+    for dependency in table.dependencies or []:
+        if dependency.pair_cells is None:
+            continue
+        counts = _pair_cell_counts(frame, dependency)
+        cell_counts = {
+            (cell.left_value, cell.right_value): counts.get((cell.left_value, cell.right_value), 0)
+            for cell in dependency.pair_cells
+        }
+        rare = sum(1 for count in cell_counts.values() if count < k)
+        left, right = dependency.columns
+        if rare:
+            violations[f"{table.name}.{left},{right} pair_cells"] = float(rare)
+        columns = {column.name: column for column in table.columns}
+        grid_values: list[list[str | None]] = []
+        for side, name in enumerate((left, right)):
+            axis: list[str | None] = [item.value for item in (columns[name].string or StringStats()).top_values or []]
+            if any(pair[side] is None for pair in counts):
+                axis.append(None)
+            grid_values.append(axis)
+        rare_grid = sum(
+            0 < counts.get((left_value, right_value), 0) < k
+            for left_value in grid_values[0]
+            for right_value in grid_values[1]
+        )
+        if rare_grid:
+            violations[f"{table.name}.{left},{right} pair grid cells"] = float(rare_grid)
+        residual = sum(counts.values()) - sum(cell_counts.values())
+        if 0 < residual < k:
+            violations[f"{table.name}.{left},{right} pair residual"] = 1.0
+        leftovers = 0
+        for side in (0, 1):
+            cell_values = {pair[side] for pair in cell_counts}
+            for value in cell_values:
+                marginal = sum(count for pair, count in counts.items() if pair[side] == value)
+                published = sum(count for pair, count in cell_counts.items() if pair[side] == value)
+                leftovers += 0 < marginal - published < k
+        if leftovers:
+            violations[f"{table.name}.{left},{right} pair marginal leftovers"] = float(leftovers)
     return violations
 
 
