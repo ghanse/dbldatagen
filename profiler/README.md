@@ -134,7 +134,10 @@ With the flag on, three changes apply. The first two use the `max_top_values` ca
   values or booleans, a residual bucket, and null), stays within 0.005. Here, unlike wide-level admission, zero-count
   cells do not count: mass moved onto a combination absent from the real data copies nothing. Real cells with 1 to
   `privacy.min_value_count - 1` rows and residual cells with real rows still count, so exact functional dependencies
-  can emit V while pairs with rare real combinations cannot. Only the coefficient is emitted.
+  can emit V while pairs with rare real combinations cannot. When the complete grid of published string values (and
+  null row or column, when present) has no below-k real cell, the dependency also includes every k-safe joint cell
+  whose values appear in both columns' `top_values`, plus a residual count. The residual and every published-value
+  marginal remainder must be zero or at least k; otherwise the coefficient remains but its cells are withheld.
 - **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
   patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
   already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of

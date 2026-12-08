@@ -112,11 +112,73 @@ def test_flag_off_profiles_match_profiles_without_the_group(spark: SparkSession)
 
 
 def test_emits_k_safe_cramers_v_for_a_dependent_full_support_pair(spark: SparkSession) -> None:
-    actual = _cramers(_dependent_frame(spark), features=ON)
+    profile = profile_dataframe("t", _dependent_frame(spark), features=ON)
+    dependency = next(
+        item for item in profile.tables[0].dependencies or [] if item.method == DependenceMethod.CRAMERS_V
+    )
+    actual = {dependency.columns: dependency.value}
 
     assert list(actual) == [("tier", "channel")]
     assert actual[("tier", "channel")] == pytest.approx(0.5, abs=0.1)
+    assert [(cell.left_value, cell.right_value, cell.count) for cell in dependency.pair_cells or []] == [
+        (left, right, 100 if "abc".index(left) == "xyz".index(right) else 20) for left in "abc" for right in "xyz"
+    ]
+    assert dependency.pair_residual_count == 0
     assert _cramers(_dependent_frame(spark), features=ON) == actual
+
+
+@pytest.mark.parametrize(
+    "counts,row_count",
+    [
+        ({("a", "x"): 10, ("a", "y"): 1, ("b", "y"): 10}, 21),
+        ({("a", "x"): 10, ("b", "y"): 10, ("tail", "tail"): 1}, 21),
+        ({("a", "x"): 10, ("a", "tail"): 1, ("b", "y"): 10, ("tail", "tail"): 10}, 31),
+        ({("a", "x"): 20, ("b", "y"): 20, (None, "x"): 1}, 41),
+    ],
+)
+def test_pair_cells_fail_closed_under_frozen_guard_rules(
+    counts: dict[tuple[str | None, str | None], int], row_count: int
+) -> None:
+    assert spark_engine._safe_pair_cells(counts, _column(["a", "b"]), _column(["x", "y"]), row_count, 10) is None
+
+
+def test_pair_cells_only_name_published_values_and_keep_k_safe_residuals() -> None:
+    counts: dict[tuple[str | None, str | None], int] = {
+        ("a", "x"): 20,
+        ("b", "y"): 20,
+        ("tail", "tail"): 10,
+    }
+
+    result = spark_engine._safe_pair_cells(counts, _column(["a", "b"]), _column(["x", "y"]), 50, 10)
+
+    assert result is not None
+    cells, residual = result
+    assert [(cell.left_value, cell.right_value, cell.count) for cell in cells] == [("a", "x", 20), ("b", "y", 20)]
+    assert residual == 10
+
+
+def test_pair_cell_privacy_failure_keeps_the_cramers_v_dependency() -> None:
+    counts: dict[tuple[str | None, str | None], int] = {
+        ("a", "x"): 500,
+        ("b", "y"): 500,
+        ("tail", "tail"): 1,
+    }
+
+    dependencies = spark_engine._cramers_dependencies(
+        [("left", "right")],
+        [counts],
+        [
+            cast(ColumnProfile, SimpleNamespace(name="left", **vars(_column(["a", "b"])))),
+            cast(ColumnProfile, SimpleNamespace(name="right", **vars(_column(["x", "y"])))),
+        ],
+        1_001,
+        10,
+    )
+
+    assert len(dependencies) == 1
+    assert dependencies[0].value == pytest.approx(1.0)
+    assert dependencies[0].pair_cells is None
+    assert dependencies[0].pair_residual_count is None
 
 
 def test_cramers_v_is_emitted_for_exact_dependencies_but_withheld_for_rare_real_cells(spark: SparkSession) -> None:
