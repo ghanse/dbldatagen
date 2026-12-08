@@ -613,7 +613,7 @@ def test_pair_cells_are_k_audited_and_their_literals_are_scanned_like_top_values
         pair_residual_count=10,
     )
     pair_profile = Profile(
-        spec_version="0.8.0",
+        spec_version="0.9.0",
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
         engine=EngineInfo(name="test", version="1"),
         privacy=PrivacyPolicy(min_value_count=10),
@@ -650,6 +650,50 @@ def test_pair_cells_are_k_audited_and_their_literals_are_scanned_like_top_values
     )
     violations = privacy._k_violations(pair_profile, {"t": rare_frame}, {}, 0, load_config(), set())
     assert violations["t.country,region pair_cells"] == 1
+
+
+def test_pair_cell_residual_and_marginal_leftovers_are_k_audited(spark: SparkSession) -> None:
+    stats = StringStats(top_values=[ValueFrequency(value="a", frequency=0.5), ValueFrequency(value="b", frequency=0.5)])
+    dependency = Dependency(
+        columns=("left", "right"),
+        method=DependenceMethod.CRAMERS_V,
+        value=1,
+        pair_cells=[
+            PairCell(left_value="a", right_value="a", count=40),
+            PairCell(left_value="b", right_value="b", count=40),
+        ],
+        pair_residual_count=20,
+    )
+    pair_profile = Profile(
+        spec_version="0.9.0",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(min_value_count=10),
+        tables=[
+            TableProfile(
+                name="t",
+                row_count=100,
+                columns=[
+                    ColumnProfile(
+                        name=name,
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=stats,
+                    )
+                    for name in ("left", "right")
+                ],
+                dependencies=[dependency],
+            )
+        ],
+    )
+    real = spark.createDataFrame([("a", "a")] * 45 + [("b", "b")] * 50 + [("a", "b")] * 5, ["left", "right"])
+
+    violations = privacy._k_violations(pair_profile, {"t": real}, {}, 0, load_config(), set())
+
+    assert violations["t.left,right pair residual"] == 1
+    assert violations["t.left,right pair marginal leftovers"] == 2
 
 
 @pytest.mark.parametrize("name", ["customers.email", "domain_3"])

@@ -2208,10 +2208,26 @@ def _pair_cell_k_violations(table: TableProfile, frame: DataFrame, k: int) -> di
         if dependency.pair_cells is None:
             continue
         counts = _pair_cell_counts(frame, dependency)
-        rare = sum(1 for cell in dependency.pair_cells if counts.get((cell.left_value, cell.right_value), 0) < k)
+        cell_counts = {
+            (cell.left_value, cell.right_value): counts.get((cell.left_value, cell.right_value), 0)
+            for cell in dependency.pair_cells
+        }
+        rare = sum(1 for count in cell_counts.values() if count < k)
+        left, right = dependency.columns
         if rare:
-            left, right = dependency.columns
             violations[f"{table.name}.{left},{right} pair_cells"] = float(rare)
+        residual = sum(counts.values()) - sum(cell_counts.values())
+        if 0 < residual < k:
+            violations[f"{table.name}.{left},{right} pair residual"] = 1.0
+        leftovers = 0
+        for side in (0, 1):
+            values = {pair[side] for pair in cell_counts}
+            for value in values:
+                marginal = sum(count for pair, count in counts.items() if pair[side] == value)
+                published = sum(count for pair, count in cell_counts.items() if pair[side] == value)
+                leftovers += 0 < marginal - published < k
+        if leftovers:
+            violations[f"{table.name}.{left},{right} pair marginal leftovers"] = float(leftovers)
     return violations
 
 

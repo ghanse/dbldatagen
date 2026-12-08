@@ -1717,10 +1717,13 @@ def _apply_categorical_dependencies(
             continue
         rng = _rng(seed, table.name, left, right, "cramers_v")
         if dependency.pair_cells is not None:
-            _apply_pair_cells(table, dependency, columns[left], columns[right], rng)
+            capped = _apply_pair_cells(table, dependency, columns[left], columns[right], rng)
             report.add(f"{table.name}.{left}", "used", "dependencies.cramers_v", "dependencies.pair_cells")
             report.add(f"{table.name}.{right}", "used", "dependencies.cramers_v", "dependencies.pair_cells")
             report.add(f"{table.name}.{right}", "approximated", "dependencies.cramers_v.residual_mixture")
+            if capped:
+                report.add(f"{table.name}.{left}", "approximated", "dependencies.pair_cells.capped")
+                report.add(f"{table.name}.{right}", "approximated", "dependencies.pair_cells.capped")
             continue
         _apply_cramers_v(columns[left], columns[right], dependency.value, rng)
         report.add(f"{table.name}.{left}", "used", "dependencies.cramers_v")
@@ -1747,8 +1750,8 @@ def _apply_pair_cells(
     left: list[Any],
     right: list[Any],
     rng: np.random.Generator,
-) -> None:
-    """Places published joint cells, then couples the residual while preserving both marginal multisets."""
+) -> bool:
+    """Places feasible joint cells and returns whether actual marginals capped a target."""
     cells = dependency.pair_cells
     residual_count = dependency.pair_residual_count
     assert cells is not None and residual_count is not None
@@ -1768,10 +1771,12 @@ def _apply_pair_cells(
     missing = object()
     result: list[Any] = [missing] * len(right)
     used_left: set[int] = set()
+    capped = False
     for cell, target in zip(cells, targets, strict=True):
-        if len(left_indexes[cell.left_value]) < target or len(right_values[cell.right_value]) < target:
-            raise ValueError("pair cell count exceeds a sampled column marginal")
-        for _ in range(target):
+        capacity = min(len(left_indexes[cell.left_value]), len(right_values[cell.right_value]))
+        capped = capped or capacity < target
+        allocated = min(target, capacity)
+        for _ in range(allocated):
             index = left_indexes[cell.left_value].popleft()
             result[index] = right_values[cell.right_value].popleft()
             used_left.add(index)
@@ -1791,6 +1796,7 @@ def _apply_pair_cells(
         if result[index] is missing:
             result[index] = leftovers.popleft()
     right[:] = result
+    return capped
 
 
 def _nearest_psd(matrix: np.ndarray) -> tuple[np.ndarray, bool]:

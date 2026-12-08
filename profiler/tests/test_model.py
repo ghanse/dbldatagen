@@ -183,6 +183,24 @@ def test_pair_cells_are_strictly_validated(minimal_profile: dict[str, Any]) -> N
     with pytest.raises(ValidationError, match="published left marginal"):
         load_profile(invalid, strict=True)
 
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_cells"] = [
+        {"left_value": "a", "right_value": "a", "count": 50},
+        {"left_value": "b", "right_value": "b", "count": 45},
+    ]
+    invalid["tables"][0]["dependencies"][0]["pair_residual_count"] = 5
+    with pytest.raises(ValidationError, match="pair residual count"):
+        load_profile(invalid, strict=True)
+
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_cells"] = [
+        {"left_value": "a", "right_value": "a", "count": 45},
+        {"left_value": "b", "right_value": "b", "count": 45},
+    ]
+    invalid["tables"][0]["dependencies"][0]["pair_residual_count"] = 10
+    with pytest.raises(ValidationError, match="marginal leftover"):
+        load_profile(invalid, strict=True)
+
 
 def relationship(**overrides: object) -> dict[str, Any]:
     """Returns a valid self-referencing relationship JSON object with `overrides` applied."""

@@ -29,6 +29,7 @@ from dbldatagen_profiler.model import (
     RangeConstraint,
     Relationship,
     RelationshipConditioning,
+    RepetitionBucket,
     StringStats,
     TableProfile,
     ValueFrequency,
@@ -466,6 +467,104 @@ def test_pair_cells_reproduce_country_region_and_preserve_marginals(spark: Spark
     assert sorted(row.region for row in first) == sorted(row.region for row in independent_rows)
     assert sum(row.region == f"NA-{row.country}" for row in first) / len(first) >= 0.98
     assert _cramers_v([row.country for row in first], [row.region for row in first]) >= 0.96
+
+
+def test_pair_cells_cap_to_scaled_sample_marginals(spark: SparkSession) -> None:
+    categorical = StringStats(
+        top_values=[ValueFrequency(value="a", frequency=0.5), ValueFrequency(value="b", frequency=0.5)]
+    )
+    table = TableProfile(
+        name="t",
+        row_count=1_000,
+        columns=[
+            column("left", LogicalType.STRING, string=categorical),
+            column("right", LogicalType.STRING, string=categorical),
+        ],
+        dependencies=[
+            Dependency(
+                columns=("left", "right"),
+                method=DependenceMethod.CRAMERS_V,
+                value=1,
+                pair_cells=[
+                    PairCell(left_value="a", right_value="a", count=500),
+                    PairCell(left_value="b", right_value="b", count=500),
+                ],
+                pair_residual_count=0,
+            )
+        ],
+    )
+
+    result = sample(profile(table), spark, seed=262, scale=1 / 3)
+
+    assert result.tables["t"].count() == 333
+    for name in ("left", "right"):
+        assert "dependencies.pair_cells.capped" in result.report.columns[f"t.{name}"].approximated
+
+
+def test_pair_cells_cap_after_repetition_relabels_marginals(spark: SparkSession) -> None:
+    categorical = StringStats(
+        top_values=[ValueFrequency(value="a", frequency=0.5), ValueFrequency(value="b", frequency=0.5)]
+    )
+    repetition = [
+        RepetitionBucket(min=1, max=1, distinct_count=100),
+        RepetitionBucket(min=2, max=None, distinct_count=100),
+    ]
+    table = TableProfile(
+        name="t",
+        row_count=1_000,
+        columns=[
+            column("left", LogicalType.STRING, string=categorical, repetition=repetition),
+            column("right", LogicalType.STRING, string=categorical, repetition=repetition),
+        ],
+        dependencies=[
+            Dependency(
+                columns=("left", "right"),
+                method=DependenceMethod.CRAMERS_V,
+                value=1,
+                pair_cells=[
+                    PairCell(left_value="a", right_value="a", count=490),
+                    PairCell(left_value="b", right_value="b", count=490),
+                ],
+                pair_residual_count=20,
+            )
+        ],
+    )
+
+    result = sample(profile(table), spark, seed=263)
+
+    assert result.tables["t"].count() == 1_000
+    assert "dependencies.pair_cells.capped" in result.report.columns["t.left"].approximated
+
+
+def test_pair_cells_preserve_null_marginals_at_scaled_counts(spark: SparkSession) -> None:
+    categorical = StringStats(
+        top_values=[ValueFrequency(value="a", frequency=0.5), ValueFrequency(value="b", frequency=0.5)]
+    )
+    table = TableProfile(
+        name="t",
+        row_count=1_000,
+        columns=[
+            column("left", LogicalType.STRING, nullable=True, null_fraction=0.1, string=categorical),
+            column("right", LogicalType.STRING, nullable=True, null_fraction=0.1, string=categorical),
+        ],
+        dependencies=[
+            Dependency(
+                columns=("left", "right"),
+                method=DependenceMethod.CRAMERS_V,
+                value=1,
+                pair_cells=[
+                    PairCell(left_value="a", right_value="a", count=450),
+                    PairCell(left_value="b", right_value="b", count=450),
+                ],
+                pair_residual_count=100,
+            )
+        ],
+    )
+
+    rows = sample(profile(table), spark, seed=264, scale=1 / 3).tables["t"].collect()
+
+    assert sum(row.left is None for row in rows) == 33
+    assert sum(row.right is None for row in rows) == 33
 
 
 def test_report_classifies_used_ignored_and_unmet_fields(spark: SparkSession) -> None:

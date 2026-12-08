@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.8.0"
+SPEC_VERSION = "0.9.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -840,7 +840,10 @@ class Dependency(_SpecModel):
     method: DependenceMethod
     value: float
     pair_cells: list[PairCell] | None = None
-    pair_residual_count: Count | None = None
+    pair_residual_count: Count | None = Field(
+        default=None,
+        description="Rows outside pair_cells; when nonzero this must meet privacy.min_value_count.",
+    )
 
     @model_validator(mode="after")
     def _check_value_range(self) -> Dependency:
@@ -980,14 +983,8 @@ class TableProfile(_SpecModel):
             raise ValueError("Dependency.pair_cells right value is not published in top_values")
         if sum(cell.count for cell in dependency.pair_cells) + dependency.pair_residual_count != self.row_count:
             raise ValueError("Dependency pair cell and residual counts must equal the table row count")
-        for side, column in (("left", left), ("right", right)):
-            totals: dict[str, int] = {}
-            for cell in dependency.pair_cells:
-                value = cell.left_value if side == "left" else cell.right_value
-                totals[value] = totals.get(value, 0) + cell.count
-            frequencies = {item.value: item.frequency for item in (column.string or StringStats()).top_values or []}
-            present = round(self.row_count * (1.0 - column.null_fraction))
-            if any(count > round(present * frequencies[value]) for value, count in totals.items()):
+        for (side, _), leftover in _pair_cell_marginal_leftovers(dependency, columns, self.row_count).items():
+            if leftover < 0:
                 raise ValueError(f"Dependency.pair_cells exceed the published {side} marginal")
 
 
@@ -1298,6 +1295,14 @@ class Profile(_SpecModel):
                 for cell in dependency.pair_cells or []:
                     if cell.count < self.privacy.min_value_count:
                         raise ValueError("Dependency pair cell count is below privacy.min_value_count")
+                if dependency.pair_cells is not None:
+                    assert dependency.pair_residual_count is not None
+                    if 0 < dependency.pair_residual_count < self.privacy.min_value_count:
+                        raise ValueError("Dependency pair residual count is below privacy.min_value_count")
+                    columns = {column.name: column for column in table.columns}
+                    leftovers = _pair_cell_marginal_leftovers(dependency, columns, table.row_count)
+                    if any(0 < count < self.privacy.min_value_count for count in leftovers.values()):
+                        raise ValueError("Dependency pair cell marginal leftover is below privacy.min_value_count")
             if strict:
                 for pair in table.temporal_pairs or []:
                     positions = [0.0, *(quantile.q for quantile in pair.lag_quantiles), 1.0]
@@ -1310,6 +1315,25 @@ class Profile(_SpecModel):
                             f"temporal lag quantile intervals cover fewer than {self.privacy.min_value_count} rows"
                         )
         return self
+
+
+def _pair_cell_marginal_leftovers(
+    dependency: Dependency, columns: dict[str, ColumnProfile], row_count: int
+) -> dict[tuple[str, str], int]:
+    """Returns unpublished rows for every marginal value named by a pair cell."""
+    assert dependency.pair_cells is not None
+    result: dict[tuple[str, str], int] = {}
+    for side, column_name in (("left", dependency.columns[0]), ("right", dependency.columns[1])):
+        column = columns[column_name]
+        frequencies = {item.value: item.frequency for item in (column.string or StringStats()).top_values or []}
+        present = round(row_count * (1.0 - column.null_fraction))
+        cell_counts: dict[str, int] = {}
+        for cell in dependency.pair_cells:
+            value = cell.left_value if side == "left" else cell.right_value
+            cell_counts[value] = cell_counts.get(value, 0) + cell.count
+        for value, count in cell_counts.items():
+            result[(side, value)] = round(present * frequencies[value]) - count
+    return result
 
 
 def interval_holds_k(width: float, rows: float, k: int) -> bool:
