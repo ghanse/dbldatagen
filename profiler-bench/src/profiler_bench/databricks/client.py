@@ -21,6 +21,8 @@ CLI = "/opt/homebrew/bin/databricks"
 PROFILE = "gh-workspace-001"
 VOLUME_ROOT = "/Volumes/gh_workspace_001/profiler_bench"
 TERMINAL = {"TERMINATED", "SKIPPED", "INTERNAL_ERROR", "BLOCKED"}
+COMPLETED = {"SUCCESS", "SUCCESS_WITH_FAILURES"}
+BENCHMARK_TIMEOUT_S = 28800
 DEFAULT_LANES = 3
 
 
@@ -191,7 +193,7 @@ def poll(run_id: int, timeout_s: float) -> dict[str, Any]:
             f"run_id={run_id} lifecycle={state.get('life_cycle_state')} result={state.get('result_state')}", flush=True
         )
         if state.get("life_cycle_state") in TERMINAL:
-            if state.get("result_state") != "SUCCESS":
+            if state.get("result_state") not in COMPLETED:
                 raise RuntimeError(f"Databricks run {run_id} failed: {state}")
             return payload
         time.sleep(15)
@@ -237,7 +239,7 @@ def _arguments() -> argparse.Namespace:
         default="",
         help="Comma-separated profiler feature groups for the candidate build.",
     )
-    parser.add_argument("--timeout", type=float, default=10800)
+    parser.add_argument("--timeout", type=float, default=BENCHMARK_TIMEOUT_S)
     parser.add_argument("--output", type=Path, default=Path("databricks-results"))
     parser.add_argument("--lane", type=int, default=None, help="lane 1-3; defaults to the first idle lane")
     parser.add_argument("--fast-only", action="store_true", help="tests job only: run the three fast runner shards")
@@ -304,9 +306,12 @@ def main() -> int:
         )
         job = "tests_fast" if args.fast_only else args.job
         run_id = start(bundle_root, lane, job, parameters)
-        poll(run_id, args.timeout)
+        result = (poll(run_id, args.timeout).get("state") or {}).get("result_state")
         if args.job == "benchmark":
             download(args.experiment_id, args.output / args.experiment_id)
+    if result != "SUCCESS":
+        print(f"run_id={run_id} result={result}: some tasks failed; the report marks missing samples", flush=True)
+        return 1
     return 0
 
 

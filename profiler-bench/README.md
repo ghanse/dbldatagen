@@ -522,9 +522,19 @@ overwritten, so a run's wheels cannot change under it. Old `files/<deploy_id>` d
 cleaned up automatically.
 
 Every task in a run uses that lane's cluster, so baseline and candidate measurements share hardware while independent proposals use
-different lanes concurrently. Accuracy fidelity fans out with at most 32 `(build, dataset, seed)` cells active on
-one lane; baseline and candidate cells may overlap. After fidelity finishes,
-baseline and candidate speed tasks run sequentially and alone, followed by evaluation.
+different lanes concurrently. Accuracy fidelity fans out as `(build, dataset, seed)` cells in two parallel tasks
+that share the lane: `fidelity` (synthetic datasets, `nyctaxi_trips`, `simulated_retail`; at most 24 cells active,
+60 minutes per cell) and `fidelity_heavy` (`tpcds_sf1` and `wanderbricks`; at most 8 cells active, 120 minutes per
+cell). Heavy cells take about an hour each at tier `s`; capping their concurrency keeps them from starving each
+other. Baseline and candidate cells may overlap. After both fidelity tasks finish, baseline and candidate speed
+tasks run sequentially and alone, followed by evaluation. Speed and evaluation run even when fidelity cells fail
+or time out (`run_if: ALL_DONE`): the missing or failed samples fail the `sample_completeness` gate (and
+`real_holdout` is `inconclusive` with `real_holdout_incomplete`), so `REPORT.md` and `verdict.json` are still
+written and name the absent cells. The job then ends `SUCCESS_WITH_FAILURES`; the launcher downloads the results
+and exits non-zero. The benchmark job is capped at 8 hours, and the launcher's default `--timeout` matches.
+A cell interrupted by its task timeout records no sample: a cleanup error raised while the interrupt unwinds
+(for example PySpark's `UnboundLocalError` for `sockfile`) is re-raised as the interrupt instead of being scored
+as an ordinary failed seed.
 Each task installs wheels in its task-scoped environment, preventing build collisions or cross-run leakage. Python
 UDFs run on executors, so each task also ships its verified wheels there as content-addressed pyfile archives in
 `/local_disk0/profiler-bench-executor-artifacts`
@@ -540,7 +550,11 @@ the branch wheels per task and runs `pytest profiler/tests profiler-bench/tests`
 so both suites report even when one fails. On Databricks only, the two streaming crash-recovery parametrizations are
 skipped because an intentionally terminated stream fails the command after pytest catches it; the local Spark suite
 continues to cover recovery before and after checkpoint persistence. Each task has a 60-minute timeout, except
-`pytest_bench` (90 minutes; it has taken up to about 70), and each job has a hard cap (3 hours for `tests`).
+the three parallel `profiler-bench` evaluate/fidelity shards, which have 90 minutes each: `pytest_bench_evaluate`
+(`tests/evaluate`, about 2 minutes), `pytest_bench_fidelity_privacy` (`tests/fidelity/test_fidelity_privacy.py`,
+about 60 minutes), and `pytest_bench_fidelity` (the rest of `tests/fidelity`). The single combined shard had grown
+from 55 to over 83 minutes and hit its 90-minute timeout. The runner and sampler shards start after all three pass.
+Each job has a hard cap (3 hours for `tests`).
 
 Every fidelity sample records wall time and driver-process CPU time for data load/generation, profile warmup and
 profile, sampling, bounded Spark collection, reconstruction groups, table and cross-table discriminators, privacy,
@@ -550,7 +564,8 @@ parts of the privacy audit are driver-side Python; bounded collection, cross-tab
 mixed Spark/driver phases. The gap between wall and driver CPU around a Spark phase is reported as Spark-wait wall
 time, not as executor CPU, which the task process cannot attribute directly.
 
-The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds). Iterations for the same
+The tier-`s` graph declares 100 fidelity iterations (2 builds × 10 datasets × 5 seeds; 80 in `fidelity`, 20 in
+`fidelity_heavy`). Iterations for the same
 build and dataset share a Volume-backed profile guarded by an exclusive lock: the first seed generates or loads the
 dataset, profiles it, and atomically writes `shared/<build>/<dataset>/profile.json`; peers wait and then reuse it.
 Real datasets are read directly from their workspace tables through the active Spark session. The first seed
@@ -566,7 +581,7 @@ polls it (including transient authorization failures), and downloads benchmark r
 ```bash
 profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 10800
 profiler-bench-databricks tests --candidate-worktree .. --lane 3 --fast-only --timeout 7200
-profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 10800
+profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 28800
 ```
 
 Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather

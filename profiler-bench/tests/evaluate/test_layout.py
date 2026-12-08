@@ -104,6 +104,41 @@ def test_results_layout_and_benchmark_entry(local_tmp_path: Path) -> None:
     _assert_appendable(local_tmp_path, entry)
 
 
+def test_evaluate_reports_incomplete_run_when_cells_are_missing(local_tmp_path: Path) -> None:
+    experiment = local_tmp_path / "exp-incomplete"
+    samples = experiment / "samples"
+    samples.mkdir(parents=True)
+    run = {
+        "experiment_id": "exp-incomplete",
+        "control": False,
+        "datasets": ["numeric"],
+        "speed_tiers": ["s"],
+        "fidelity_tier": "s",
+        "policy": _policy(),
+    }
+    (experiment / "run.json").write_text(json.dumps(run))
+    (experiment / "proposal.json").write_text(json.dumps({"type": "accuracy", "targets": ["numeric"]}))
+    for index in range(2):
+        for role in ("baseline", "candidate"):
+            speed = {"kind": "speed", "role": role, "dataset": "numeric", "tier": "s", "sample_index": index}
+            speed.update(ok=True, wall_s=1.0, cpu_s=0.8, peak_rss_bytes=1000, profile_hash="abc")
+            (samples / f"speed-{role}-numeric-s-{index}.json").write_text(json.dumps(speed))
+    fidelity = {"kind": "fidelity", "role": "baseline", "dataset": "numeric", "tier": "s", "seed": 0, "ok": True}
+    fidelity.update(
+        reconstruction=0.8, structure=0.7, privacy_passed=True, ceiling=0.9, relative_reconstruction=0.8 / 0.9
+    )
+    (samples / "fidelity-baseline-numeric-s-seed-0.json").write_text(json.dumps(fidelity))
+
+    verdict = evaluate_experiment(experiment)
+
+    assert verdict["verdict"] != "accepted"
+    completeness = next(gate for gate in verdict["gates"] if gate["name"] == "sample_completeness")
+    assert completeness["reason"] == "failed_or_missing_samples"
+    assert "fidelity/candidate/numeric/s/seed-0" in completeness["detail"]["missing"]
+    assert (experiment / "REPORT.md").is_file()
+    assert json.loads((experiment / "verdict.json").read_text()) == verdict
+
+
 def test_build_benchmark_entry_fields() -> None:
     run = {
         "experiment_id": "e1",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -9,6 +10,36 @@ from subprocess import CompletedProcess
 import pytest
 
 from profiler_bench.databricks import client
+
+
+HEAVY_DATASETS = {"tpcds_sf1", "wanderbricks"}
+
+
+def _jobs() -> str:
+    return (Path(client.__file__).resolve().parents[3] / "resources" / "jobs.yml").read_text()
+
+
+def _task(jobs: str, key: str) -> str:
+    """Returns one task's YAML text, from its `task_key` up to the next task entry."""
+    match = re.search(rf"task_key: {key}\n(.*?)(?=\n        -|\n\n|\Z)", jobs, re.DOTALL)
+    assert match is not None, key
+    return match.group(1)
+
+
+def _inputs(task: str) -> list[str]:
+    match = re.search(r"inputs: >-\n(.*?)\n\s+concurrency:", task, re.DOTALL)
+    assert match is not None
+    return list(json.loads(" ".join(line.strip() for line in match.group(1).splitlines())))
+
+
+def _parameters(task: str) -> set[str]:
+    return {line.strip().removeprefix("- ") for line in task.splitlines() if line.strip().startswith("- --")}
+
+
+def _int(task: str, name: str) -> int:
+    match = re.search(rf"{name}: (\d+)", task)
+    assert match is not None, name
+    return int(match.group(1))
 
 
 def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -179,3 +210,60 @@ def test_busy_lanes_scopes_active_runs_to_lane_jobs(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(client, "_run", lambda *_args, **_kwargs: next(responses))
 
     assert client.busy_lanes() == {2}
+
+
+def test_fidelity_cells_split_heavy_real_datasets() -> None:
+    jobs = _jobs()
+    light, heavy = _task(jobs, "fidelity"), _task(jobs, "fidelity_heavy")
+    light_cells, heavy_cells = _inputs(light), _inputs(heavy)
+
+    assert {cell.split("|")[1] for cell in heavy_cells} == HEAVY_DATASETS
+    assert not {cell.split("|")[1] for cell in light_cells} & HEAVY_DATASETS
+    assert len(light_cells) == 80 and len(heavy_cells) == 20
+    assert len(set(light_cells + heavy_cells)) == 100
+    assert (_int(light, "concurrency"), _int(light, "timeout_seconds")) == (24, 3600)
+    assert (_int(heavy, "concurrency"), _int(heavy, "timeout_seconds")) == (8, 7200)
+    assert "depends_on: [{task_key: initialize}]" in light and "depends_on: [{task_key: initialize}]" in heavy
+
+
+def test_speed_and_evaluate_run_after_failed_fidelity_cells() -> None:
+    jobs = _jobs()
+
+    assert "depends_on: [{task_key: fidelity}, {task_key: fidelity_heavy}]" in _task(jobs, "speed_first")
+    for key in ("speed_first", "speed_second", "evaluate"):
+        assert "run_if: ALL_DONE" in _task(jobs, key)
+    benchmark = jobs[jobs.index("    benchmark:") : jobs.index("    tests:")]
+    assert _int(benchmark, "timeout_seconds") == client.BENCHMARK_TIMEOUT_S
+
+
+def test_bench_evaluate_and_fidelity_shards_run_in_parallel() -> None:
+    jobs = _jobs()
+    shards = ("pytest_bench_evaluate", "pytest_bench_fidelity_privacy", "pytest_bench_fidelity")
+
+    assert "task_key: pytest_bench\n" not in jobs
+    for key in shards:
+        assert "depends_on" not in _task(jobs, key)
+        assert _int(_task(jobs, key), "timeout_seconds") == 5400
+    assert _parameters(_task(jobs, shards[0])) >= {"--pytest-targets=tests/evaluate"}
+    assert _parameters(_task(jobs, shards[1])) >= {"--pytest-targets=tests/fidelity/test_fidelity_privacy.py"}
+    assert _parameters(_task(jobs, shards[2])) >= {
+        "--pytest-targets=tests/fidelity",
+        "--pytest-ignore=tests/fidelity/test_fidelity_privacy.py",
+    }
+    downstream = _task(jobs, "pytest_bench_runner_fast_unit")
+    assert all(f"{{task_key: {key}}}" in downstream for key in shards)
+
+
+def test_poll_accepts_success_with_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS_WITH_FAILURES"}
+    monkeypatch.setattr(client, "_run", lambda *_args, **_kwargs: {"state": state})
+
+    assert client.poll(1, 60)["state"] == state
+
+
+def test_poll_rejects_failed_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = {"life_cycle_state": "TERMINATED", "result_state": "FAILED"}
+    monkeypatch.setattr(client, "_run", lambda *_args, **_kwargs: {"state": state})
+
+    with pytest.raises(RuntimeError, match="failed"):
+        client.poll(1, 60)
