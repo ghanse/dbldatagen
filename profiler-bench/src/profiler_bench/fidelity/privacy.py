@@ -102,6 +102,7 @@ from dbldatagen_profiler.model import (
     StringStats,
     SubstitutionDomain,
     TableProfile,
+    TemporalPair,
     TemporalStats,
     ValueFrequency,
     ValueTreatment,
@@ -929,6 +930,7 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "Semantic": frozenset(Semantic.model_fields),
     "SemanticEvidence": frozenset(SemanticEvidence.model_fields),
     "SubstitutionDomain": frozenset(SubstitutionDomain.model_fields),
+    "TemporalPair": frozenset(TemporalPair.model_fields),
 }
 
 
@@ -1123,6 +1125,8 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".pair_cells": _OBJECT_FIELDS["PairCell"],
     ".relationships": _OBJECT_FIELDS["Relationship"],
     ".substitution_domains": _OBJECT_FIELDS["SubstitutionDomain"],
+    ".temporal_pairs": _OBJECT_FIELDS["TemporalPair"],
+    ".lag_quantiles": _OBJECT_FIELDS["Quantile"],
     ".unique_keys": _OBJECT_FIELDS["KeyCandidate"],
     ".evidence": _OBJECT_FIELDS["SemanticEvidence"],
     ".cells": _OBJECT_FIELDS["ConditioningCell"],
@@ -1297,6 +1301,22 @@ def _structural_paths(dump: object, real: Mapping[str, DataFrame]) -> frozenset[
     return frozenset(found)
 
 
+_TEMPORAL_PAIR_RE = re.compile(r"\.temporal_pairs\[\d+\]")
+_TEMPORAL_PAIR_COLUMN_RE = re.compile(r"\.temporal_pairs\[\d+\]\.columns\[[01]\]$")
+_TEMPORAL_SOURCE_TYPES = frozenset({"date", "timestamp", "timestamp_ntz"})
+
+
+def _allow_temporal_pair_string(
+    path: str, value: str, table: str | None, source_types: Mapping[tuple[str, str], str]
+) -> bool:
+    """Returns whether a string inside a temporal pair is a real temporal column of the pair's table."""
+    return (
+        _TEMPORAL_PAIR_COLUMN_RE.search(path) is not None
+        and table is not None
+        and source_types.get((table, value)) in _TEMPORAL_SOURCE_TYPES
+    )
+
+
 def _allow_closed_string(  # noqa: PLR0911
     path: str,
     value: str,
@@ -1360,15 +1380,20 @@ def _walk_closed_strings(
     """Appends JSON paths of closed-string violations under `node` to `paths`."""
     if isinstance(node, str):
         source_key = (table, column_path) if table and column_path and path.endswith(".source_type") else None
-        if not _allow_closed_string(
-            path,
-            node,
-            source_key,
-            schema_names,
-            source_types,
-            domain_paths,
-            allow_expressions=allow_expressions,
-        ):
+        allowed = (
+            _allow_temporal_pair_string(path, node, table, source_types)
+            if _TEMPORAL_PAIR_RE.search(path)
+            else _allow_closed_string(
+                path,
+                node,
+                source_key,
+                schema_names,
+                source_types,
+                domain_paths,
+                allow_expressions=allow_expressions,
+            )
+        )
+        if not allowed:
             paths.append(path)
         return
     if isinstance(node, list):
@@ -2171,6 +2196,7 @@ def _k_violations(
                 violations[f"{table.name}.{label}"] = float(rare)
     for key, rare in _conditioning_k_violations(profile, real, k).items():
         violations[key] = rare
+    violations.update(_temporal_pair_k_violations(profile, real, k))
     if budget_hits:
         violations["regex_budget_exceeded"] = float(budget_hits)
     return violations
@@ -2186,6 +2212,47 @@ def _pair_cell_k_violations(table: TableProfile, frame: DataFrame, k: int) -> di
         if rare:
             left, right = dependency.columns
             violations[f"{table.name}.{left},{right} pair_cells"] = float(rare)
+    return violations
+
+
+def _temporal_pair_k_violations(profile: Profile, real: Mapping[str, DataFrame], k: int) -> dict[str, float]:
+    """Counts temporal-pair lag intervals held by fewer than `k` ordered real rows, per pair.
+
+    Ordered rows have both columns non-null and the second at or after the first; their lag is the difference in
+    microseconds. The published lag quantiles split the lags into closed intervals: up to the first value, between
+    adjacent values, and from the last value. Each interval must hold at least `k` real rows, so neither a quantile
+    nor the unpublished extremes it sits next to can single out fewer than `k` rows. A quantile at position 0 or 1,
+    or a pair whose columns are not temporal columns of the real table, counts as a violation.
+    """
+    violations: dict[str, float] = {}
+    for table in profile.tables:
+        if table.name not in real:
+            continue
+        df = real[table.name]
+        types = {field.name: field.dataType for field in df.schema.fields}
+        for pair in table.temporal_pairs or []:
+            label = f"{table.name}.{pair.columns[0]}->{pair.columns[1]} temporal lag"
+            if not all(
+                isinstance(types.get(c), (T.DateType, T.TimestampType, T.TimestampNTZType)) for c in pair.columns
+            ):
+                violations[f"{label} columns"] = 1.0
+                continue
+            extremes = sum(1 for quantile in pair.lag_quantiles if not 0.0 < quantile.q < 1.0)
+            if extremes:
+                violations[f"{label} extremes"] = float(extremes)
+            left, right = (F.col(identifier(c)) for c in pair.columns)
+            lag = F.unix_micros(right.cast("timestamp")) - F.unix_micros(left.cast("timestamp"))
+            lags = df.where(left.isNotNull() & right.isNotNull() & (right >= left)).select(lag.alias("lag"))
+            values = [F.lit(q.value).cast("long") for q in pair.lag_quantiles]
+            intervals = [
+                F.col("lag") <= values[0],
+                *((F.col("lag") >= low) & (F.col("lag") <= high) for low, high in itertools.pairwise(values)),
+                F.col("lag") >= values[-1],
+            ]
+            counts = lags.agg(*[F.count(F.when(c, 1)).alias(f"i{i}") for i, c in enumerate(intervals)]).first()
+            rare = sum(1 for i in range(len(intervals)) if counts is None or counts[f"i{i}"] < k)
+            if rare:
+                violations[label] = float(rare)
     return violations
 
 

@@ -287,7 +287,7 @@ standard errors. Reports carry counts and rates, never values.
 | `<table>.<column>.value_leak_rate_excess` | share of distinct sensitive real values found in the synth exceeds the holdout's by at most 0.001 |
 | `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.01 |
 | `profile.sensitive_value_leaks` | no sensitive real value equals a string of the profile JSON or appears in a scanned profile-text blob; every sensitive value (all rows) is checked against a bounded profile candidate set (decoded strings, concat, required literals, and fully enumerated small branch languages) and fails with `sensitive_value_in_profile` on a hit; every profile string is closed (below); every profile regex is in the allowlisted dialect; sensitive-column patterns pass the structural rule below; and no sensitive value in a seeded sample of 2,000 per column is fully matched by a small-language alternation branch of any other profile regex or contains a rare required literal of one |
-| `profile.k_threshold` | the profile validates; every `top_values` entry and enumeration value occurs in at least `privacy.min_value_count` (k) real rows; closed-string, dialect, and structural pattern rules pass; and on non-sensitive columns no alternation branch is a small-language match or rare required literal against that column's values |
+| `profile.k_threshold` | the profile validates; every `top_values` entry and enumeration value occurs in at least `privacy.min_value_count` (k) real rows; closed-string, dialect, and structural pattern rules pass; on non-sensitive columns no alternation branch is a small-language match or rare required literal against that column's values; and every `temporal_pairs` entry names two temporal columns of the real table, publishes no lag quantile at position 0 or 1, and each closed lag interval its quantiles cut (below the first, between neighbors, above the last) holds at least k ordered real rows |
 
 The profile scans (`profile.sensitive_value_leaks` and `profile.k_threshold`) skip only canonical structural
 strings, each verified on its own terms (`privacy._structural_paths`):
@@ -399,7 +399,8 @@ Profile regex and text privacy is layered (synth-data leakage is the last):
    fields only); an engine name/version (or expression `dialect`) matching `^[a-z0-9_.-]{1,64}$`; a source
    name/format/location matching `^[a-zA-Z0-9_./:+-]{1,512}$`; a check-constraint `expression` when
    `privacy.allow_expression_constraints` is true (still covered by the raw-text and all-sensitive-value scans); or a
-   key in a model-defined map (`key` / `value` / `element`). Any other string fails with reason
+   key in a model-defined map (`key` / `value` / `element`). Inside `temporal_pairs` the only allowed strings are the
+   two `columns`, each a temporal column of the same real table. Any other string fails with reason
    `unexpected_profile_string`, naming the JSON path and never the value. Unknown extension fields are allowed only
    when they hold non-string scalars. `top_values` and enumeration literals stay under the k-threshold audit instead.
 2. **Allowlisted dialect.** Every profile regex is accepted only if a strict tokenizer over the *raw source string*
