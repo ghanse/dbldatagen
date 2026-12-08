@@ -548,6 +548,32 @@ def test_flag_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSe
     assert [item.value for item in by_on["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
 
 
+def test_suppressed_foreign_key_keeps_cramers_v_without_pair_cells(spark: SparkSession) -> None:
+    countries = ("France", "Germany", "Italy", "Japan", "Spain")
+    regions = dict(zip(countries, ("West", "West", "South", "East", "South"), strict=True))
+    tables = {
+        "countries": spark.createDataFrame([(country,) for country in countries], "ship_country_code string"),
+        "shipments": spark.createDataFrame(
+            [(index, countries[index % 5], regions[countries[index % 5]]) for index in range(100)],
+            "shipment_id long, ship_country_code string, ship_region string",
+        ),
+    }
+
+    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10), features=ON)
+    shipments = next(table for table in profile.tables if table.name == "shipments")
+    columns = {column.name: column for column in shipments.columns}
+    dependency = next(
+        item for item in shipments.dependencies or [] if set(item.columns) == {"ship_country_code", "ship_region"}
+    )
+
+    assert columns["ship_country_code"].string is not None
+    assert columns["ship_country_code"].string.top_values is None
+    assert dependency.method == DependenceMethod.CRAMERS_V
+    assert dependency.pair_cells is None
+    assert dependency.pair_residual_count is None
+    Profile.model_validate(profile.model_dump(), context={"strict": True})
+
+
 def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: SparkSession) -> None:
     tables = _country_fk_tables(spark)
     tables["employees"] = spark.createDataFrame(

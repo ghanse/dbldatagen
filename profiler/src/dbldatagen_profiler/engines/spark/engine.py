@@ -923,7 +923,17 @@ def _suppress_key_literals(
                     patterns_kept = column.string.patterns if column.string.top_values is None else None
                     updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
             columns.append(column.model_copy(update=updates) if updates else column)
-        result.append(table.model_copy(update={"columns": columns}))
+        by_column = {column.name: column for column in columns}
+        dependencies = [
+            (
+                dependency.model_copy(update={"pair_cells": None, "pair_residual_count": None})
+                if dependency.pair_cells is not None
+                and any((by_column[name].string or StringStats()).top_values is None for name in dependency.columns)
+                else dependency
+            )
+            for dependency in table.dependencies or []
+        ]
+        result.append(table.model_copy(update={"columns": columns, "dependencies": dependencies or None}))
     return result
 
 
