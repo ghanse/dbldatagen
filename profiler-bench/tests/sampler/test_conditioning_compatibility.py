@@ -8,7 +8,7 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.model import Relationship, TableProfile
+from dbldatagen_profiler.model import DependenceMethod, Relationship, TableProfile
 from profiler_bench.catalog import DATASETS, load
 from profiler_bench.sampler import core
 from profiler_bench.sampler.report import ReportBuilder
@@ -24,6 +24,23 @@ def test_unconditioned_sampler_is_byte_identical_to_frozen_p14(
 
     monkeypatch.setattr(core, "_apply_relationships", _frozen_p14_apply_relationships)
     frozen = core.sample(profile, spark, seed=41)
+
+    assert current.report == frozen.report
+    assert {table: _bytes(frame) for table, frame in current.tables.items()} == {
+        table: _bytes(frame) for table, frame in frozen.tables.items()
+    }
+
+
+@pytest.mark.parametrize("name", sorted(DATASETS))
+def test_sampler_without_pair_cells_is_byte_identical_on_every_xs_dataset(
+    name: str, spark: SparkSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = profile_tables(load(name, "xs", 0, spark), detect_pii=False)
+    assert all(dependency.pair_cells is None for table in profile.tables for dependency in table.dependencies or [])
+    current = core.sample(profile, spark, seed=42)
+
+    monkeypatch.setattr(core, "_apply_categorical_dependencies", _frozen_apply_categorical_dependencies)
+    frozen = core.sample(profile, spark, seed=42)
 
     assert current.report == frozen.report
     assert {table: _bytes(frame) for table, frame in current.tables.items()} == {
@@ -83,3 +100,26 @@ def _frozen_p14_apply_relationships(
                 if fanout_used:
                     report.add(path, "approximated", "relationship.fan_out.discretized")
         core._exclude_parent_keys(table, columns, relationship, parents, uncovered_positions)
+
+
+def _frozen_apply_categorical_dependencies(
+    table: TableProfile, columns: dict[str, list[Any]], seed: int, report: ReportBuilder
+) -> None:
+    """Exact categorical dependency implementation before pair cells."""
+    for dependency in table.dependencies or []:
+        if dependency.method != DependenceMethod.CRAMERS_V:
+            continue
+        left, right = dependency.columns
+        if not columns[left] or not columns[right]:
+            continue
+        rng = core._rng(seed, table.name, left, right, "cramers_v")
+        mapping: dict[Any, Any] = {}
+        right_pool = list(dict.fromkeys(columns[right]))
+        for index, value in enumerate(dict.fromkeys(columns[left])):
+            mapping[value] = right_pool[index % len(right_pool)]
+        for index, value in enumerate(columns[left]):
+            if rng.random() < dependency.value:
+                columns[right][index] = mapping[value]
+        report.add(f"{table.name}.{left}", "used", "dependencies.cramers_v")
+        report.add(f"{table.name}.{right}", "used", "dependencies.cramers_v")
+        report.add(f"{table.name}.{right}", "approximated", "dependencies.cramers_v.mixture")

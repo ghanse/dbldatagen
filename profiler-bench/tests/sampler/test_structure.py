@@ -22,6 +22,7 @@ from dbldatagen_profiler.model import (
     KeyCandidate,
     LogicalType,
     NumericStats,
+    PairCell,
     Quantile,
     RangeConstraint,
     Relationship,
@@ -393,6 +394,41 @@ def test_cramers_v_target_is_approximated(spark: SparkSession) -> None:
     rows = sample(profile(table), spark, seed=26).tables["t"].collect()
 
     assert _cramers_v([row.left for row in rows], [row.right for row in rows]) == pytest.approx(0.6, abs=0.06)
+
+
+def test_pair_cells_reproduce_country_region_and_preserve_marginals(spark: SparkSession) -> None:
+    countries = StringStats(
+        top_values=[ValueFrequency(value="US", frequency=0.5), ValueFrequency(value="CA", frequency=0.5)]
+    )
+    regions = StringStats(
+        top_values=[ValueFrequency(value="NA-US", frequency=0.5), ValueFrequency(value="NA-CA", frequency=0.5)]
+    )
+    columns = [
+        column("country", LogicalType.STRING, string=countries),
+        column("region", LogicalType.STRING, string=regions),
+    ]
+    baseline = TableProfile(name="t", row_count=1_000, columns=columns)
+    dependency = Dependency(
+        columns=("country", "region"),
+        method=DependenceMethod.CRAMERS_V,
+        value=0.98,
+        pair_cells=[
+            PairCell(left_value="US", right_value="NA-US", count=490),
+            PairCell(left_value="CA", right_value="NA-CA", count=490),
+        ],
+        pair_residual_count=20,
+    )
+    coupled = baseline.model_copy(update={"dependencies": [dependency]})
+
+    independent_rows = sample(profile(baseline), spark, seed=261).tables["t"].collect()
+    first = sample(profile(coupled), spark, seed=261).tables["t"].collect()
+    second = sample(profile(coupled), spark, seed=261).tables["t"].collect()
+
+    assert first == second
+    assert sorted(row.country for row in first) == sorted(row.country for row in independent_rows)
+    assert sorted(row.region for row in first) == sorted(row.region for row in independent_rows)
+    assert sum(row.region == f"NA-{row.country}" for row in first) / len(first) >= 0.98
+    assert _cramers_v([row.country for row in first], [row.region for row in first]) >= 0.96
 
 
 def test_report_classifies_used_ignored_and_unmet_fields(spark: SparkSession) -> None:

@@ -138,6 +138,52 @@ def test_invalid_table_is_rejected(minimal_profile: dict[str, Any], table_overri
         load_profile(minimal_profile)
 
 
+def test_pair_cells_are_strictly_validated(minimal_profile: dict[str, Any]) -> None:
+    top_values = {"top_values": [{"value": "a", "frequency": 0.5}, {"value": "b", "frequency": 0.5}]}
+    minimal_profile["tables"][0].update(
+        row_count=100,
+        columns=[
+            column(name="left", logical_type="string", source_type="string", string=top_values),
+            column(name="right", logical_type="string", source_type="string", string=top_values),
+        ],
+        dependencies=[
+            {
+                "columns": ["left", "right"],
+                "method": "cramers_v",
+                "value": 0.9,
+                "pair_cells": [
+                    {"left_value": "a", "right_value": "a", "count": 40},
+                    {"left_value": "b", "right_value": "b", "count": 40},
+                ],
+                "pair_residual_count": 20,
+            }
+        ],
+    )
+    assert load_profile(minimal_profile, strict=True).tables[0].dependencies is not None
+
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_cells"][0]["count"] = 9
+    invalid["tables"][0]["dependencies"][0]["pair_residual_count"] = 51
+    with pytest.raises(ValidationError, match=r"privacy\.min_value_count"):
+        load_profile(invalid, strict=True)
+
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_cells"][0]["left_value"] = "unpublished"
+    with pytest.raises(ValidationError, match="not published"):
+        load_profile(invalid, strict=True)
+
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_residual_count"] = 19
+    with pytest.raises(ValidationError, match="equal the table row count"):
+        load_profile(invalid, strict=True)
+
+    invalid = deepcopy(minimal_profile)
+    invalid["tables"][0]["dependencies"][0]["pair_cells"][0]["count"] = 51
+    invalid["tables"][0]["dependencies"][0]["pair_residual_count"] = 9
+    with pytest.raises(ValidationError, match="published left marginal"):
+        load_profile(invalid, strict=True)
+
+
 def relationship(**overrides: object) -> dict[str, Any]:
     """Returns a valid self-referencing relationship JSON object with `overrides` applied."""
     base = {"child_table": "t", "child_columns": ["id"], "parent_table": "t", "parent_columns": ["id"], "coverage": 1}
