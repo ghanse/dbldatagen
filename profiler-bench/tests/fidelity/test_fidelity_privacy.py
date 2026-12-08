@@ -696,6 +696,106 @@ def test_pair_cell_residual_and_marginal_leftovers_are_k_audited(spark: SparkSes
     assert violations["t.left,right pair marginal leftovers"] == 2
 
 
+def _closed_pair_grid_profile() -> Profile:
+    left = StringStats(
+        top_values=[
+            ValueFrequency(value="a", frequency=100 / 170),
+            ValueFrequency(value="b", frequency=70 / 170),
+        ]
+    )
+    right = StringStats(
+        top_values=[
+            ValueFrequency(value="x", frequency=90 / 170),
+            ValueFrequency(value="y", frequency=65 / 170),
+            ValueFrequency(value="z", frequency=15 / 170),
+        ]
+    )
+    dependency = Dependency(
+        columns=("left", "right"),
+        method=DependenceMethod.CRAMERS_V,
+        value=1,
+        pair_cells=[
+            PairCell(left_value="a", right_value="x", count=80),
+            PairCell(left_value="b", right_value="y", count=50),
+        ],
+        pair_residual_count=40,
+    )
+    return Profile(
+        spec_version="0.9.0",
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        engine=EngineInfo(name="test", version="1"),
+        privacy=PrivacyPolicy(min_value_count=10),
+        tables=[
+            TableProfile(
+                name="t",
+                row_count=170,
+                columns=[
+                    ColumnProfile(
+                        name="left",
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=left,
+                    ),
+                    ColumnProfile(
+                        name="right",
+                        logical_type=LogicalType.STRING,
+                        source_type="string",
+                        nullable=False,
+                        null_fraction=0,
+                        string=right,
+                    ),
+                ],
+                dependencies=[dependency],
+            )
+        ],
+    )
+
+
+def test_pair_cell_closed_grid_rejects_multistep_sub_k_cell(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80
+        + [("a", "y")] * 15
+        + [("a", "z")] * 5
+        + [("b", "x")] * 10
+        + [("b", "y")] * 50
+        + [("b", "z")] * 10,
+        ["left", "right"],
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert violations["t.left,right pair grid cells"] == 1
+
+
+def test_pair_cell_closed_grid_accepts_zero_or_k_safe_cells(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80
+        + [("a", "y")] * 10
+        + [("a", "z")] * 10
+        + [("b", "x")] * 10
+        + [("b", "y")] * 50
+        + [("b", "z")] * 10,
+        ["left", "right"],
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert "t.left,right pair grid cells" not in violations
+
+
+def test_pair_cell_closed_grid_includes_real_null_cells(spark: SparkSession) -> None:
+    real = spark.createDataFrame(
+        [("a", "x")] * 80 + [("b", "y")] * 50 + [(None, "z")] * 5,
+        "left string, right string",
+    )
+
+    violations = privacy._pair_cell_k_violations(_closed_pair_grid_profile().tables[0], real, 10)
+
+    assert violations["t.left,right pair grid cells"] == 1
+
+
 @pytest.mark.parametrize("name", ["customers.email", "domain_3"])
 def test_valid_substitution_domains_pass_closed_strings(
     real: dict[str, DataFrame], profile: Profile, name: str

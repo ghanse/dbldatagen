@@ -842,7 +842,7 @@ def _k_safe_top_values(profile: Profile, manifest: Manifest, real: Mapping[str, 
     return safe
 
 
-def _pair_cell_counts(frame: DataFrame, dependency: Dependency) -> dict[tuple[str, str], int]:
+def _pair_cell_counts(frame: DataFrame, dependency: Dependency) -> dict[tuple[str | None, str | None], int]:
     left, right = dependency.columns
     return {
         (row["left"], row["right"]): row["count"]
@@ -2216,13 +2216,27 @@ def _pair_cell_k_violations(table: TableProfile, frame: DataFrame, k: int) -> di
         left, right = dependency.columns
         if rare:
             violations[f"{table.name}.{left},{right} pair_cells"] = float(rare)
+        columns = {column.name: column for column in table.columns}
+        grid_values: list[list[str | None]] = []
+        for side, name in enumerate((left, right)):
+            axis: list[str | None] = [item.value for item in (columns[name].string or StringStats()).top_values or []]
+            if any(pair[side] is None for pair in counts):
+                axis.append(None)
+            grid_values.append(axis)
+        rare_grid = sum(
+            0 < counts.get((left_value, right_value), 0) < k
+            for left_value in grid_values[0]
+            for right_value in grid_values[1]
+        )
+        if rare_grid:
+            violations[f"{table.name}.{left},{right} pair grid cells"] = float(rare_grid)
         residual = sum(counts.values()) - sum(cell_counts.values())
         if 0 < residual < k:
             violations[f"{table.name}.{left},{right} pair residual"] = 1.0
         leftovers = 0
         for side in (0, 1):
-            values = {pair[side] for pair in cell_counts}
-            for value in values:
+            cell_values = {pair[side] for pair in cell_counts}
+            for value in cell_values:
                 marginal = sum(count for pair, count in counts.items() if pair[side] == value)
                 published = sum(count for pair, count in cell_counts.items() if pair[side] == value)
                 leftovers += 0 < marginal - published < k
