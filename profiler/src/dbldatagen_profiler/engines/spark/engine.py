@@ -165,6 +165,10 @@ _DETERMINISTIC_MAX_VALUES = 1_000_000
 _MAX_PEARSON_PAIRS = 64
 _MAX_TEMPORAL_PAIRS = 64
 _MIN_TEMPORAL_ORDERING = 0.99
+# Temporal pairs reproduce whole (start, end) combinations, so every lag interval needs
+# this multiple of k ordered rows and a pair needs this many interior knots to publish.
+_TEMPORAL_K_FACTOR = 2
+_MIN_TEMPORAL_KNOTS = 2
 _MAX_PEARSON_CORRELATION = 0.999
 
 # Keep wide-table aggregate plans small enough for Spark to optimize and codegen
@@ -467,7 +471,12 @@ def _profile_table(
 
 
 def _temporal_pairs(df: DataFrame, privacy: PrivacyPolicy) -> list[TemporalPair]:
-    """Returns bounded ordered temporal pairs with k-safe interior lag quantiles."""
+    """Returns bounded ordered temporal pairs whose interior lag quantiles cut intervals of at least 2k ordered rows.
+
+    The profiler has no quasi-identifier signal for generic date pairs, so the doubled k applies to every pair.
+    Pairs left with fewer than two interior quantiles are not published.
+    """
+    lag_privacy = privacy.model_copy(update={"min_value_count": _TEMPORAL_K_FACTOR * privacy.min_value_count})
     temporal = [
         (index, field.name, df[field.name])
         for index, field in enumerate(df.schema.fields)
@@ -512,11 +521,11 @@ def _temporal_pairs(df: DataFrame, privacy: PrivacyPolicy) -> list[TemporalPair]
         supported = _supported_quantiles(
             {f"tp{index}_quantiles": raw, f"tp{index}_non_null": ordered_count},
             f"tp{index}",
-            privacy,
+            lag_privacy,
             _QUANTILE_GRID,
         )
         quantiles = [Quantile(q=q, value=int(value)) for q, value in supported or [] if q not in (0.0, 1.0)]
-        if quantiles:
+        if len(quantiles) >= _MIN_TEMPORAL_KNOTS:
             result.append(
                 TemporalPair(
                     columns=(left_name, right_name),

@@ -36,12 +36,12 @@ def test_detects_ordered_temporal_pair_and_suppresses_raw_values(spark: SparkSes
     load_profile(encoded, strict=True)
 
 
-def test_does_not_publish_unordered_or_under_k_temporal_pairs(spark: SparkSession) -> None:
+def test_does_not_publish_unordered_or_under_2k_temporal_pairs(spark: SparkSession) -> None:
     unordered = spark.range(200).selectExpr(
         "DATE_ADD(DATE '2025-01-01', CAST(id AS INT)) AS a",
         "DATE_ADD(DATE '2025-01-01', CAST(199 - id AS INT)) AS b",
     )
-    too_small = spark.range(59).selectExpr(
+    too_small = spark.range(119).selectExpr(
         "DATE_ADD(DATE '2025-01-01', CAST(id AS INT)) AS a",
         "DATE_ADD(DATE '2025-01-02', CAST(id AS INT)) AS b",
     )
@@ -57,7 +57,7 @@ def test_does_not_publish_unordered_or_under_k_temporal_pairs(spark: SparkSessio
 
 
 def test_flag_off_is_byte_identical(spark: SparkSession) -> None:
-    frame = spark.range(100).selectExpr(
+    frame = spark.range(200).selectExpr(
         "TIMESTAMP_MICROS(1700000000000000 + id * 1000000) AS a",
         "TIMESTAMP_MICROS(1700000000000000 + id * 1000000 + (id % 5) * 1000000) AS b",
     )
@@ -88,13 +88,13 @@ def test_timestamp_pairs_with_nulls_and_three_column_chain(spark: SparkSession) 
 
 
 def test_strict_validation_rejects_non_k_safe_lag_quantiles(spark: SparkSession) -> None:
-    frame = spark.range(100).selectExpr(
+    frame = spark.range(200).selectExpr(
         "DATE_ADD(DATE '2025-01-01', CAST(id AS INT)) AS a",
         "DATE_ADD(DATE '2025-01-02', CAST(id AS INT)) AS b",
     )
     profile = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])
     data = profile.model_dump(mode="json")
-    data["tables"][0]["temporal_pairs"][0]["ordering_fraction"] = 0.5
+    data["tables"][0]["temporal_pairs"][0]["ordering_fraction"] = 0.25
     data["tables"][0]["temporal_pairs"][0]["lag_quantiles"] = [
         {"q": 0.15, "value": 86_400_000_000},
         {"q": 0.85, "value": 86_400_000_000},
@@ -102,3 +102,23 @@ def test_strict_validation_rejects_non_k_safe_lag_quantiles(spark: SparkSession)
 
     with pytest.raises(ValidationError, match="temporal lag quantile intervals cover fewer than 10 rows"):
         load_profile(data, strict=True)
+
+
+def _lag_positions(spark: SparkSession, rows: int) -> list[float] | None:
+    frame = spark.range(rows).selectExpr(
+        "TIMESTAMP_MICROS(1700000000000000 + id * 1000000) AS a",
+        "TIMESTAMP_MICROS(1700000000000000 + id * 1000000 + id * 1000) AS b",
+    )
+    profile = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])
+    load_profile(dump_profile(profile), strict=True)
+    pairs = profile.tables[0].temporal_pairs
+    return [quantile.q for quantile in pairs[0].lag_quantiles] if pairs else None
+
+
+def test_lag_intervals_between_k_and_2k_rows_are_thinned_or_dropped(spark: SparkSession) -> None:
+    assert _lag_positions(spark, 200) == [0.1, 0.25, 0.5, 0.75, 0.9]
+    assert _lag_positions(spark, 100) is None
+
+
+def test_2k_safe_lag_quantiles_keep_the_full_interior_grid(spark: SparkSession) -> None:
+    assert _lag_positions(spark, 2000) == [0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]
