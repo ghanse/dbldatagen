@@ -602,29 +602,37 @@ def _pooled_attack_results(
     fidelity_records: Sequence[dict[str, Any]],
 ) -> tuple[dict[str, Any], list[str]]:
     """Returns pooled candidate attack estimates and labels that fail the pooled/control/backstop rules."""
-    grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
     for record in fidelity_records:
         if not record.get("ok"):
             continue
         for name, result in (record.get("privacy_attacks") or {}).items():
             if result.get("measured"):
-                grouped[(str(record.get("role")), str(record.get("dataset")), name)].append(result)
+                grouped[(str(record.get("role")), str(record.get("dataset")), name)][int(record["seed"])] = result
 
     output: dict[str, Any] = {}
     failed: list[str] = []
-    for (role, dataset, name), results in sorted(grouped.items()):
+    for (role, dataset, name), by_seed in sorted(grouped.items()):
         if role != "candidate":
             continue
+        results = list(by_seed.values())
         values = [float(result["value"]) for result in results]
         point = _seed_pool(values)
-        control_results = grouped.get(("baseline", dataset, name), [])
-        control = _seed_pool([float(result["value"]) for result in control_results]) if control_results else None
+        control_by_seed = grouped.get(("baseline", dataset, name), {})
+        shared_seeds = sorted(by_seed.keys() & control_by_seed.keys())
+        full_control_coverage = len(shared_seeds) == len(by_seed)
         membership = name.endswith(".attack.membership_auc")
-        backstop = (
-            False
+        backstop_seeds = (
+            []
             if membership
-            else any(float(result["value"]) > 0.2 and float(result.get("ci_low") or 0) > 0 for result in results)
+            else [
+                seed
+                for seed, result in by_seed.items()
+                if float(result["value"]) > 0.2 and float(result.get("ci_low") or 0) > 0
+            ]
         )
+        backstop = bool(backstop_seeds)
+        field = "value"
         if membership:
             excess_values = [float(result["excess"]) for result in results if result.get("excess") is not None]
             reference_values = [
@@ -636,12 +644,7 @@ def _pooled_attack_results(
             absolute_fails = at_chance and point.low > 0.55
             excess_fails = excess is not None and excess.low > 0.05
             signal = excess if excess_fails and excess is not None else point
-            control_signal = None
-            if control_results:
-                field = "excess" if excess_fails else "value"
-                control_values = [float(result[field]) for result in control_results if result.get(field) is not None]
-                if len(control_values) == len(control_results):
-                    control_signal = _seed_pool(control_values)
+            field = "excess" if excess_fails else "value"
             threshold_fails = absolute_fails or excess_fails
             detail = {
                 **point.to_dict(),
@@ -653,16 +656,30 @@ def _pooled_attack_results(
             }
         else:
             signal = point
-            control_signal = control
             threshold_fails = point.point > 0.05 and point.low > 0
             detail = {**point.to_dict(), "threshold_fails": threshold_fails}
-        exceeds_control = control_signal is None or signal.point > control_signal.point
-        group_failed = (backstop or threshold_fails) and exceeds_control
+        comparable = all(
+            by_seed[seed].get(field) is not None and control_by_seed[seed].get(field) is not None
+            for seed in shared_seeds
+        )
+        shared_candidate = [float(by_seed[seed][field]) for seed in shared_seeds] if comparable else []
+        shared_control = [float(control_by_seed[seed][field]) for seed in shared_seeds] if comparable else []
+        control_signal = _seed_pool(shared_control) if shared_control and comparable else None
+        candidate_signal = _seed_pool(shared_candidate) if shared_candidate and comparable else signal
+        exceeds_control = control_signal is None or candidate_signal.point > control_signal.point
+        threshold_failed = threshold_fails and (not full_control_coverage or exceeds_control)
+        backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= set(shared_seeds)
+        backstop_failed = backstop and (not backstop_covered or exceeds_control)
+        group_failed = threshold_failed or backstop_failed
         label = f"{dataset}/{name}"
         output[label] = {
             **detail,
             "control": control_signal.to_dict() if control_signal else None,
             "control_comparison": "candidate pooled point > baseline pooled point (strict)",
+            "control_measured_seeds": shared_seeds,
+            "control_covers_candidate": full_control_coverage,
+            "backstop_seeds": sorted(backstop_seeds),
+            "backstop_covered": backstop_covered,
             "exceeds_control": exceeds_control,
             "backstop": backstop,
             "failed": group_failed,

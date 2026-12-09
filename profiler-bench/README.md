@@ -361,8 +361,11 @@ deterministic 95% percentile bootstrap over seeds. This CI is approximate becaus
 A risk attack fails only when its pooled risk is above 0.05 and the pooled CI low is above zero. Any seed above
 0.20 with its own CI low above zero is a hard failure. Membership applies its existing absolute 0.55 and stand-in
 excess 0.05 rules to the pooled AUCs. When the baseline measured the same dataset/table/attack, a threshold failure
-blocks only when the candidate pooled point is **strictly greater than** the corresponding baseline pooled point;
-equality does not fail. Without a measured baseline, the pooled threshold and backstop apply alone.
+blocks only when the candidate pooled point is **strictly greater than** the corresponding baseline pooled point.
+That waiver requires the baseline to measure every candidate-measured seed, and compares both builds over those
+same seeds. A backstop may be waived with partial baseline coverage only when the baseline measured every triggering
+seed; its comparison uses the measured seed intersection. Equality does not fail. Without this aligned baseline
+coverage, the absolute pooled threshold or backstop applies alone.
 
 The synthetic privacy guard pools per-seed quasi-identifier `match_rate_excess` and
 `partial_copy_rate_excess` checks the same way: the pooled point must exceed its threshold and its CI low must be
