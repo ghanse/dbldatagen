@@ -36,6 +36,7 @@ from dbldatagen_profiler.model import (
     LogicalType,
     NumericStats,
     NumericValueFrequency,
+    PairCell,
     Pattern,
     PrivacyPolicy,
     Profile,
@@ -922,7 +923,17 @@ def _suppress_key_literals(
                     patterns_kept = column.string.patterns if column.string.top_values is None else None
                     updates["string"] = column.string.model_copy(update={"top_values": None, "patterns": patterns_kept})
             columns.append(column.model_copy(update=updates) if updates else column)
-        result.append(table.model_copy(update={"columns": columns}))
+        by_column = {column.name: column for column in columns}
+        dependencies = [
+            (
+                dependency.model_copy(update={"pair_cells": None, "pair_residual_count": None})
+                if dependency.pair_cells is not None
+                and any((by_column[name].string or StringStats()).top_values is None for name in dependency.columns)
+                else dependency
+            )
+            for dependency in table.dependencies or []
+        ]
+        result.append(table.model_copy(update={"columns": columns, "dependencies": dependencies or None}))
     return result
 
 
@@ -1257,10 +1268,69 @@ def _cramers_dependencies(
         if used.isdisjoint(pairs[index]):
             used.update(pairs[index])
             chosen.append((index, value))
-    return [
-        Dependency(columns=pairs[index], method=DependenceMethod.CRAMERS_V, value=value)
-        for index, value in sorted(chosen)
+    dependencies = []
+    for index, value in sorted(chosen):
+        left, right = (by_name[name] for name in pairs[index])
+        pair_cells = _safe_pair_cells(counts[index], left, right, row_count, k)
+        dependencies.append(
+            Dependency(
+                columns=pairs[index],
+                method=DependenceMethod.CRAMERS_V,
+                value=value,
+                pair_cells=pair_cells[0] if pair_cells is not None else None,
+                pair_residual_count=pair_cells[1] if pair_cells is not None else None,
+            )
+        )
+    return dependencies
+
+
+def _safe_pair_cells(
+    counts: Mapping[tuple[str | None, str | None], int],
+    left: ColumnProfile,
+    right: ColumnProfile,
+    row_count: int,
+    k: int,
+) -> tuple[list[PairCell], int] | None:
+    """Returns joint cells only when the complete publication passes the frozen privacy guard."""
+
+    def published(column: ColumnProfile) -> list[str]:
+        return [item.value for item in (column.string or StringStats()).top_values or []]
+
+    left_values, right_values = published(left), published(right)
+    if not left_values or not right_values:
+        return None
+
+    left_axis: list[str | None] = [*left_values]
+    right_axis: list[str | None] = [*right_values]
+    if any(value is None for value, _ in counts):
+        left_axis.append(None)
+    if any(value is None for _, value in counts):
+        right_axis.append(None)
+    if any(0 < counts.get((left_value, right_value), 0) < k for left_value in left_axis for right_value in right_axis):
+        return None
+
+    cells = [
+        PairCell(left_value=left_value, right_value=right_value, count=count)
+        for left_value in left_values
+        for right_value in right_values
+        if (count := counts.get((left_value, right_value), 0)) >= k
     ]
+    if not cells:
+        return None
+
+    residual = row_count - sum(cell.count for cell in cells)
+    if residual < 0 or 0 < residual < k:
+        return None
+    for side in (0, 1):
+        published_values = {cell.left_value if side == 0 else cell.right_value for cell in cells}
+        for value in published_values:
+            marginal = sum(count for pair, count in counts.items() if pair[side] == value)
+            cell_total = sum(
+                cell.count for cell in cells if (cell.left_value if side == 0 else cell.right_value) == value
+            )
+            if 0 < marginal - cell_total < k:
+                return None
+    return cells, residual
 
 
 def _cramers_sub_k_mass(
