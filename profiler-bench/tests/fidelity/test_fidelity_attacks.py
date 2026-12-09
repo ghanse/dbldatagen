@@ -274,6 +274,91 @@ def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> 
     assert gates[1].detail["coverage"]["inference"]["measured_share"] == pytest.approx(1 / 3)
 
 
+def _risk_records(
+    values: list[float], *, role: str = "candidate", measured: bool | set[int] = True
+) -> list[dict[str, object]]:
+    def is_measured(seed: int) -> bool:
+        return measured if isinstance(measured, bool) else seed in measured
+
+    return [
+        {
+            "kind": "fidelity",
+            "role": role,
+            "dataset": "retail",
+            "tier": "xs",
+            "seed": seed,
+            "ok": True,
+            "privacy_passed": True,
+            "privacy_attacks_unmeasured_count": 0 if is_measured(seed) else 1,
+            "privacy_attacks": {
+                "orders.attack.inference[amount]": {
+                    "measured": is_measured(seed),
+                    "passed": is_measured(seed) and value <= 0.05,
+                    "value": value,
+                    "ci_low": value - 0.01 if is_measured(seed) else None,
+                    "ci_high": value + 0.01 if is_measured(seed) else None,
+                }
+            },
+        }
+        for seed, value in enumerate(values)
+    ]
+
+
+def _pooled_gate(records: list[dict[str, object]]):  # noqa: ANN202
+    keys = {
+        f"fidelity/candidate/retail/xs/seed-{record['seed']}" for record in records if record["role"] == "candidate"
+    }
+    return _privacy_attacks_gate(records, {"fidelity": keys, "speed": set()}, {"version": "3.3.0"})
+
+
+def test_one_chance_seed_failure_passes_the_pooled_attack_gate() -> None:
+    gate = _pooled_gate(_risk_records([0.08, 0.0, 0.0, 0.0, 0.0]))
+    assert gate.status == "pass"
+    assert gate.detail["pooled"]["retail/orders.attack.inference[amount]"]["point"] == pytest.approx(0.016)
+
+
+def test_consistent_risk_fails_the_pooled_attack_gate() -> None:
+    gate = _pooled_gate(_risk_records([0.08] * 5))
+    assert gate.status == "fail"
+
+
+def test_one_large_risk_seed_trips_the_hard_backstop() -> None:
+    gate = _pooled_gate(_risk_records([0.3, 0.0, 0.0, 0.0, 0.0]))
+    pooled = gate.detail["pooled"]["retail/orders.attack.inference[amount]"]
+    assert gate.status == "fail"
+    assert pooled["backstop"] is True
+
+
+def test_measured_control_requires_candidate_to_be_strictly_worse() -> None:
+    worse = _pooled_gate(_risk_records([0.09] * 5) + _risk_records([0.08] * 5, role="baseline"))
+    equal = _pooled_gate(_risk_records([0.08] * 5) + _risk_records([0.08] * 5, role="baseline"))
+    assert worse.status == "fail"
+    assert equal.status == "pass"
+
+
+def test_partial_control_measurement_cannot_waive_a_pooled_failure() -> None:
+    records = _risk_records([0.08] * 5) + _risk_records([0.09] * 5, role="baseline", measured={0})
+    assert _pooled_gate(records).status == "fail"
+
+
+def test_same_seed_equal_backstop_is_waived_by_control() -> None:
+    values = [0.0, 0.0, 0.0, 0.0, 0.269]
+    records = _risk_records(values) + _risk_records(values, role="baseline")
+    assert _pooled_gate(records).status == "pass"
+
+
+def test_backstop_unmeasured_in_control_cannot_be_waived() -> None:
+    values = [0.0, 0.0, 0.0, 0.0, 0.269]
+    records = _risk_records(values) + _risk_records(values, role="baseline", measured={0, 1, 2, 3})
+    assert _pooled_gate(records).status == "fail"
+
+
+def test_unmeasured_attack_stays_inconclusive_under_pooling() -> None:
+    gate = _pooled_gate(_risk_records([0.0] * 5, measured=False))
+    assert gate.status == "inconclusive"
+    assert gate.informational is True
+
+
 def test_attacks_are_deterministic_by_seed() -> None:
     synth = _people(2)
     first, again, other = _checks(synth, seed=7), _checks(synth, seed=7), _checks(synth, seed=8)

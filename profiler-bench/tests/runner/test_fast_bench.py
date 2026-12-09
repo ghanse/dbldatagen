@@ -27,7 +27,7 @@ DATASETS = ["numeric", "retail"]
 
 def test_default_policy_is_3_1_0_with_discriminator_and_screen_defaults() -> None:
     policy = load_policy(DEFAULT_POLICY)
-    assert policy["version"] == "3.2.0"
+    assert policy["version"] == "3.3.0"
     assert policy["accuracy_metric"] == "discriminator"
     assert policy["discriminator"]["min_target_improvement"] == 0.02
     assert "spark" not in policy
