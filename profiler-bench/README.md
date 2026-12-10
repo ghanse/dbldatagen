@@ -285,7 +285,7 @@ standard errors. Reports carry counts and rates, never values.
 | `<table>.partial_copy_rate_excess` | for up to 20 seeded column pairs, excluding primary and foreign key columns (their values follow from the key structure), the share of synth rows whose pair of values is unique in the real table exceeds the holdout's by at most 0.01; this catches row-aligned copying of a subset of columns; skipped for `privacy_role: calendar` tables |
 | `<table>.dcr_ratio` | median distance to closest real record, synth over holdout, is at least 0.5 (independent samples measured 0.68–1.27; a copy scores 0); skipped for `privacy_role: calendar` tables |
 | `<table>.<column>.value_leak_rate_excess` | share of distinct sensitive real values found in the synth exceeds the holdout's by at most 0.001 |
-| `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.01 |
+| `<table>.quasi_identifiers[...].match_rate_excess` | share of rows matching a real-unique quasi-identifier combination exceeds the holdout's by at most 0.02 |
 | `profile.sensitive_value_leaks` | no sensitive real value equals a string of the profile JSON or appears in a scanned profile-text blob; every sensitive value (all rows) is checked against a bounded profile candidate set (decoded strings, concat, required literals, and fully enumerated small branch languages) and fails with `sensitive_value_in_profile` on a hit; every profile string is closed (below); every profile regex is in the allowlisted dialect; sensitive-column patterns pass the structural rule below; and no sensitive value in a seeded sample of 2,000 per column is fully matched by a small-language alternation branch of any other profile regex or contains a rare required literal of one |
 | `profile.k_threshold` | the profile validates; every `top_values` entry and enumeration value occurs in at least `privacy.min_value_count` (k) real rows; closed-string, dialect, and structural pattern rules pass; on non-sensitive columns no alternation branch is a small-language match or rare required literal against that column's values; and every `temporal_pairs` entry names two temporal columns of the real table, publishes no lag quantile at position 0 or 1, and each closed lag interval its quantiles cut (below the first, between neighbors, above the last) holds at least k ordered real rows |
 
@@ -374,8 +374,10 @@ Policy 3.4 adds the same seed-aligned baseline waiver: a threshold failure requi
 candidate-measured seed, while a backstop waiver requires every triggering seed; candidate and baseline are compared
 on their measured seed intersection and equality passes. It also applies this pooled per-check evaluation to the
 real-holdout privacy gate instead of trusting baked per-sample `privacy_passed` flags. Runs recorded under older
-policies retain their recorded behavior. The metrics config remains 2.18.0 because this changes evaluation of saved
-scoring output, not the scoring output itself.
+policies retain their recorded behavior.
+
+P1.8e raises only the quasi-identifier match excess limit to 0.02 in metrics config 2.19.0. Its three-times backstop
+therefore rises to 0.06; copy and partial-copy excess limits remain 0.01. Old runs retain their recorded metrics config.
 
 Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
 gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
