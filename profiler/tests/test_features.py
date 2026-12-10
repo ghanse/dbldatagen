@@ -13,12 +13,17 @@ def test_normalize_accepts_known_groups_and_dedupes() -> None:
     assert normalize_features(["numeric_fidelity", "numeric_fidelity", "string_fidelity"]) == frozenset(
         {"numeric_fidelity", "string_fidelity"}
     )
+    assert (
+        frozenset({"string_fidelity", "categorical_structure", "numeric_fidelity", "identifier_statistics"})
+        == FEATURE_GROUPS
+    )
     assert normalize_features(FEATURE_GROUPS) == FEATURE_GROUPS
 
 
-def test_normalize_rejects_unknown_names() -> None:
+@pytest.mark.parametrize("unknown", ["nope", "temporal_structure"])
+def test_normalize_rejects_unknown_names(unknown: str) -> None:
     with pytest.raises(ValueError, match="unknown feature group"):
-        normalize_features(["numeric_fidelity", "nope"])
+        normalize_features(["numeric_fidelity", unknown])
 
 
 def test_parse_features_from_comma_separated_text() -> None:

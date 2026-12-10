@@ -85,10 +85,11 @@ def test_profile_feature_flag_accepts_known_and_rejects_unknown(
     )
     assert load_profile(json.loads(output.read_text(encoding="utf-8")), strict=True).tables[0].row_count == 10
     bad = tmp_path / "bad.json"
-    result = main(["profile", "--table", f"items={source}", "--feature", "not_a_group", "-o", str(bad)])
-    assert result == 1
-    assert "unknown feature group" in capsys.readouterr().err
-    assert not bad.exists()
+    for unknown in ("not_a_group", "temporal_structure"):
+        result = main(["profile", "--table", f"items={source}", "--feature", unknown, "-o", str(bad)])
+        assert result == 1
+        assert "unknown feature group" in capsys.readouterr().err
+        assert not bad.exists()
 
 
 def test_profile_reports_spark_read_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -61,6 +61,10 @@ names fail loudly. Allowed groups:
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
+Ordered temporal pairs (`temporal_pairs`, rsi-0026) became default on 2026-12-10 after the accepted
+benchmark `group-temporal-structure-s-c0eeb13`. The `temporal_structure` flag was deleted; passing
+`--feature temporal_structure` or `features={"temporal_structure"}` now raises an unknown-feature error.
+
 With a group off, profile output is byte-identical to a build without that group's code. Use
 `dbldatagen_profiler.features.enabled(features, "numeric_fidelity")` (and the other names) to gate proposal code.
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
