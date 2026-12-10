@@ -696,9 +696,7 @@ def _real_holdout_privacy(fidelity_records: Sequence[dict[str, Any]]) -> dict[st
                 elif status == "unmeasured":
                     dataset_unmeasured.append(key)
                 continue
-            if _privacy_status(record) == "unmeasured" or any(
-                ".attack" not in name for name in record.get("privacy_unmeasured") or []
-            ):
+            if _privacy_status(record) == "unmeasured":
                 dataset_unmeasured.append(key)
             for check in checks:
                 name = str(check.get("name", ""))

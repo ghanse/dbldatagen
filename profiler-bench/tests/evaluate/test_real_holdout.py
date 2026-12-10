@@ -343,3 +343,29 @@ def test_real_holdout_pools_attacks_and_keeps_backstop(values: list[float], expe
         }
     gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
     assert gate["status"] == expected
+
+
+@pytest.mark.parametrize("privacy_status, expected", [("pass", "pass"), ("unmeasured", "inconclusive")])
+def test_populated_checks_preserve_sample_privacy_status(privacy_status: str, expected: str) -> None:
+    speed, fidelity = _records(real_candidate=0.805)
+    _set_real_partial_copy(fidelity, [0.0] * len(SEEDS), [0.0] * len(SEEDS))
+    _set_candidate_privacy(fidelity, [privacy_status] * len(SEEDS))
+    for record in fidelity:
+        if record["dataset"] in REAL and record["role"] == "candidate":
+            record["privacy_unmeasured"] = ["trips.dcr_ratio"]
+            record["detail"]["privacy"]["checks"].append(
+                {
+                    "name": "trips.dcr_ratio",
+                    "value": 0.0,
+                    "threshold": 0.5,
+                    "passed": False,
+                    "measured": False,
+                    "detail": {"underpowered": 1.0},
+                }
+            )
+    gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
+    assert gate["status"] == expected
+    detail = gate["detail"]["datasets"]["nyctaxi_trips"]
+    assert detail["candidate_privacy_status"] == privacy_status
+    assert detail["candidate_privacy_unmeasured"] == ["trips.dcr_ratio"]
+    assert bool(gate["detail"]["privacy_unmeasured"]) == (privacy_status == "unmeasured")
