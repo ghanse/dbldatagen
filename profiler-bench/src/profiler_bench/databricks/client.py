@@ -246,10 +246,21 @@ def _arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _require_contiguous_seeds(seeds: str) -> None:
+    """Reject seed lists that are not exactly 0..n-1 (evaluate keys by count)."""
+    values = [int(seed) for seed in seeds.split(",") if seed != ""]
+    if values != list(range(len(values))):
+        raise ValueError(
+            f"seeds must be contiguous 0..n-1 (got {seeds!r}); evaluate expects seed ids range(fidelity_seeds)"
+        )
+
+
 def main() -> int:
     args = _arguments()
     if args.fast_only and args.job != "tests":
         raise ValueError("--fast-only is valid only for the tests job")
+    if args.job == "benchmark":
+        _require_contiguous_seeds(args.seeds)
     lane = select_lane(args.lane)
     print(f"lane={lane}", flush=True)
     args.experiment_id = args.experiment_id or f"smoke-{time.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"

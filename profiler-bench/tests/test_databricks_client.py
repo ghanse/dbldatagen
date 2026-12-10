@@ -55,6 +55,15 @@ def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None
     assert args.candidate_features == "string_fidelity,numeric_fidelity"
 
 
+def test_main_rejects_non_contiguous_seeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["profiler-bench-databricks", "benchmark", "--seeds", "5,6"],
+    )
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        client.main()
+
+
 def test_start_quotes_comma_separated_parameter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     captured: list[str] = []
 

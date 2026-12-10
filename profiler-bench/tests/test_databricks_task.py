@@ -487,6 +487,16 @@ def test_verify_task_wheels_rejects_module_outside_task_site(monkeypatch: pytest
         task._verify_task_wheels("profiler.whl", "harness.whl")
 
 
+def test_parse_contiguous_seeds_rejects_non_zero_based_ids() -> None:
+    assert task.parse_contiguous_seeds("0,1,2") == [0, 1, 2]
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.parse_contiguous_seeds("5,6")
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.parse_contiguous_seeds("0,2")
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.fidelity_cell_lists("synthetic", "temporal", "1,2")
+
+
 def test_fidelity_cell_lists_match_historical_five_seed_grid() -> None:
     light, heavy = task.fidelity_cell_lists("all", "", "0,1,2,3,4")
 

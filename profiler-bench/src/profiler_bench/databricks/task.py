@@ -378,11 +378,21 @@ def _fidelity_dataset_order(suite: str) -> list[str]:
     return [*sorted(DATASETS), *sorted(REAL_DATASETS)]
 
 
+def parse_contiguous_seeds(seeds: str) -> list[int]:
+    """Parse seeds and require exactly 0..n-1 so count-based completeness matches cell ids."""
+    values = [int(seed) for seed in seeds.split(",") if seed != ""]
+    if values != list(range(len(values))):
+        raise ValueError(
+            f"seeds must be contiguous 0..n-1 (got {seeds!r}); evaluate expects seed ids range(fidelity_seeds)"
+        )
+    return values
+
+
 def fidelity_cell_lists(suite: str, datasets: str, seeds: str) -> tuple[list[str], list[str]]:
     """Build normal and heavy role|dataset|seed cells for the selected suite/seeds."""
     selected = set(_datasets(suite, datasets))
     ordered = [name for name in _fidelity_dataset_order(suite) if name in selected]
-    seed_values = [int(seed) for seed in seeds.split(",") if seed != ""]
+    seed_values = parse_contiguous_seeds(seeds)
 
     def cells(names: list[str]) -> list[str]:
         return [f"{role}|{dataset}|{seed}" for dataset in names for role in FIDELITY_ROLES for seed in seed_values]
