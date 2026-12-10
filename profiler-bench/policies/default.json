@@ -1,5 +1,5 @@
 {
-  "version": "3.3.0",
+  "version": "3.4.0",
   "bootstrap": {
     "samples": 2000,
     "seed": 0,
@@ -57,7 +57,7 @@
   },
   "privacy": {
     "hard_guard": true,
-    "note": "Privacy cannot be disabled. Under policy 3.3, simulated attacks are pooled by dataset/table/attack across seeds with an approximate 95% seed-bootstrap CI because seeds share one real split. A pooled risk fails above 0.05 with CI low above 0, subject to a single-seed backstop above 0.2 with CI low above 0 and a strict candidate pooled point > measured baseline pooled point comparison. Membership pools AUC and stand-in excess under its existing 0.55/0.05 rules. QI match-rate and partial-copy excesses are pooled similarly, with a single-seed backstop at 3x their threshold. Unmeasured attacks never pass, retain measured-share reporting, and yield the informational reason privacy_attacks_unmeasured. Older runs use their recorded policy."
+    "note": "Privacy cannot be disabled. Policy 3.3 pools simulated attacks by dataset/table/attack across seeds with an approximate 95% seed-bootstrap CI because seeds share one real split. Policy 3.4 also gives pooled QI match-rate and partial-copy excess guards the attack gate's seed-aligned baseline waiver and evaluates real-holdout privacy from pooled per-check details rather than baked per-seed flags. A measured baseline waives a pooled threshold failure only with complete candidate-seed coverage and a candidate pooled point no greater than baseline; a backstop waiver requires every triggering seed in the baseline. Unmeasured attacks never pass. Older runs use their recorded policy."
   },
   "not_measured": [
     "Spark executor / JVM heap and RSS (driver process RSS only)",

@@ -212,7 +212,7 @@ def real_sample_keys(run: dict[str, Any]) -> set[str]:
     }
 
 
-def _real_holdout(
+def _real_holdout(  # noqa: PLR0912, PLR0915
     speed_records: Sequence[dict[str, Any]],
     fidelity_records: Sequence[dict[str, Any]],
     policy: dict[str, Any],
@@ -228,7 +228,7 @@ def _real_holdout(
     that were underpowered (a 5% verbatim copy could not fail them; also unmeasured), the copy checks of key-only
     tables that used the shuffled control, and the holdout's overlap with the profiled part per table.
 
-    Fails (rejects the candidate) when a candidate sample fails privacy. Otherwise it is inconclusive when a
+    Fails when privacy fails (pooled per-check rules from policy 3.4, per-sample flags earlier). Inconclusive when a
     candidate sample's privacy is unmeasured (`real_holdout_privacy_unmeasured`), when a dataset's regression CI
     upper bound exceeds `accuracy.max_dataset_regression` (`real_holdout_regression`), or when samples are failed or
     missing (`real_holdout_incomplete`).
@@ -248,8 +248,13 @@ def _real_holdout(
     candidate_privacy = {
         key: _privacy_status(record) for key, record in ok.items() if key.startswith("fidelity/candidate/")
     }
-    privacy_failed = sorted(key for key, status in candidate_privacy.items() if status == "fail")
-    privacy_unmeasured = sorted(key for key, status in candidate_privacy.items() if status == "unmeasured")
+    pooled_real_privacy = _real_holdout_privacy(fidelity_records) if _guard_control_policy(policy) else None
+    if pooled_real_privacy is None:
+        privacy_failed = sorted(key for key, status in candidate_privacy.items() if status == "fail")
+        privacy_unmeasured = sorted(key for key, status in candidate_privacy.items() if status == "unmeasured")
+    else:
+        privacy_failed = pooled_real_privacy["failed"]
+        privacy_unmeasured = pooled_real_privacy["unmeasured"]
     paired = _paired_relative(fidelity_records)
     datasets: dict[str, Any] = {}
     regressed = []
@@ -269,8 +274,12 @@ def _real_holdout(
             for role, values in relative.items()
             if values
         }
-        statuses = {s for key, s in candidate_privacy.items() if f"/candidate/{dataset}/" in key}
-        status_of = "fail" if "fail" in statuses else "unmeasured" if "unmeasured" in statuses else "pass"
+        if pooled_real_privacy is None:
+            statuses = {s for key, s in candidate_privacy.items() if f"/candidate/{dataset}/" in key}
+            status_of = "fail" if "fail" in statuses else "unmeasured" if "unmeasured" in statuses else "pass"
+        else:
+            status_of = pooled_real_privacy["datasets"].get(dataset, {}).get("status", "pass")
+            detail["privacy_pooled"] = pooled_real_privacy["datasets"].get(dataset, {}).get("pooled", {})
         detail["candidate_privacy_status"] = status_of
         detail["candidate_privacy_passed"] = status_of == "pass"
         candidate = [
@@ -405,7 +414,7 @@ def _sample_completeness(
     )
 
 
-def _privacy_guard(  # noqa: PLR0912
+def _privacy_guard(
     fidelity_records: Sequence[dict[str, Any]], expected: dict[str, set[str]], policy: dict[str, Any] | None = None
 ) -> GateResult:
     """Hard privacy guard: every expected candidate fidelity cell must explicitly pass."""
@@ -430,7 +439,6 @@ def _privacy_guard(  # noqa: PLR0912
         return GateResult(name="privacy", passed=True, status="pass", reason="privacy_passed")
 
     failures: list[str] = []
-    poolable: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for key in sorted(expected["fidelity"]):
         if "/candidate/" not in key:
             continue
@@ -448,24 +456,13 @@ def _privacy_guard(  # noqa: PLR0912
             name = str(check.get("name", ""))
             if ".attack" in name or not check.get("measured", True):
                 continue
-            if name.endswith((".partial_copy_rate_excess", ".match_rate_excess")):
-                poolable[(str(record.get("dataset")), name)].append(check)
-            elif not check.get("passed"):
+            if not _poolable_guard_check(name) and not check.get("passed"):
                 hard_failed = True
         if hard_failed:
             failures.append(key)
 
-    pooled: dict[str, Any] = {}
-    for (dataset, name), checks in sorted(poolable.items()):
-        values = [float(check["value"]) for check in checks]
-        threshold = float(checks[0]["threshold"])
-        ci = _seed_pool(values)
-        backstop = any(value > 3 * threshold for value in values)
-        failed = backstop or (ci.point > threshold and ci.low > 0)
-        label = f"{dataset}/{name}"
-        pooled[label] = {**ci.to_dict(), "threshold": threshold, "backstop": backstop, "failed": failed}
-        if failed:
-            failures.append(label)
+    pooled, pooled_failures = _pooled_guard_results(fidelity_records, control_waiver=_guard_control_policy(policy))
+    failures.extend(pooled_failures)
     if failures:
         return GateResult(
             name="privacy",
@@ -593,9 +590,134 @@ def _pooled_privacy_policy(policy: dict[str, Any] | None) -> bool:
         return False
 
 
+def _guard_control_policy(policy: dict[str, Any] | None) -> bool:
+    """Whether guard controls and real-holdout privacy use seed-pooled policy 3.4 rules."""
+    if policy is None:
+        return False
+    try:
+        return tuple(int(part) for part in str(policy.get("version", "0")).split(".")) >= (3, 4, 0)
+    except ValueError:
+        return False
+
+
 def _seed_pool(values: Sequence[float]) -> BootstrapCI:
     """Pools seed estimates by their mean and a deterministic 95% percentile bootstrap over seeds."""
     return paired_bootstrap_ci(values, n_bootstrap=2000, seed=0, confidence=0.95)
+
+
+def _poolable_guard_check(name: str) -> bool:
+    """Whether a privacy check is a seed-pooled excess guard."""
+    return name.endswith((".partial_copy_rate_excess", ".match_rate_excess"))
+
+
+def _pooled_guard_results(
+    fidelity_records: Sequence[dict[str, Any]], *, control_waiver: bool
+) -> tuple[dict[str, Any], list[str]]:
+    """Pools QI/partial-copy guards and applies an optional seed-aligned baseline waiver."""
+    grouped: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
+    for record in fidelity_records:
+        if not record.get("ok"):
+            continue
+        checks = ((record.get("detail") or {}).get("privacy") or {}).get("checks", [])
+        for check in checks:
+            name = str(check.get("name", ""))
+            if _poolable_guard_check(name) and check.get("measured", True):
+                grouped[(str(record.get("role")), str(record.get("dataset")), name)][int(record["seed"])] = check
+
+    output: dict[str, Any] = {}
+    failed: list[str] = []
+    for (role, dataset, name), by_seed in sorted(grouped.items()):
+        if role != "candidate":
+            continue
+        values = [float(check["value"]) for check in by_seed.values()]
+        threshold = float(next(iter(by_seed.values()))["threshold"])
+        point = _seed_pool(values)
+        threshold_fails = point.point > threshold and point.low > 0
+        backstop_seeds = sorted(seed for seed, check in by_seed.items() if float(check["value"]) > 3 * threshold)
+        backstop = bool(backstop_seeds)
+        control_by_seed = grouped.get(("baseline", dataset, name), {})
+        shared_seeds = sorted(by_seed.keys() & control_by_seed.keys())
+        full_control_coverage = len(shared_seeds) == len(by_seed)
+        shared_candidate = (
+            _seed_pool([float(by_seed[seed]["value"]) for seed in shared_seeds]) if shared_seeds else None
+        )
+        control = _seed_pool([float(control_by_seed[seed]["value"]) for seed in shared_seeds]) if shared_seeds else None
+        exceeds_control = control is None or shared_candidate is None or shared_candidate.point > control.point
+        backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= set(shared_seeds)
+        if control_waiver:
+            threshold_failed = threshold_fails and (not full_control_coverage or exceeds_control)
+            backstop_failed = backstop and (not backstop_covered or exceeds_control)
+        else:
+            threshold_failed, backstop_failed = threshold_fails, backstop
+        group_failed = threshold_failed or backstop_failed
+        label = f"{dataset}/{name}"
+        output[label] = {
+            **point.to_dict(),
+            "threshold": threshold,
+            "threshold_fails": threshold_fails,
+            "control": control.to_dict() if control else None,
+            "control_comparison": "candidate pooled point > baseline pooled point on measured seed intersection",
+            "control_measured_seeds": shared_seeds,
+            "control_covers_candidate": full_control_coverage,
+            "exceeds_control": exceeds_control,
+            "backstop": backstop,
+            "backstop_seeds": backstop_seeds,
+            "backstop_covered": backstop_covered,
+            "waived": (threshold_fails or backstop) and not group_failed,
+            "failed": group_failed,
+            "measured_seeds": len(by_seed),
+        }
+        if group_failed:
+            failed.append(label)
+    return output, failed
+
+
+def _real_holdout_privacy(fidelity_records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Evaluates real-holdout privacy from per-check details under the pooled 3.4 guard rules."""
+    datasets: dict[str, Any] = {}
+    failed: list[str] = []
+    unmeasured: list[str] = []
+    names = sorted({str(record.get("dataset")) for record in fidelity_records})
+    for dataset in names:
+        records = [record for record in fidelity_records if record.get("dataset") == dataset]
+        candidate = [record for record in records if record.get("role") == "candidate" and record.get("ok")]
+        pooled, pooled_failed = _pooled_guard_results(records, control_waiver=True)
+        attacks, attack_failed = _pooled_attack_results(records)
+        pooled.update(attacks)
+        hard_failed: list[str] = []
+        dataset_unmeasured: list[str] = []
+        for record in candidate:
+            checks = ((record.get("detail") or {}).get("privacy") or {}).get("checks")
+            key = _sample_key(record)
+            if checks is None:
+                status = _privacy_status(record)
+                if status == "fail":
+                    hard_failed.append(key)
+                elif status == "unmeasured":
+                    dataset_unmeasured.append(key)
+                continue
+            if _privacy_status(record) == "unmeasured":
+                dataset_unmeasured.append(key)
+            for check in checks:
+                name = str(check.get("name", ""))
+                if (
+                    ".attack" not in name
+                    and not _poolable_guard_check(name)
+                    and check.get("measured", True)
+                    and not check.get("passed")
+                ):
+                    hard_failed.append(f"{key}/{name}")
+        dataset_failed = [*hard_failed, *pooled_failed, *attack_failed]
+        status = "fail" if dataset_failed else "unmeasured" if dataset_unmeasured else "pass"
+        datasets[dataset] = {
+            "status": status,
+            "pooled": pooled,
+            "failed": dataset_failed,
+            "unmeasured": dataset_unmeasured,
+        }
+        failed.extend(dataset_failed)
+        unmeasured.extend(dataset_unmeasured)
+    return {"datasets": datasets, "failed": sorted(failed), "unmeasured": sorted(unmeasured)}
 
 
 def _pooled_attack_results(
