@@ -370,8 +370,12 @@ coverage, the absolute pooled threshold or backstop applies alone.
 The synthetic privacy guard pools per-seed quasi-identifier `match_rate_excess` and
 `partial_copy_rate_excess` checks the same way: the pooled point must exceed its threshold and its CI low must be
 above zero, while any seed above three times the threshold is a hard failure. Other privacy checks remain per-seed.
-Runs recorded under older policies retain their recorded per-seed gate behavior. The metrics config remains 2.18.0
-because this changes evaluation of saved scoring output, not the scoring output itself.
+Policy 3.4 adds the same seed-aligned baseline waiver: a threshold failure requires baseline measurements on every
+candidate-measured seed, while a backstop waiver requires every triggering seed; candidate and baseline are compared
+on their measured seed intersection and equality passes. It also applies this pooled per-check evaluation to the
+real-holdout privacy gate instead of trusting baked per-sample `privacy_passed` flags. Runs recorded under older
+policies retain their recorded behavior. The metrics config remains 2.18.0 because this changes evaluation of saved
+scoring output, not the scoring output itself.
 
 Attacker knowledge comes from the manifest. An attack is **unmeasured** (`GuardCheck.measured` false) when the table
 gives it nothing to work with: no quasi-identifier set (or one of a single column) for linkability, no sensitive
@@ -668,8 +672,9 @@ skipped with the reason in `run.json` `real_skipped`; the run continues. Scored 
 The evaluator treats the real suite as a **holdout**, not part of acceptance: real samples are excluded from
 completeness, privacy, accuracy mean, per-dataset, structure, and speed gates, and checked only by the `real_holdout`
 gate. It reports each real dataset's baseline and candidate relative reconstruction with bootstrap CIs, the paired
-regression CI, and the candidate's privacy status. A candidate sample that fails privacy on a real dataset
-**rejects** (`real_holdout_privacy_failed`). A candidate sample whose privacy is `unmeasured` makes the verdict
+regression CI, and the candidate's privacy status. Under policy 3.4, privacy uses per-check seed pooling,
+backstops, and seed-aligned baseline waivers for guards and attacks as described above; a remaining privacy failure
+**rejects** (`real_holdout_privacy_failed`). Earlier policies retain their per-sample privacy flags. A candidate sample whose privacy is `unmeasured` makes the verdict
 **inconclusive** (`real_holdout_privacy_unmeasured`), never accepted. So does a regression CI whose upper bound
 exceeds `accuracy.max_dataset_regression` (`real_holdout_regression`), and failed or missing real samples
 (`real_holdout_incomplete`). Under a discriminator policy each real dataset also reports both builds' discriminator

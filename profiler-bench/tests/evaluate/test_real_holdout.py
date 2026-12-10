@@ -148,6 +148,43 @@ def test_real_privacy_failure_rejects() -> None:
     assert verdict["verdict"] == "rejected"
 
 
+def _set_real_partial_copy(fidelity: list[dict[str, Any]], candidate: list[float], baseline: list[float]) -> None:
+    values = {"candidate": candidate, "baseline": baseline}
+    for record in fidelity:
+        if record["dataset"] not in REAL:
+            continue
+        value = values[record["role"]][record["seed"]]
+        record["privacy_passed"] = value <= 0.01
+        record["privacy_status"] = "pass" if value <= 0.01 else "fail"
+        record["detail"] = {
+            "privacy": {
+                "checks": [
+                    {
+                        "name": "trips.partial_copy_rate_excess",
+                        "value": value,
+                        "threshold": 0.01,
+                        "passed": value <= 0.01,
+                        "measured": True,
+                    }
+                ]
+            }
+        }
+
+
+def test_real_holdout_one_noisy_guard_seed_passes_pooling() -> None:
+    speed, fidelity = _records(real_candidate=0.805)
+    _set_real_partial_copy(fidelity, [0.02, 0.0, 0.0], [0.0, 0.0, 0.0])
+    gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
+    assert (gate["status"], gate["reason"]) == ("pass", "real_holdout_passed")
+
+
+def test_real_holdout_consistent_guard_failure_fails() -> None:
+    speed, fidelity = _records(real_candidate=0.805)
+    _set_real_partial_copy(fidelity, [0.02] * len(SEEDS), [0.0] * len(SEEDS))
+    gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
+    assert (gate["status"], gate["reason"]) == ("fail", "real_holdout_privacy_failed")
+
+
 def test_missing_real_samples_are_inconclusive_not_a_completeness_failure() -> None:
     speed, fidelity = _records()
     fidelity = [r for r in fidelity if not (r["dataset"] in REAL and r["role"] == "candidate" and r["seed"] == 0)]
@@ -282,3 +319,27 @@ def test_targeted_accept_is_bound_by_the_real_holdout(
         assert "accuracy_path" not in result
         assert reason in result["reasons"]
         assert _gate(result, "real_holdout")["reason"] == reason
+
+
+@pytest.mark.parametrize(
+    "values, expected", [([0.08, 0.0, 0.0], "pass"), ([0.08] * 3, "fail"), ([0.3, 0.0, 0.0], "fail")]
+)
+def test_real_holdout_pools_attacks_and_keeps_backstop(values: list[float], expected: str) -> None:
+    speed, fidelity = _records(real_candidate=0.805)
+    _set_real_partial_copy(fidelity, [0.0] * len(SEEDS), [0.0] * len(SEEDS))
+    for record in fidelity:
+        if record["dataset"] not in REAL or record["role"] != "candidate":
+            continue
+        value = values[record["seed"]]
+        record["privacy_passed"] = value <= 0.05
+        record["privacy_status"] = "pass" if value <= 0.05 else "fail"
+        record["privacy_attacks"] = {
+            "trips.attack.inference[amount]": {
+                "value": value,
+                "ci_low": value - 0.01,
+                "measured": True,
+                "passed": value <= 0.05,
+            }
+        }
+    gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
+    assert gate["status"] == expected

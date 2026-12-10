@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 from pyspark.sql import SparkSession
 
-from profiler_bench.evaluate.gates import _privacy_attacks_gate, _privacy_attacks_gates
+from profiler_bench.evaluate.gates import _privacy_attacks_gate, _privacy_attacks_gates, _privacy_guard
 from profiler_bench.evaluate.report import build_summary
 from profiler_bench.fidelity import attacks, score_privacy
 from profiler_bench.fidelity.config import load_config
@@ -357,6 +357,48 @@ def test_unmeasured_attack_stays_inconclusive_under_pooling() -> None:
     gate = _pooled_gate(_risk_records([0.0] * 5, measured=False))
     assert gate.status == "inconclusive"
     assert gate.informational is True
+
+
+def _guard_records(values: list[float], *, role: str) -> list[dict[str, object]]:
+    return [
+        {
+            "kind": "fidelity",
+            "role": role,
+            "dataset": "retail",
+            "tier": "xs",
+            "seed": seed,
+            "ok": True,
+            "privacy_passed": value <= 0.01,
+            "detail": {
+                "privacy": {
+                    "checks": [
+                        {
+                            "name": "products.partial_copy_rate_excess",
+                            "value": value,
+                            "threshold": 0.01,
+                            "passed": value <= 0.01,
+                            "measured": True,
+                        }
+                    ]
+                }
+            },
+        }
+        for seed, value in enumerate(values)
+    ]
+
+
+def _guard_gate(candidate: list[float], control: list[float]):  # noqa: ANN202
+    records = _guard_records(candidate, role="candidate") + _guard_records(control, role="baseline")
+    keys = {f"fidelity/candidate/retail/xs/seed-{seed}" for seed in range(len(candidate))}
+    return _privacy_guard(records, {"fidelity": keys, "speed": set()}, {"version": "3.4.0"})
+
+
+def test_guard_failure_equal_to_seed_aligned_control_passes() -> None:
+    assert _guard_gate([0.02] * 5, [0.02] * 5).status == "pass"
+
+
+def test_guard_candidate_worse_than_seed_aligned_control_fails() -> None:
+    assert _guard_gate([0.02] * 5, [0.015] * 5).status == "fail"
 
 
 def test_attacks_are_deterministic_by_seed() -> None:
