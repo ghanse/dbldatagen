@@ -401,6 +401,25 @@ def test_guard_candidate_worse_than_seed_aligned_control_fails() -> None:
     assert _guard_gate([0.02] * 5, [0.015] * 5).status == "fail"
 
 
+@pytest.mark.parametrize(("excess", "expected"), [(0.015, "pass"), (0.025, "fail")])
+def test_qi_excess_uses_current_metrics_limit(excess: float, expected: str) -> None:
+    threshold = load_config().privacy.max_qi_match_rate_excess
+    records = _guard_records([excess] * 5, role="candidate")
+    for record in records:
+        record["privacy_passed"] = excess <= threshold
+        record["detail"]["privacy"]["checks"] = [  # type: ignore[index]
+            {
+                "name": "products.quasi_identifiers[category,price].match_rate_excess",
+                "value": excess,
+                "threshold": threshold,
+                "passed": excess <= threshold,
+                "measured": True,
+            }
+        ]
+    keys = {f"fidelity/candidate/retail/xs/seed-{seed}" for seed in range(5)}
+    assert _privacy_guard(records, {"fidelity": keys, "speed": set()}, {"version": "3.4.0"}).status == expected
+
+
 def test_attacks_are_deterministic_by_seed() -> None:
     synth = _people(2)
     first, again, other = _checks(synth, seed=7), _checks(synth, seed=7), _checks(synth, seed=8)
