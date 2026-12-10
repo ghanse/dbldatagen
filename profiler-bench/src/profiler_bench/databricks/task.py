@@ -32,6 +32,10 @@ TASK_SITE_ENV = "PROFILER_BENCH_TASK_SITE"
 EXECUTOR_ARTIFACT_ROOT = Path("/local_disk0/profiler-bench-executor-artifacts")
 INSTALLED_ROLE_ENV = "PROFILER_BENCH_INSTALLED_ROLE"
 INSTALLED_PROFILER_SHA_ENV = "PROFILER_BENCH_INSTALLED_PROFILER_SHA256"
+HEAVY_DATASETS = frozenset({"tpcds_sf1", "wanderbricks"})
+FIDELITY_ROLES = ("baseline", "candidate")
+FIDELITY_CELLS_VALUE = "fidelity_cells"
+FIDELITY_HEAVY_CELLS_VALUE = "fidelity_heavy_cells"
 
 
 def _sha256(path: str) -> str:
@@ -326,6 +330,9 @@ def _parser() -> argparse.ArgumentParser:
     initialize.add_argument("--profiler-wheel-sha256", required=True)
     initialize.add_argument("--harness-wheel", required=True)
     initialize.add_argument("--harness-wheel-sha256", required=True)
+    initialize.add_argument("--datasets", default="")
+    initialize.add_argument("--suite", choices=("synthetic", "real", "all"), required=True)
+    initialize.add_argument("--seeds", required=True)
     return parser
 
 
@@ -358,6 +365,60 @@ def _datasets(suite: str, selected: str) -> list[str]:
     if unknown:
         raise ValueError(f"datasets outside suite {suite}: {unknown}")
     return requested
+
+
+def _fidelity_dataset_order(suite: str) -> list[str]:
+    """Synthetic datasets first, then real — matches the historical for_each layout."""
+    from profiler_bench.catalog import DATASETS, REAL_DATASETS
+
+    if suite == "synthetic":
+        return sorted(DATASETS)
+    if suite == "real":
+        return sorted(REAL_DATASETS)
+    return [*sorted(DATASETS), *sorted(REAL_DATASETS)]
+
+
+def fidelity_cell_lists(suite: str, datasets: str, seeds: str) -> tuple[list[str], list[str]]:
+    """Build normal and heavy role|dataset|seed cells for the selected suite/seeds."""
+    selected = set(_datasets(suite, datasets))
+    ordered = [name for name in _fidelity_dataset_order(suite) if name in selected]
+    seed_values = [int(seed) for seed in seeds.split(",") if seed != ""]
+
+    def cells(names: list[str]) -> list[str]:
+        return [f"{role}|{dataset}|{seed}" for dataset in names for role in FIDELITY_ROLES for seed in seed_values]
+
+    light = [name for name in ordered if name not in HEAVY_DATASETS]
+    heavy = [name for name in ordered if name in HEAVY_DATASETS]
+    return cells(light), cells(heavy)
+
+
+def _dbutils(spark: Any) -> Any:
+    try:
+        from databricks.sdk.runtime import dbutils as runtime_dbutils
+
+        return runtime_dbutils
+    except Exception:
+        pass
+    try:
+        from pyspark.dbutils import DBUtils
+
+        return DBUtils(spark)
+    except Exception:
+        pass
+    try:
+        from IPython import get_ipython
+
+        shell = get_ipython()
+        dbutils = shell.user_ns.get("dbutils") if shell is not None else None
+        if dbutils is not None:
+            return dbutils
+    except Exception:
+        pass
+    raise RuntimeError("dbutils is unavailable; cannot publish fidelity cell task values")
+
+
+def _set_task_value(spark: Any, key: str, value: Any) -> None:
+    _dbutils(spark).jobs.taskValues.set(key=key, value=value)
 
 
 def _fidelity_seed_count(args: argparse.Namespace) -> int:
@@ -822,7 +883,16 @@ def _initialize(args: argparse.Namespace) -> int:
         root.mkdir()
     except FileExistsError:
         raise FileExistsError(f"experiment already exists: {args.experiment_id}") from None
-    print(f"phase=experiment-initialized experiment={args.experiment_id}", flush=True)
+    light, heavy = fidelity_cell_lists(args.suite, args.datasets, args.seeds)
+    spark = _spark()
+    # Empty lists are published as [] so for_each runs zero iterations instead of failing.
+    _set_task_value(spark, FIDELITY_CELLS_VALUE, light)
+    _set_task_value(spark, FIDELITY_HEAVY_CELLS_VALUE, heavy)
+    print(
+        f"phase=experiment-initialized experiment={args.experiment_id} "
+        f"fidelity_cells={len(light)} fidelity_heavy_cells={len(heavy)}",
+        flush=True,
+    )
     return 0
 
 
