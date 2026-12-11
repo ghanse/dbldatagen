@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from pyspark.sql import SparkSession
 
 from dbldatagen_profiler.engines.spark import profile_dataframe
+from dbldatagen_profiler.features import FEATURE_GROUPS
 from dbldatagen_profiler.model import Profile, dump_profile, load_profile
 
 
@@ -23,7 +24,7 @@ def test_detects_ordered_temporal_pair_and_suppresses_raw_values(spark: SparkSes
         "DATE_ADD(DATE '2025-01-01', CAST(id + IF(id = 0, -1, id % 20) AS INT)) AS ends_on",
     )
 
-    profile = profile_dataframe("stays", frame, detect_pii=False, features=["temporal_structure"])
+    profile = profile_dataframe("stays", frame, detect_pii=False)
     (pair,) = profile.tables[0].temporal_pairs or []
 
     assert pair.columns == ("starts_on", "ends_on")
@@ -46,26 +47,25 @@ def test_does_not_publish_unordered_or_under_k_temporal_pairs(spark: SparkSessio
         "DATE_ADD(DATE '2025-01-02', CAST(id AS INT)) AS b",
     )
 
-    assert (
-        profile_dataframe("t", unordered, detect_pii=False, features=["temporal_structure"]).tables[0].temporal_pairs
-        is None
-    )
-    assert (
-        profile_dataframe("t", too_small, detect_pii=False, features=["temporal_structure"]).tables[0].temporal_pairs
-        is None
-    )
+    assert profile_dataframe("t", unordered, detect_pii=False).tables[0].temporal_pairs is None
+    assert profile_dataframe("t", too_small, detect_pii=False).tables[0].temporal_pairs is None
 
 
-def test_flag_off_is_byte_identical(spark: SparkSession) -> None:
+def test_temporal_pairs_are_default_and_independent_of_feature_flags(spark: SparkSession) -> None:
     frame = spark.range(100).selectExpr(
         "TIMESTAMP_MICROS(1700000000000000 + id * 1000000) AS a",
         "TIMESTAMP_MICROS(1700000000000000 + id * 1000000 + (id % 5) * 1000000) AS b",
     )
-    baseline = _normalized(profile_dataframe("t", frame, detect_pii=False))
+    profile = profile_dataframe("t", frame, detect_pii=False)
+    assert profile.tables[0].temporal_pairs
+    baseline = _normalized(profile)
 
-    assert _normalized(profile_dataframe("t", frame, detect_pii=False, features=[])) == baseline
-    assert _normalized(profile_dataframe("t", frame, detect_pii=False, features=["string_fidelity"])) == baseline
-    assert _normalized(profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])) != baseline
+    feature_sets: list[list[str]] = [[], *[[group] for group in sorted(FEATURE_GROUPS)]]
+    for features in feature_sets:
+        assert _normalized(profile_dataframe("t", frame, detect_pii=False, features=features)) == baseline
+
+    with pytest.raises(ValueError, match="unknown feature group"):
+        profile_dataframe("t", frame, features={"temporal_structure"})
 
 
 def test_timestamp_pairs_with_nulls_and_three_column_chain(spark: SparkSession) -> None:
@@ -75,7 +75,7 @@ def test_timestamp_pairs_with_nulls_and_three_column_chain(spark: SparkSession) 
         "TIMESTAMP_MICROS(1700000008888888 + id * 10000000) AS c",
     )
 
-    table = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"]).tables[0]
+    table = profile_dataframe("t", frame, detect_pii=False).tables[0]
     pairs = {pair.columns: pair for pair in table.temporal_pairs or []}
 
     assert list(pairs) == [("a", "b"), ("b", "c"), ("a", "c")]
@@ -92,7 +92,7 @@ def test_strict_validation_rejects_non_k_safe_lag_quantiles(spark: SparkSession)
         "DATE_ADD(DATE '2025-01-01', CAST(id AS INT)) AS a",
         "DATE_ADD(DATE '2025-01-02', CAST(id AS INT)) AS b",
     )
-    profile = profile_dataframe("t", frame, detect_pii=False, features=["temporal_structure"])
+    profile = profile_dataframe("t", frame, detect_pii=False)
     data = profile.model_dump(mode="json")
     data["tables"][0]["temporal_pairs"][0]["ordering_fraction"] = 0.5
     data["tables"][0]["temporal_pairs"][0]["lag_quantiles"] = [

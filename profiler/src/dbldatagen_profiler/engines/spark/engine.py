@@ -130,7 +130,6 @@ _CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
 # Category labels only: letters, spaces, and basic punctuation — no digits (so C1042 / A-17 / UUIDs fail closed).
 _CATEGORICAL_SHAPED_VALUE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z \-'.&,/]+$")
 _NUMERIC_FIDELITY = "numeric_fidelity"
-_TEMPORAL_STRUCTURE = "temporal_structure"
 _STRING_FIDELITY = "string_fidelity"
 # percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
 # wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
@@ -215,7 +214,6 @@ def profile_tables(
     categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
     numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
     string_fidelity = enabled(features, _STRING_FIDELITY)
-    temporal_structure = enabled(features, _TEMPORAL_STRUCTURE)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -235,7 +233,6 @@ def profile_tables(
                 categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
                 string_fidelity=string_fidelity,
-                temporal_structure=temporal_structure,
             )
             for name, frame in tables.items()
         ]
@@ -341,7 +338,6 @@ def _profile_table(
     categorical_structure: bool = False,
     numeric_fidelity: bool = False,
     string_fidelity: bool = False,
-    temporal_structure: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -451,7 +447,7 @@ def _profile_table(
         QuasiIdentifierSet(columns=names, unique_fraction=unique, k_anonymity=k) for names, unique, k in quasi_sets
     ]
     dependencies = _dependencies_from_aggregate(pairs, values, privacy)
-    temporal_pairs = _temporal_pairs(df, privacy) if temporal_structure else []
+    temporal_pairs = _temporal_pairs(df, privacy)
     if categorical_structure:
         categorical = _cramers_pairs(df, values, name, semantics, pii_policy, quasi_sets, max_top_values)
         dependencies += _cramers_dependencies(

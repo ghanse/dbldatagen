@@ -845,7 +845,7 @@ def test_real_value_substitution_domain_name_fails_closed_strings(real: dict[str
 
 @pytest.fixture(scope="module")
 def temporal_profile(real: dict[str, DataFrame]) -> Profile:
-    profile = profile_tables(real, detect_pii=False, features=["temporal_structure"])
+    profile = profile_tables(real, detect_pii=False)
     assert any(table.temporal_pairs for table in profile.tables)
     return profile
 
