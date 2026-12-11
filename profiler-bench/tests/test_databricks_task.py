@@ -485,3 +485,56 @@ def test_verify_task_wheels_rejects_module_outside_task_site(monkeypatch: pytest
 
     with pytest.raises(RuntimeError, match="escaped task environment"):
         task._verify_task_wheels("profiler.whl", "harness.whl")
+
+
+def test_parse_contiguous_seeds_rejects_non_zero_based_ids() -> None:
+    assert task.parse_contiguous_seeds("0,1,2") == [0, 1, 2]
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.parse_contiguous_seeds("5,6")
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.parse_contiguous_seeds("0,2")
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        task.fidelity_cell_lists("synthetic", "temporal", "1,2")
+
+
+def test_fidelity_cell_lists_match_historical_five_seed_grid() -> None:
+    light, heavy = task.fidelity_cell_lists("all", "", "0,1,2,3,4")
+
+    assert {cell.split("|")[1] for cell in heavy} == set(task.HEAVY_DATASETS)
+    assert not {cell.split("|")[1] for cell in light} & set(task.HEAVY_DATASETS)
+    assert len(light) == 80 and len(heavy) == 20
+    assert len(set(light + heavy)) == 100
+    assert light[0] == "baseline|edge|0"
+    assert light[-1] == "candidate|simulated_retail|4"
+    assert heavy[0] == "baseline|tpcds_sf1|0"
+    assert heavy[-1] == "candidate|wanderbricks|4"
+
+
+def test_fidelity_cell_lists_expand_to_ten_seeds() -> None:
+    light, heavy = task.fidelity_cell_lists("all", "", "0,1,2,3,4,5,6,7,8,9")
+
+    assert len(light) == 160 and len(heavy) == 40
+    assert "baseline|edge|9" in light
+    assert "candidate|wanderbricks|9" in heavy
+    assert all(int(cell.split("|")[2]) in range(10) for cell in light + heavy)
+
+
+def test_fidelity_cell_lists_empty_heavy_when_suite_has_none() -> None:
+    light, heavy = task.fidelity_cell_lists("synthetic", "", "0,1,2,3,4")
+
+    assert heavy == []
+    assert len(light) == 60
+    assert {cell.split("|")[1] for cell in light}.isdisjoint(task.HEAVY_DATASETS)
+
+
+def test_initialize_publishes_fidelity_cell_task_values(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    published: dict[str, object] = {}
+    root = tmp_path / "exp"
+    monkeypatch.setattr("profiler_bench.databricks.io.experiment_root", lambda _experiment_id: root)
+    monkeypatch.setattr(task, "_spark", lambda: SimpleNamespace())
+    monkeypatch.setattr(task, "_set_task_value", lambda _spark, key, value: published.update({key: value}))
+
+    assert task._initialize(argparse.Namespace(experiment_id="exp", suite="synthetic", datasets="", seeds="0,1")) == 0
+    assert published[task.FIDELITY_CELLS_VALUE] == task.fidelity_cell_lists("synthetic", "", "0,1")[0]
+    assert published[task.FIDELITY_HEAVY_CELLS_VALUE] == []
+    assert root.is_dir()

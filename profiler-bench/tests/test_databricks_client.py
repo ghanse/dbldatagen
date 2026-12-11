@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -10,9 +9,6 @@ from subprocess import CompletedProcess
 import pytest
 
 from profiler_bench.databricks import client
-
-
-HEAVY_DATASETS = {"tpcds_sf1", "wanderbricks"}
 
 
 def _jobs() -> str:
@@ -26,10 +22,10 @@ def _task(jobs: str, key: str) -> str:
     return match.group(1)
 
 
-def _inputs(task: str) -> list[str]:
-    match = re.search(r"inputs: >-\n(.*?)\n\s+concurrency:", task, re.DOTALL)
+def _inputs_ref(task: str) -> str:
+    match = re.search(r'inputs: "?\{\{([^}]+)\}\}"?', task)
     assert match is not None
-    return list(json.loads(" ".join(line.strip() for line in match.group(1).splitlines())))
+    return match.group(1)
 
 
 def _parameters(task: str) -> set[str]:
@@ -57,6 +53,15 @@ def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None
     args = client._arguments()
     assert args.baseline_features == "numeric_fidelity"
     assert args.candidate_features == "string_fidelity,numeric_fidelity"
+
+
+def test_main_rejects_non_contiguous_seeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "sys.argv",
+        ["profiler-bench-databricks", "benchmark", "--seeds", "5,6"],
+    )
+    with pytest.raises(ValueError, match=r"contiguous 0\.\.n-1"):
+        client.main()
 
 
 def test_start_quotes_comma_separated_parameter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -212,15 +217,16 @@ def test_busy_lanes_scopes_active_runs_to_lane_jobs(monkeypatch: pytest.MonkeyPa
     assert client.busy_lanes() == {2}
 
 
-def test_fidelity_cells_split_heavy_real_datasets() -> None:
+def test_fidelity_for_each_reads_initialize_task_values() -> None:
     jobs = _jobs()
     light, heavy = _task(jobs, "fidelity"), _task(jobs, "fidelity_heavy")
-    light_cells, heavy_cells = _inputs(light), _inputs(heavy)
+    initialize = _task(jobs, "initialize")
 
-    assert {cell.split("|")[1] for cell in heavy_cells} == HEAVY_DATASETS
-    assert not {cell.split("|")[1] for cell in light_cells} & HEAVY_DATASETS
-    assert len(light_cells) == 80 and len(heavy_cells) == 20
-    assert len(set(light_cells + heavy_cells)) == 100
+    assert _inputs_ref(light) == "tasks.initialize.values.fidelity_cells"
+    assert _inputs_ref(heavy) == "tasks.initialize.values.fidelity_heavy_cells"
+    assert "--suite={{job.parameters.suite}}" in initialize
+    assert "--seeds={{job.parameters.seeds}}" in initialize
+    assert "--datasets={{job.parameters.datasets}}" in initialize
     assert (_int(light, "concurrency"), _int(light, "timeout_seconds")) == (24, 3600)
     assert (_int(heavy, "concurrency"), _int(heavy, "timeout_seconds")) == (8, 7200)
     assert "depends_on: [{task_key: initialize}]" in light and "depends_on: [{task_key: initialize}]" in heavy
