@@ -101,14 +101,13 @@ _MIN_CATEGORICAL_COVERAGE_NUMERATOR = 9
 _MIN_CATEGORICAL_COVERAGE_DENOMINATOR = 10
 _LITERAL_SENSITIVITIES = frozenset({"direct_identifier", "secret", "free_text"})
 
-# categorical_structure: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
+# Wide categorical levels: levels with 17 to 50 eligible string columns admit top values pairwise; each admitted
 # pair, and each Cramér's V pair at its worst-case coupling, may assign at most half of the frozen guard's 0.01
-# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The same flag also
+# copy-rate margin to real cells below k. Wider levels keep a product-of-cardinalities budget. The profiler also
 # keeps already-emitted k-safe string top_values on low-cardinality categorical FK children into small lookup
 # tables (not PKs; allowlisted lookup concept names on both sides; neither side id/key-like; every emitted value
 # categorical-shaped; PII floors still clear sensitive columns). Lexical shape alone cannot tell "France" from
 # "Alice", so FK vocab stays suppressed unless the whole parent and child key names equal an allowlist entry.
-_CATEGORICAL_STRUCTURE = "categorical_structure"
 _CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
     {
         "country",
@@ -211,7 +210,6 @@ def profile_tables(
     if max_top_values < 1:
         raise ValueError("max_top_values must be at least 1")
     features = normalize_features(features)
-    categorical_structure = enabled(features, _CATEGORICAL_STRUCTURE)
     numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
     string_fidelity = enabled(features, _STRING_FIDELITY)
     if pii_policy is not None:
@@ -230,7 +228,6 @@ def profile_tables(
                 emit_string_values=detect_pii,
                 emit_numeric_values=numeric_fidelity,
                 max_top_values=max_top_values,
-                categorical_structure=categorical_structure,
                 numeric_fidelity=numeric_fidelity,
                 string_fidelity=string_fidelity,
             )
@@ -241,7 +238,6 @@ def profile_tables(
         published = _suppress_key_literals(
             keyed_tables,
             relationships,
-            keep_categorical_top_values=categorical_structure,
             max_top_values=max_top_values,
         )
         relationships = condition_relationships(tables, published, relationships, policy)
@@ -335,21 +331,13 @@ def _profile_table(
     emit_numeric_values: bool = False,
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    categorical_structure: bool = False,
     numeric_fidelity: bool = False,
     string_fidelity: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
     fields = df.schema.fields
-    include_string_counts = (
-        emit_string_values
-        and privacy.enumerations != ValueTreatment.SUPPRESSED
-        and (
-            categorical_structure
-            or sum(isinstance(field.dataType, _string_types()) for field in fields) <= _MAX_LITERAL_STRING_COLUMNS
-        )
-    )
+    include_string_counts = emit_string_values and privacy.enumerations != ValueTreatment.SUPPRESSED
     string_targets = [
         (path, expr)
         for path, expr in patterns.string_paths(df.schema)
@@ -372,7 +360,6 @@ def _profile_table(
         include_strings=emit_string_values,
         include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
-        categorical_structure=categorical_structure,
     )
     support = [values[f"c{index}_non_null"] for index in range(len(fields))]
     values.update(
@@ -417,7 +404,6 @@ def _profile_table(
             emit_string_values=emit_string_values,
             emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
-            categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
             string_fidelity=string_fidelity,
         )
@@ -448,11 +434,10 @@ def _profile_table(
     ]
     dependencies = _dependencies_from_aggregate(pairs, values, privacy)
     temporal_pairs = _temporal_pairs(df, privacy)
-    if categorical_structure:
-        categorical = _cramers_pairs(df, values, name, semantics, pii_policy, quasi_sets, max_top_values)
-        dependencies += _cramers_dependencies(
-            categorical, _pair_counts(df, categorical), protected, row_count, privacy.min_value_count
-        )
+    categorical = _cramers_pairs(df, values, name, semantics, pii_policy, quasi_sets, max_top_values)
+    dependencies += _cramers_dependencies(
+        categorical, _pair_counts(df, categorical), protected, row_count, privacy.min_value_count
+    )
     return TableProfile(
         name=name,
         row_count=row_count,
@@ -867,15 +852,13 @@ def _suppress_key_literals(
     tables: list[TableProfile],
     relationships: list[Relationship],
     *,
-    keep_categorical_top_values: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> list[TableProfile]:
     """Removes exact literals from every discovered key and foreign-key column.
 
     Patterns computed beside removed top values describe only the remainder, so they are removed too.
 
-    When `keep_categorical_top_values` is set (`categorical_structure`), already-emitted k-safe
-    `string.top_values` stay only with affirmative categorical evidence on both sides of a small
+    Already-emitted k-safe `string.top_values` stay only with affirmative categorical evidence on both sides of a small
     FK lookup: the column must be a discovered FK (not a PK/unique key), its single parent key must
     have `distinct_count <= max_top_values`, both the child and parent key names (lowercased) must
     equal an allowlisted lookup concept (`_CATEGORICAL_LOOKUP_CONCEPTS`) — whole-name match only,
@@ -905,7 +888,7 @@ def _suppress_key_literals(
             if column.temporal is not None:
                 updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
             if column.string is not None:
-                keep_top_values = keep_categorical_top_values and _keep_categorical_fk_top_values(
+                keep_top_values = _keep_categorical_fk_top_values(
                     table.name,
                     column,
                     discovered_keys=discovered_keys,
@@ -975,7 +958,7 @@ def _keep_categorical_fk_top_values(
     tables_by_name: Mapping[str, TableProfile],
     max_top_values: int,
 ) -> bool:
-    """True when `categorical_structure` may retain this FK child's already-emitted string top values."""
+    """True when the profiler may retain this FK child's already-emitted string top values."""
     top_values = None if column.string is None else column.string.top_values
     parent = fk_parents.get((table_name, column.name))
     if top_values is None or column.name in discovered_keys.get(table_name, ()) or parent is None:
@@ -1734,7 +1717,6 @@ def _column_from_aggregate(
     emit_numeric_values: bool,
     quantile_width: float = 0.0,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    categorical_structure: bool = False,
     numeric_fidelity: bool = False,
     string_fidelity: bool = False,
 ) -> ColumnProfile:
@@ -1777,7 +1759,6 @@ def _column_from_aggregate(
             emit_string_values,
             emit_numeric_values,
             max_top_values,
-            categorical_structure,
             numeric_fidelity,
             string_fidelity,
         )
@@ -1791,7 +1772,6 @@ def _profile_children(
     emit_string_values: bool,
     emit_numeric_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    categorical_structure: bool = False,
     numeric_fidelity: bool = False,
     string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
@@ -1809,7 +1789,6 @@ def _profile_children(
             emit_string_values,
             emit_numeric_values,
             max_top_values,
-            categorical_structure,
             numeric_fidelity,
             string_fidelity,
         )
@@ -1822,7 +1801,6 @@ def _profile_children(
             emit_string_values,
             emit_numeric_values,
             max_top_values,
-            categorical_structure,
             numeric_fidelity,
             string_fidelity,
         )
@@ -1839,7 +1817,6 @@ def _profile_children(
         emit_string_values,
         emit_numeric_values,
         max_top_values,
-        categorical_structure,
         numeric_fidelity,
         string_fidelity,
     )
@@ -1852,20 +1829,12 @@ def _profile_nested_fields(
     emit_string_values: bool,
     emit_numeric_values: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    categorical_structure: bool = False,
     numeric_fidelity: bool = False,
     string_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
-    include_string_counts = (
-        emit_string_values
-        and privacy.enumerations != ValueTreatment.SUPPRESSED
-        and (
-            categorical_structure
-            or sum(isinstance(field.dataType, _string_types()) for field, _ in children) <= _MAX_LITERAL_STRING_COLUMNS
-        )
-    )
+    include_string_counts = emit_string_values and privacy.enumerations != ValueTreatment.SUPPRESSED
     expressions: list[Column] = [F.count(F.lit(1)).alias("__row_count")]
     for index, (field, column) in enumerate(children):
         expressions.extend(
@@ -1887,7 +1856,6 @@ def _profile_nested_fields(
         include_strings=emit_string_values,
         include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
-        categorical_structure=categorical_structure,
     )
     values.update(
         _collect_order_sensitive_aggregates(
@@ -1920,7 +1888,6 @@ def _profile_nested_fields(
             emit_string_values=emit_string_values,
             emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
-            categorical_structure=categorical_structure,
             numeric_fidelity=numeric_fidelity,
             string_fidelity=string_fidelity,
         )
@@ -2009,7 +1976,6 @@ def _with_value_counts(
     include_strings: bool,
     include_numeric: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    categorical_structure: bool = False,
 ) -> dict[str, Any]:
     """Adds bounded exact value counts for histogram and frequent-string statistics.
 
@@ -2079,10 +2045,10 @@ def _with_value_counts(
         and isinstance(data_type, _string_types())
         and int(values[f"{prefix}_distinct"]) <= max_top_values
     ]
-    if not string_columns or (not categorical_structure and len(string_columns) > _MAX_LITERAL_STRING_COLUMNS):
+    if not string_columns:
         return result
     found = _string_top_value_counts(df, string_columns, values, privacy, fold_value_counts, max_top_values)
-    if categorical_structure and len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
+    if len(string_columns) > _MAX_LITERAL_STRING_COLUMNS:
         pair_counts = None
         checked: dict[str, list[str]] = {}
         if len(string_columns) <= _MAX_PAIRWISE_STRING_COLUMNS:

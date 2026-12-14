@@ -666,8 +666,8 @@ def test_cli_feature_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
             "numeric_fidelity",
             "--candidate-features",
             "string_fidelity",
-            "categorical_structure",
+            "identifier_statistics",
         ]
     )
     assert seen[0].baseline_features == frozenset({"numeric_fidelity"})
-    assert seen[0].candidate_features == frozenset({"string_fidelity", "categorical_structure"})
+    assert seen[0].candidate_features == frozenset({"string_fidelity", "identifier_statistics"})

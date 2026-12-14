@@ -57,7 +57,6 @@ names fail loudly. Allowed groups:
 | Group | Scope |
 |---|---|
 | `string_fidelity` | String length spread; string patterns split by a shared run length |
-| `categorical_structure` | Categorical pair dependence, wide categorical levels, and k-safe categorical FK vocab |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -70,8 +69,13 @@ With a group off, profile output is byte-identical to a build without that group
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
 behaviour kept) or the group is discarded (code deleted).
 
-`categorical_structure` adds categorical pairs and wide categorical levels (see
-[Categorical structure](#categorical-structure-categorical_structure-flag)).
+Categorical structure (rsi-0011, rsi-0016/0019, rsi-0025, rsi-0027) became default on 2026-12-14 after
+`group-categorical-structure-s10-13daf21` and the passing idle-lane speed rerun
+`speed-categorical-structure-s-23067da-20261214T011755Z`. Human overrides accepted the wanderbricks
+real-holdout gap and the retail partial-copy increase; see entries 343–347 in [the decision log](rsi/log.jsonl).
+The `categorical_structure` flag was deleted; passing `--feature categorical_structure` or
+`features={"categorical_structure"}` now raises an unknown-feature error.
+See [Categorical structure](#categorical-structure) for the default behavior.
 
 `identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
 have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
@@ -107,12 +111,12 @@ profile. On Spark 4.1+, exact counts are folded into the existing chunked aggreg
 accounts for null, so every eligible non-null value stays tracked, and the exact distinct count decides eligibility.
 Values are omitted when enumerations are suppressed or PII detection is disabled, and from direct identifiers,
 secrets, free text, and columns covered by a PII policy rule. Nested values use their nested population for both the
-threshold and frequency. A table or nested level with more than 16 sibling string columns emits none, preventing
+threshold and frequency. Wider tables and nested levels apply the linkage guards described below to prevent
 high-dimensional combinations of individually frequent literals from recreating rare row pairs.
 
-### Categorical structure (`categorical_structure` flag)
+### Categorical structure
 
-With the flag on, three changes apply. The first two use the `max_top_values` cap for eligibility.
+Three changes apply by default. The first two use the `max_top_values` cap for eligibility.
 
 - **Wide categorical levels.** Levels with at most 16 eligible string columns behave as above. Wider levels no longer
   emit nothing. Columns are ranked by emitted cardinality (residual and null buckets count), then coverage, then schema
@@ -143,8 +147,7 @@ With the flag on, three changes apply. The first two use the `max_top_values` ca
   whose values appear in both columns' `top_values`, plus a residual count. The residual and every published-value
   marginal remainder must be zero or at least k; otherwise the coefficient remains but its cells are withheld.
 - **Key / foreign-key vocabulary.** Discovered keys and foreign keys normally drop `string.top_values` (and any
-  patterns that only covered the residual beside them) so join identifiers stay out of the profile. With the flag on,
-  already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
+  patterns that only covered the residual beside them) so join identifiers stay out of the profile. Already-emitted k-safe categorical top values are kept only with affirmative categorical evidence on both sides of
   a small FK lookup: the column must be a discovered foreign key (not a primary/unique key), its parent key's distinct
   count must be at most `max_top_values`, both the child and parent key names (lowercased) must equal an allowlisted
   lookup concept (`country`, `region`, `state`, `province`, `currency`, `language`, `locale`, `status`, `category`,
