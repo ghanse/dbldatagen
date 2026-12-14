@@ -304,11 +304,11 @@ def _risk_records(
     ]
 
 
-def _pooled_gate(records: list[dict[str, object]]):  # noqa: ANN202
+def _pooled_gate(records: list[dict[str, object]], *, version: str = "3.5.0"):  # noqa: ANN202
     keys = {
         f"fidelity/candidate/retail/xs/seed-{record['seed']}" for record in records if record["role"] == "candidate"
     }
-    return _privacy_attacks_gate(records, {"fidelity": keys, "speed": set()}, {"version": "3.3.0"})
+    return _privacy_attacks_gate(records, {"fidelity": keys, "speed": set()}, {"version": version})
 
 
 def test_one_chance_seed_failure_passes_the_pooled_attack_gate() -> None:
@@ -334,6 +334,13 @@ def test_measured_control_requires_candidate_to_be_strictly_worse() -> None:
     equal = _pooled_gate(_risk_records([0.08] * 5) + _risk_records([0.08] * 5, role="baseline"))
     assert worse.status == "fail"
     assert equal.status == "pass"
+
+
+def test_old_policy_keeps_point_control_comparison() -> None:
+    records = _risk_records([0.09, 0.09, 0.09, 0.01, 0.01]) + _risk_records(
+        [0.08, 0.08, 0.08, 0.02, 0.02], role="baseline"
+    )
+    assert _pooled_gate(records, version="3.4.0").status == "fail"
 
 
 def test_partial_control_measurement_cannot_waive_a_pooled_failure() -> None:
@@ -387,18 +394,33 @@ def _guard_records(values: list[float], *, role: str) -> list[dict[str, object]]
     ]
 
 
-def _guard_gate(candidate: list[float], control: list[float]):  # noqa: ANN202
+def _guard_gate(candidate: list[float], control: list[float], *, version: str = "3.5.0"):  # noqa: ANN202
     records = _guard_records(candidate, role="candidate") + _guard_records(control, role="baseline")
     keys = {f"fidelity/candidate/retail/xs/seed-{seed}" for seed in range(len(candidate))}
-    return _privacy_guard(records, {"fidelity": keys, "speed": set()}, {"version": "3.4.0"})
+    return _privacy_guard(records, {"fidelity": keys, "speed": set()}, {"version": version})
 
 
 def test_guard_failure_equal_to_seed_aligned_control_passes() -> None:
     assert _guard_gate([0.02] * 5, [0.02] * 5).status == "pass"
 
 
+def test_guard_higher_point_with_overlapping_paired_seeds_is_waived() -> None:
+    gate = _guard_gate([0.02, 0.03, 0.02, 0.03, 0.021], [0.03, 0.01, 0.025, 0.02, 0.025])
+    pooled = gate.detail["pooled"]["retail/products.partial_copy_rate_excess"]
+    assert pooled["point"] == pytest.approx(0.0242)
+    assert pooled["control"]["point"] == pytest.approx(0.022)
+    assert pooled["control_difference"]["low"] <= 0
+    assert gate.status == "pass"
+
+
 def test_guard_candidate_worse_than_seed_aligned_control_fails() -> None:
     assert _guard_gate([0.02] * 5, [0.015] * 5).status == "fail"
+
+
+def test_guard_partial_control_coverage_cannot_waive() -> None:
+    records = _guard_records([0.02] * 5, role="candidate") + _guard_records([0.03] * 4, role="baseline")
+    keys = {f"fidelity/candidate/retail/xs/seed-{seed}" for seed in range(5)}
+    assert _privacy_guard(records, {"fidelity": keys, "speed": set()}, {"version": "3.5.0"}).status == "fail"
 
 
 @pytest.mark.parametrize(("excess", "expected"), [(0.015, "pass"), (0.025, "fail")])
