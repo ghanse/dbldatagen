@@ -361,11 +361,12 @@ deterministic 95% percentile bootstrap over seeds. This CI is approximate becaus
 A risk attack fails only when its pooled risk is above 0.05 and the pooled CI low is above zero. Any seed above
 0.20 with its own CI low above zero is a hard failure. Membership applies its existing absolute 0.55 and stand-in
 excess 0.05 rules to the pooled AUCs. When the baseline measured the same dataset/table/attack, a threshold failure
-blocks only when the candidate pooled point is **strictly greater than** the corresponding baseline pooled point.
-That waiver requires the baseline to measure every candidate-measured seed, and compares both builds over those
-same seeds. A backstop may be waived with partial baseline coverage only when the baseline measured every triggering
-seed; its comparison uses the measured seed intersection. Equality does not fail. Without this aligned baseline
-coverage, the absolute pooled threshold or backstop applies alone.
+blocks only when the candidate pooled point is **strictly greater than** the corresponding baseline pooled point
+through policy 3.4. Policy 3.5 instead bootstraps paired candidate-minus-control differences over aligned seeds and
+treats the candidate as worse only when the 95% CI low is above zero. That waiver requires the baseline to measure
+every candidate-measured seed. A backstop may be waived with partial baseline coverage only when the baseline measured
+every triggering seed; policy 3.5 applies the same paired CI rule to those triggering seeds. Without this aligned
+baseline coverage, the absolute pooled threshold or backstop applies alone.
 
 The synthetic privacy guard pools per-seed quasi-identifier `match_rate_excess` and
 `partial_copy_rate_excess` checks the same way: the pooled point must exceed its threshold and its CI low must be
@@ -374,7 +375,9 @@ Policy 3.4 adds the same seed-aligned baseline waiver: a threshold failure requi
 candidate-measured seed, while a backstop waiver requires every triggering seed; candidate and baseline are compared
 on their measured seed intersection and equality passes. It also applies this pooled per-check evaluation to the
 real-holdout privacy gate instead of trusting baked per-sample `privacy_passed` flags. Runs recorded under older
-policies retain their recorded behavior.
+policies retain their recorded behavior. Policy 3.5 replaces the pooled point comparison with the paired-difference
+CI rule above for these guards and real-holdout privacy too. Full control coverage stays mandatory for a threshold
+waiver, and unmeasured checks never pass.
 
 P1.8e raises only the quasi-identifier match excess limit to 0.02 in metrics config 2.19.0. Its three-times backstop
 therefore rises to 0.06; copy and partial-copy excess limits remain 0.01. Old runs retain their recorded metrics config.
@@ -674,7 +677,7 @@ skipped with the reason in `run.json` `real_skipped`; the run continues. Scored 
 The evaluator treats the real suite as a **holdout**, not part of acceptance: real samples are excluded from
 completeness, privacy, accuracy mean, per-dataset, structure, and speed gates, and checked only by the `real_holdout`
 gate. It reports each real dataset's baseline and candidate relative reconstruction with bootstrap CIs, the paired
-regression CI, and the candidate's privacy status. Under policy 3.4, privacy uses per-check seed pooling,
+regression CI, and the candidate's privacy status. Under policy 3.4+, privacy uses per-check seed pooling,
 backstops, and seed-aligned baseline waivers for guards and attacks as described above; a remaining privacy failure
 **rejects** (`real_holdout_privacy_failed`). Earlier policies retain their per-sample privacy flags. A candidate sample whose privacy is `unmeasured` makes the verdict
 **inconclusive** (`real_holdout_privacy_unmeasured`), never accepted. So does a regression CI whose upper bound

@@ -248,7 +248,7 @@ def _real_holdout(  # noqa: PLR0912, PLR0915
     candidate_privacy = {
         key: _privacy_status(record) for key, record in ok.items() if key.startswith("fidelity/candidate/")
     }
-    pooled_real_privacy = _real_holdout_privacy(fidelity_records) if _guard_control_policy(policy) else None
+    pooled_real_privacy = _real_holdout_privacy(fidelity_records, policy) if _guard_control_policy(policy) else None
     if pooled_real_privacy is None:
         privacy_failed = sorted(key for key, status in candidate_privacy.items() if status == "fail")
         privacy_unmeasured = sorted(key for key, status in candidate_privacy.items() if status == "unmeasured")
@@ -461,7 +461,11 @@ def _privacy_guard(
         if hard_failed:
             failures.append(key)
 
-    pooled, pooled_failures = _pooled_guard_results(fidelity_records, control_waiver=_guard_control_policy(policy))
+    pooled, pooled_failures = _pooled_guard_results(
+        fidelity_records,
+        control_waiver=_guard_control_policy(policy),
+        paired_control=_paired_control_policy(policy),
+    )
     failures.extend(pooled_failures)
     if failures:
         return GateResult(
@@ -563,7 +567,7 @@ def _privacy_attack_gate_detail(  # noqa: PLR0912
         values["measured_share"] = int(values["measured"]) / int(values["total"])
     pooled: dict[str, Any] = {}
     if _pooled_privacy_policy(policy):
-        pooled, failed_groups = _pooled_attack_results(fidelity_records)
+        pooled, failed_groups = _pooled_attack_results(fidelity_records, paired_control=_paired_control_policy(policy))
         failed.extend(failed_groups)
         for values in by_attack.values():
             values["failed"] = 0
@@ -600,9 +604,30 @@ def _guard_control_policy(policy: dict[str, Any] | None) -> bool:
         return False
 
 
+def _paired_control_policy(policy: dict[str, Any] | None) -> bool:
+    """Whether control waivers require a clearly positive paired seed difference."""
+    if policy is None:
+        return False
+    try:
+        return tuple(int(part) for part in str(policy.get("version", "0")).split(".")) >= (3, 5, 0)
+    except ValueError:
+        return False
+
+
 def _seed_pool(values: Sequence[float]) -> BootstrapCI:
     """Pools seed estimates by their mean and a deterministic 95% percentile bootstrap over seeds."""
     return paired_bootstrap_ci(values, n_bootstrap=2000, seed=0, confidence=0.95)
+
+
+def _control_difference(
+    candidate: dict[int, dict[str, Any]], control: dict[int, dict[str, Any]], seeds: Sequence[int], field: str
+) -> BootstrapCI | None:
+    """Returns the paired candidate-minus-control seed interval when every value is comparable."""
+    if not seeds or not all(
+        candidate[seed].get(field) is not None and control[seed].get(field) is not None for seed in seeds
+    ):
+        return None
+    return _seed_pool([float(candidate[seed][field]) - float(control[seed][field]) for seed in seeds])
 
 
 def _poolable_guard_check(name: str) -> bool:
@@ -611,7 +636,7 @@ def _poolable_guard_check(name: str) -> bool:
 
 
 def _pooled_guard_results(
-    fidelity_records: Sequence[dict[str, Any]], *, control_waiver: bool
+    fidelity_records: Sequence[dict[str, Any]], *, control_waiver: bool, paired_control: bool = False
 ) -> tuple[dict[str, Any], list[str]]:
     """Pools QI/partial-copy guards and applies an optional seed-aligned baseline waiver."""
     grouped: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
@@ -642,11 +667,22 @@ def _pooled_guard_results(
             _seed_pool([float(by_seed[seed]["value"]) for seed in shared_seeds]) if shared_seeds else None
         )
         control = _seed_pool([float(control_by_seed[seed]["value"]) for seed in shared_seeds]) if shared_seeds else None
-        exceeds_control = control is None or shared_candidate is None or shared_candidate.point > control.point
+        difference = _control_difference(by_seed, control_by_seed, shared_seeds, "value")
+        exceeds_control = (
+            difference is None or difference.low > 0
+            if paired_control
+            else control is None or shared_candidate is None or shared_candidate.point > control.point
+        )
         backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= set(shared_seeds)
+        backstop_difference = (
+            _control_difference(by_seed, control_by_seed, backstop_seeds, "value") if backstop_covered else None
+        )
+        backstop_exceeds_control = (
+            backstop_difference is None or backstop_difference.low > 0 if paired_control else exceeds_control
+        )
         if control_waiver:
             threshold_failed = threshold_fails and (not full_control_coverage or exceeds_control)
-            backstop_failed = backstop and (not backstop_covered or exceeds_control)
+            backstop_failed = backstop and (not backstop_covered or backstop_exceeds_control)
         else:
             threshold_failed, backstop_failed = threshold_fails, backstop
         group_failed = threshold_failed or backstop_failed
@@ -656,13 +692,19 @@ def _pooled_guard_results(
             "threshold": threshold,
             "threshold_fails": threshold_fails,
             "control": control.to_dict() if control else None,
-            "control_comparison": "candidate pooled point > baseline pooled point on measured seed intersection",
+            "control_difference": difference.to_dict() if difference else None,
+            "control_comparison": (
+                "paired candidate-minus-baseline seed difference CI low > 0"
+                if paired_control
+                else "candidate pooled point > baseline pooled point on measured seed intersection"
+            ),
             "control_measured_seeds": shared_seeds,
             "control_covers_candidate": full_control_coverage,
             "exceeds_control": exceeds_control,
             "backstop": backstop,
             "backstop_seeds": backstop_seeds,
             "backstop_covered": backstop_covered,
+            "backstop_control_difference": backstop_difference.to_dict() if backstop_difference else None,
             "waived": (threshold_fails or backstop) and not group_failed,
             "failed": group_failed,
             "measured_seeds": len(by_seed),
@@ -672,8 +714,10 @@ def _pooled_guard_results(
     return output, failed
 
 
-def _real_holdout_privacy(fidelity_records: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Evaluates real-holdout privacy from per-check details under the pooled 3.4 guard rules."""
+def _real_holdout_privacy(
+    fidelity_records: Sequence[dict[str, Any]], policy: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Evaluates real-holdout privacy from per-check details under the recorded pooled rules."""
     datasets: dict[str, Any] = {}
     failed: list[str] = []
     unmeasured: list[str] = []
@@ -681,8 +725,9 @@ def _real_holdout_privacy(fidelity_records: Sequence[dict[str, Any]]) -> dict[st
     for dataset in names:
         records = [record for record in fidelity_records if record.get("dataset") == dataset]
         candidate = [record for record in records if record.get("role") == "candidate" and record.get("ok")]
-        pooled, pooled_failed = _pooled_guard_results(records, control_waiver=True)
-        attacks, attack_failed = _pooled_attack_results(records)
+        paired_control = _paired_control_policy(policy)
+        pooled, pooled_failed = _pooled_guard_results(records, control_waiver=True, paired_control=paired_control)
+        attacks, attack_failed = _pooled_attack_results(records, paired_control=paired_control)
         pooled.update(attacks)
         hard_failed: list[str] = []
         dataset_unmeasured: list[str] = []
@@ -720,8 +765,8 @@ def _real_holdout_privacy(fidelity_records: Sequence[dict[str, Any]]) -> dict[st
     return {"datasets": datasets, "failed": sorted(failed), "unmeasured": sorted(unmeasured)}
 
 
-def _pooled_attack_results(
-    fidelity_records: Sequence[dict[str, Any]],
+def _pooled_attack_results(  # noqa: PLR0915
+    fidelity_records: Sequence[dict[str, Any]], *, paired_control: bool = False
 ) -> tuple[dict[str, Any], list[str]]:
     """Returns pooled candidate attack estimates and labels that fail the pooled/control/backstop rules."""
     grouped: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
@@ -780,28 +825,42 @@ def _pooled_attack_results(
             signal = point
             threshold_fails = point.point > 0.05 and point.low > 0
             detail = {**point.to_dict(), "threshold_fails": threshold_fails}
-        comparable = all(
-            by_seed[seed].get(field) is not None and control_by_seed[seed].get(field) is not None
-            for seed in shared_seeds
-        )
+        difference = _control_difference(by_seed, control_by_seed, shared_seeds, field)
+        comparable = difference is not None
         shared_candidate = [float(by_seed[seed][field]) for seed in shared_seeds] if comparable else []
         shared_control = [float(control_by_seed[seed][field]) for seed in shared_seeds] if comparable else []
         control_signal = _seed_pool(shared_control) if shared_control and comparable else None
         candidate_signal = _seed_pool(shared_candidate) if shared_candidate and comparable else signal
-        exceeds_control = control_signal is None or candidate_signal.point > control_signal.point
+        exceeds_control = (
+            difference is None or difference.low > 0
+            if paired_control
+            else control_signal is None or candidate_signal.point > control_signal.point
+        )
         threshold_failed = threshold_fails and (not full_control_coverage or exceeds_control)
         backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= set(shared_seeds)
-        backstop_failed = backstop and (not backstop_covered or exceeds_control)
+        backstop_difference = (
+            _control_difference(by_seed, control_by_seed, backstop_seeds, field) if backstop_covered else None
+        )
+        backstop_exceeds_control = (
+            backstop_difference is None or backstop_difference.low > 0 if paired_control else exceeds_control
+        )
+        backstop_failed = backstop and (not backstop_covered or backstop_exceeds_control)
         group_failed = threshold_failed or backstop_failed
         label = f"{dataset}/{name}"
         output[label] = {
             **detail,
             "control": control_signal.to_dict() if control_signal else None,
-            "control_comparison": "candidate pooled point > baseline pooled point (strict)",
+            "control_difference": difference.to_dict() if difference else None,
+            "control_comparison": (
+                "paired candidate-minus-baseline seed difference CI low > 0"
+                if paired_control
+                else "candidate pooled point > baseline pooled point (strict)"
+            ),
             "control_measured_seeds": shared_seeds,
             "control_covers_candidate": full_control_coverage,
             "backstop_seeds": sorted(backstop_seeds),
             "backstop_covered": backstop_covered,
+            "backstop_control_difference": backstop_difference.to_dict() if backstop_difference else None,
             "exceeds_control": exceeds_control,
             "backstop": backstop,
             "failed": group_failed,
