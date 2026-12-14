@@ -652,13 +652,16 @@ def test_top_values_require_90_percent_coverage(spark: SparkSession, common: int
     assert (top_values.top_values is not None) is emitted
 
 
-def test_high_dimensional_string_literals_are_suppressed_as_a_linkage_set(spark: SparkSession) -> None:
+def test_high_dimensional_k_safe_constants_pass_default_linkage_checks(spark: SparkSession) -> None:
     schema = ", ".join(f"c{index} string" for index in range(17))
     frame = spark.createDataFrame([tuple(f"value-{index}" for index in range(17))] * 10, schema)
 
     columns = profile_dataframe("t", frame).tables[0].columns
 
-    assert all(column.string is not None and column.string.top_values is None for column in columns)
+    assert all(column.string is not None and column.string.top_values is not None for column in columns)
+    assert all(
+        column.string.top_values[0].frequency == 1.0 for column in columns if column.string and column.string.top_values
+    )
 
 
 @pytest.mark.parametrize(

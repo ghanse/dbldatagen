@@ -1,4 +1,4 @@
-"""Tests for the `categorical_structure` feature group: Cramér's V pairs and wide categorical levels."""
+"""Tests for default categorical structure: Cramér's V pairs and wide categorical levels."""
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -11,6 +11,7 @@ from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import engine as spark_engine
 from dbldatagen_profiler.engines.spark import profile_dataframe, profile_tables
+from dbldatagen_profiler.features import FEATURE_GROUPS
 from dbldatagen_profiler.model import (
     ColumnProfile,
     DependenceMethod,
@@ -30,8 +31,6 @@ from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
 
-ON = ["categorical_structure"]
-OTHERS = ["numeric_fidelity"]
 IDENTIFIERS = "identifier_statistics"
 
 
@@ -51,17 +50,14 @@ def test_categorical_structure_and_identifier_statistics_are_independent(spark: 
     rows = [(*row, f"t{position % 150}") for position, row in enumerate(_dependent_frame(spark).collect())]
     frame = spark.createDataFrame(rows, "tier string, channel string, flavor string, shade string, token string")
 
-    off = profile_dataframe("t", frame)
+    baseline = profile_dataframe("t", frame)
     identifiers = profile_dataframe("t", frame, features=[IDENTIFIERS])
-    categorical = profile_dataframe("t", frame, features=ON)
-    both = profile_dataframe("t", frame, features=[*ON, IDENTIFIERS])
 
-    assert _without_repetition(identifiers) == _json(off)
-    assert _without_repetition(both) == _json(categorical)
-    assert both.tables[0].dependencies == categorical.tables[0].dependencies
-    assert _json(both) != _json(identifiers)
+    assert baseline.tables[0].dependencies
+    assert _without_repetition(identifiers) == _json(baseline)
+    assert identifiers.tables[0].dependencies == baseline.tables[0].dependencies
+    assert _json(identifiers) != _json(baseline)
     assert identifiers.tables[0].columns[-1].repetition is not None
-    assert both.tables[0].columns[-1].repetition == identifiers.tables[0].columns[-1].repetition
 
 
 def _emitted(columns: Sequence[ColumnProfile]) -> list[str]:
@@ -94,7 +90,7 @@ def _wide_binary_frame(spark: SparkSession) -> DataFrame:
     return spark.createDataFrame(rows, schema)
 
 
-def test_flag_off_profiles_match_profiles_without_the_group(spark: SparkSession) -> None:
+def test_categorical_structure_is_default_and_independent_of_feature_flags(spark: SparkSession) -> None:
     struct = ", ".join(f"'c{index}', CAST(PMOD(HASH(id, {index}), 2) AS STRING)" for index in range(17))
     frames = [
         _dependent_frame(spark),
@@ -104,15 +100,21 @@ def test_flag_off_profiles_match_profiles_without_the_group(spark: SparkSession)
     for frame in frames:
         baseline = _json(profile_dataframe("t", frame))
         assert _json(profile_dataframe("t", frame, features=[])) == baseline
-        assert _json(profile_dataframe("t", frame, features=OTHERS)) == baseline
-        assert _json(profile_dataframe("t", frame, features=ON)) != baseline
+        for group in sorted(FEATURE_GROUPS - {"string_fidelity"}):
+            assert _json(profile_dataframe("t", frame, features=[group])) == baseline
 
-    assert _emitted(profile_dataframe("t", frames[1]).tables[0].columns) == []
-    assert _cramers(frames[0]) == {}
+    assert _emitted(profile_dataframe("t", frames[1]).tables[0].columns)
+    assert _cramers(frames[0])
+    string_profile = profile_dataframe("t", frames[0], features=["string_fidelity"])
+    default_profile = profile_dataframe("t", frames[0])
+    assert string_profile.tables[0].dependencies == default_profile.tables[0].dependencies
+    assert [column.string.top_values for column in string_profile.tables[0].columns if column.string] == [
+        column.string.top_values for column in default_profile.tables[0].columns if column.string
+    ]
 
 
 def test_emits_k_safe_cramers_v_for_a_dependent_full_support_pair(spark: SparkSession) -> None:
-    profile = profile_dataframe("t", _dependent_frame(spark), features=ON)
+    profile = profile_dataframe("t", _dependent_frame(spark))
     dependency = next(
         item for item in profile.tables[0].dependencies or [] if item.method == DependenceMethod.CRAMERS_V
     )
@@ -124,7 +126,7 @@ def test_emits_k_safe_cramers_v_for_a_dependent_full_support_pair(spark: SparkSe
         (left, right, 100 if "abc".index(left) == "xyz".index(right) else 20) for left in "abc" for right in "xyz"
     ]
     assert dependency.pair_residual_count == 0
-    assert _cramers(_dependent_frame(spark), features=ON) == actual
+    assert _cramers(_dependent_frame(spark)) == actual
 
 
 @pytest.mark.parametrize(
@@ -192,25 +194,25 @@ def test_cramers_v_is_emitted_for_exact_dependencies_but_withheld_for_rare_real_
         "letter string, upper string",
     )
 
-    actual = _cramers(exact, features=ON)
+    actual = _cramers(exact)
 
     assert list(actual) == [("country", "area")]
     assert actual[("country", "area")] == pytest.approx(1.0, abs=0.01)
-    assert _cramers(rare, features=ON) == {}
+    assert _cramers(rare) == {}
 
 
 def test_cramers_v_needs_emitted_values_and_respects_max_top_values(spark: SparkSession) -> None:
     frame = _dependent_frame(spark)
 
-    assert _cramers(frame, features=ON, detect_pii=False) == {}
-    assert _cramers(frame, features=ON, max_top_values=2) == {}
+    assert _cramers(frame, detect_pii=False) == {}
+    assert _cramers(frame, max_top_values=2) == {}
 
 
 @pytest.mark.parametrize("action", [PiiAction.SUBSTITUTE, PiiAction.KEEP])
 def test_cramers_v_skips_policy_named_columns(spark: SparkSession, action: PiiAction) -> None:
     policy = PiiPolicy(columns={"t.tier": PiiRule(action=action)})
 
-    assert _cramers(_dependent_frame(spark), features=ON, pii_policy=policy) == {}
+    assert _cramers(_dependent_frame(spark), pii_policy=policy) == {}
 
 
 def test_cramers_v_matches_bias_corrected_reference() -> None:
@@ -298,12 +300,12 @@ def test_cramers_pairs_are_capped(spark: SparkSession, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(spark_engine, "_pair_counts", recording)
 
-    assert _cramers(frame, features=ON) == _cramers(frame, features=ON)
+    assert _cramers(frame) == _cramers(frame)
     assert calls == [7, 7]
 
 
 def test_wide_level_admits_independent_columns_and_rejects_duplicates(spark: SparkSession) -> None:
-    columns = profile_dataframe("t", _wide_binary_frame(spark), features=ON).tables[0].columns
+    columns = profile_dataframe("t", _wide_binary_frame(spark)).tables[0].columns
 
     assert _emitted(columns) == [f"c{index}" for index in range(10)]
 
@@ -314,19 +316,17 @@ def test_wide_top_level_and_struct_levels_admit_independent_columns(spark: Spark
     struct = ", ".join(f"'c{index}', CAST(PMOD(HASH(id, {index}), 2) AS STRING)" for index in range(17))
     nested = spark.range(10_000).selectExpr(f"named_struct({struct}) AS record")
 
-    assert len(_emitted(profile_dataframe("wide", wide, features=ON).tables[0].columns)) == 30
-    (record,) = profile_dataframe("t", nested, features=ON).tables[0].columns
-    assert record.children is not None and len(_emitted(record.children)) == 17
+    assert len(_emitted(profile_dataframe("wide", wide).tables[0].columns)) == 30
     (record,) = profile_dataframe("t", nested).tables[0].columns
-    assert record.children is not None and _emitted(record.children) == []
+    assert record.children is not None and len(_emitted(record.children)) == 17
 
 
 def test_wide_level_uses_max_top_values_cap(spark: SparkSession) -> None:
     expressions = [f"CAST(PMOD(HASH(id, {index}), 3) AS STRING) AS c{index}" for index in range(17)]
     frame = spark.range(10_000).selectExpr(*expressions)
 
-    assert len(_emitted(profile_dataframe("t", frame, features=ON).tables[0].columns)) == 17
-    assert _emitted(profile_dataframe("t", frame, features=ON, max_top_values=2).tables[0].columns) == []
+    assert len(_emitted(profile_dataframe("t", frame).tables[0].columns)) == 17
+    assert _emitted(profile_dataframe("t", frame, max_top_values=2).tables[0].columns) == []
 
 
 def _wide_fixture(row_count: int) -> tuple[dict[str, list[tuple[str, int]]], dict[str, int]]:
@@ -501,8 +501,8 @@ def test_candidates_with_too_many_unproven_partners_are_not_admitted(spark: Spar
     capped = spark.range(10_000).selectExpr(*strings, *flags[:16])
     over = spark.range(10_000).selectExpr(*strings, *flags)
 
-    assert len(_emitted(profile_dataframe("t", capped, features=ON).tables[0].columns)) == 17
-    assert _emitted(profile_dataframe("t", over, features=ON).tables[0].columns) == []
+    assert len(_emitted(profile_dataframe("t", capped).tables[0].columns)) == 17
+    assert _emitted(profile_dataframe("t", over).tables[0].columns) == []
 
 
 _COUNTRIES = ("France", "Germany", "Italy", "Japan", "Spain")
@@ -523,29 +523,23 @@ def _country_fk_tables(spark: SparkSession) -> dict[str, DataFrame]:
     }
 
 
-def test_flag_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSession) -> None:
+def test_default_keeps_k_safe_top_values_on_foreign_key_categoricals(spark: SparkSession) -> None:
     tables = _country_fk_tables(spark)
     privacy = PrivacyPolicy(min_value_count=10)
 
-    off = profile_tables(tables, privacy=privacy)
-    on = profile_tables(tables, privacy=privacy, features=ON)
-    by_off = {table.name: {column.name: column for column in table.columns} for table in off.tables}
-    by_on = {table.name: {column.name: column for column in table.columns} for table in on.tables}
+    profile = profile_tables(tables, privacy=privacy)
+    columns = {table.name: {column.name: column for column in table.columns} for table in profile.tables}
 
     assert any(
         relationship.child_table == "employees" and relationship.child_columns == ["country"]
-        for relationship in off.relationships or []
+        for relationship in profile.relationships or []
     )
-    assert by_off["employees"]["country"].string is not None
-    assert by_off["employees"]["country"].string.top_values is None
-    assert by_on["employees"]["country"].string is not None
-    assert [item.value for item in by_on["employees"]["country"].string.top_values or []] == list(_COUNTRIES)
-    assert all(item.frequency == pytest.approx(0.2) for item in by_on["employees"]["country"].string.top_values or [])
-    # Non-key categoricals already publish without the flag; the flag must not clear them.
-    assert by_off["employees"]["role"].string is not None
-    assert by_on["employees"]["role"].string is not None
-    assert [item.value for item in by_off["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
-    assert [item.value for item in by_on["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
+    assert columns["employees"]["country"].string is not None
+    assert [item.value for item in columns["employees"]["country"].string.top_values or []] == list(_COUNTRIES)
+    assert all(item.frequency == pytest.approx(0.2) for item in columns["employees"]["country"].string.top_values or [])
+    # Non-key categoricals retain their published values.
+    assert columns["employees"]["role"].string is not None
+    assert [item.value for item in columns["employees"]["role"].string.top_values or []] == ["cleaner", "owner"]
 
 
 def test_suppressed_foreign_key_keeps_cramers_v_without_pair_cells(spark: SparkSession) -> None:
@@ -559,7 +553,7 @@ def test_suppressed_foreign_key_keeps_cramers_v_without_pair_cells(spark: SparkS
         ),
     }
 
-    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10), features=ON)
+    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10))
     shipments = next(table for table in profile.tables if table.name == "shipments")
     columns = {column.name: column for column in shipments.columns}
     dependency = next(
@@ -574,7 +568,7 @@ def test_suppressed_foreign_key_keeps_cramers_v_without_pair_cells(spark: SparkS
     Profile.model_validate(profile.model_dump(), context={"strict": True})
 
 
-def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: SparkSession) -> None:
+def test_default_still_withholds_free_text_and_direct_identifier_literals(spark: SparkSession) -> None:
     tables = _country_fk_tables(spark)
     tables["employees"] = spark.createDataFrame(
         [
@@ -584,7 +578,7 @@ def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: Sp
         "employee_id long, country string, email string, notes string",
     )
 
-    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10), features=ON)
+    profile = profile_tables(tables, privacy=PrivacyPolicy(min_value_count=10))
     columns = {
         column.name: column for column in next(table for table in profile.tables if table.name == "employees").columns
     }
@@ -604,17 +598,25 @@ def test_flag_still_withholds_free_text_and_direct_identifier_literals(spark: Sp
     assert reviews["comment"].string is not None and reviews["comment"].string.top_values is None
 
 
-def test_flag_off_key_fk_top_values_match_unflagged_profiles(spark: SparkSession) -> None:
+def test_default_key_fk_top_values_are_independent_of_remaining_flags(spark: SparkSession) -> None:
     tables = _country_fk_tables(spark)
     privacy = PrivacyPolicy(min_value_count=10)
 
-    baseline = _json(profile_tables(tables, privacy=privacy))
+    default_profile = profile_tables(tables, privacy=privacy)
+    baseline = _json(default_profile)
+    string_profile = profile_tables(tables, privacy=privacy, features=["string_fidelity"])
+    assert [table.dependencies for table in string_profile.tables] == [
+        table.dependencies for table in default_profile.tables
+    ]
+    assert [
+        column.string.top_values for table in string_profile.tables for column in table.columns if column.string
+    ] == [column.string.top_values for table in default_profile.tables for column in table.columns if column.string]
     assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
-    assert _json(profile_tables(tables, privacy=privacy, features=OTHERS)) == baseline
-    assert _json(profile_tables(tables, privacy=privacy, features=ON)) != baseline
+    for group in sorted(FEATURE_GROUPS - {"string_fidelity"}):
+        assert _json(profile_tables(tables, privacy=privacy, features=[group])) == baseline
 
 
-def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:
+def test_default_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:
     """Id-named, short alphanumeric, UUID, and numeric-string FKs stay suppressed when k-safe."""
     privacy = PrivacyPolicy(min_value_count=10)
     customer_ids = [f"CUST-{index}" for index in range(5)]
@@ -645,7 +647,7 @@ def test_flag_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: Sp
         ),
     }
 
-    profile = profile_tables(tables, privacy=privacy, features=ON)
+    profile = profile_tables(tables, privacy=privacy)
     by_table = {table.name: {column.name: column for column in table.columns} for table in profile.tables}
     relationships = profile.relationships or []
 
@@ -712,7 +714,7 @@ def test_keep_categorical_fk_requires_non_key_like_parent_name() -> None:
 
 
 def _all_letter_fk_keep(child_name: str, parent_name: str, labels: Sequence[str]) -> bool:
-    """Unit helper: would `categorical_structure` keep all-letter top values for this FK pair?"""
+    """Unit helper: would default profiling keep all-letter top values for this FK pair?"""
     child = ColumnProfile(
         name=child_name,
         logical_type=LogicalType.STRING,
@@ -826,14 +828,9 @@ def test_suppress_key_literals_clears_non_allowlisted_all_letter_fks(column: str
         )
     ]
 
-    suppressed = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=True)
+    suppressed = spark_engine._suppress_key_literals([parent, child], relationships)
     by_table = {table.name: {item.name: item for item in table.columns} for table in suppressed}
     child_string = by_table["child"][column].string
     parent_string = by_table["parent"][column].string
     assert child_string is not None and child_string.top_values is None
     assert parent_string is not None and parent_string.top_values is None
-
-    off = spark_engine._suppress_key_literals([parent, child], relationships, keep_categorical_top_values=False)
-    off_string = next(item for item in off if item.name == "child").columns
-    off_child = next(item for item in off_string if item.name == column).string
-    assert off_child is not None and off_child.top_values is None

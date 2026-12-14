@@ -64,8 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="NAME",
-        help="Enable a feature group (string_fidelity, categorical_structure, numeric_fidelity, "
-        "identifier_statistics); repeatable.",
+        help="Enable a feature group (string_fidelity, numeric_fidelity, identifier_statistics); repeatable.",
     )
     profile.add_argument("-o", "--output", type=Path, required=True, help="Output profile JSON file.")
     profile.set_defaults(handler=_profile)

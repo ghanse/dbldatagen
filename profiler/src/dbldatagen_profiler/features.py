@@ -14,7 +14,6 @@ from collections.abc import Collection, Iterable
 FEATURE_GROUPS = frozenset(
     {
         "string_fidelity",
-        "categorical_structure",
         "numeric_fidelity",
         "identifier_statistics",
     }
