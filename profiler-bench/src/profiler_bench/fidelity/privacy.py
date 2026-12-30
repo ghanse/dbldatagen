@@ -107,12 +107,13 @@ from dbldatagen_profiler.model import (
     ValueFrequency,
     ValueTreatment,
 )
-from dbldatagen_profiler.model.profile import _DATE, _DECIMAL_RE, _TIME
+from dbldatagen_profiler.model.profile import _DATE, _DECIMAL_RE, _TIME, CompositionBin, TextComposition
 from profiler_bench.catalog.manifest import Manifest, Table
 from profiler_bench.fidelity import attacks, regex, stats
 from profiler_bench.fidelity.config import MetricsConfig, load_config
 from profiler_bench.fidelity.frames import ROW_FRAME, bounded, collect, identifier, leaf_kind, require_utc
 from profiler_bench.fidelity.scores import GuardCheck, PrivacyScore
+from profiler_bench.fidelity.text_composition import composition_violations
 from profiler_bench.fidelity.truth import (
     VALUE_LEAK_CATEGORIES,
     inference_secrets,
@@ -906,6 +907,8 @@ _OBJECT_FIELDS: dict[str, frozenset[str]] = {
     "NumericStats": frozenset(NumericStats.model_fields),
     "NumericValueFrequency": frozenset(NumericValueFrequency.model_fields),
     "StringStats": frozenset(StringStats.model_fields),
+    "TextComposition": frozenset(TextComposition.model_fields),
+    "CompositionBin": frozenset(CompositionBin.model_fields),
     "TemporalStats": frozenset(TemporalStats.model_fields),
     "BooleanStats": frozenset(BooleanStats.model_fields),
     "LengthStats": frozenset(LengthStats.model_fields),
@@ -1117,6 +1120,7 @@ _LIST_ITEM_FIELDS: dict[str, frozenset[str] | None] = {
     ".columns": _OBJECT_FIELDS["ColumnProfile"],
     ".children": _OBJECT_FIELDS["ColumnProfile"],
     ".patterns": _OBJECT_FIELDS["Pattern"],
+    **{f".{name}": _OBJECT_FIELDS["CompositionBin"] for name in TextComposition.model_fields},
     ".top_values": _OBJECT_FIELDS["ValueFrequency"],
     ".quantiles": _OBJECT_FIELDS["Quantile"],
     ".repetition": _OBJECT_FIELDS["RepetitionBucket"],
@@ -1140,6 +1144,7 @@ _NESTED_OBJECT_FIELDS = {
     "distinct_count": _OBJECT_FIELDS["DistinctCount"],
     "numeric": _OBJECT_FIELDS["NumericStats"],
     "string": _OBJECT_FIELDS["StringStats"],
+    "composition": _OBJECT_FIELDS["TextComposition"],
     "temporal": _OBJECT_FIELDS["TemporalStats"],
     "boolean": _OBJECT_FIELDS["BooleanStats"],
     "collection_length": _OBJECT_FIELDS["LengthStats"],
@@ -1171,7 +1176,7 @@ _CONSTRAINT_FIELDS = {
 _MODEL_CLASSES: tuple[type[BaseModel], ...] = (
     Profile, EngineInfo, PrivacyPolicy, SourceInfo, SamplingInfo, TableProfile, ColumnProfile, DistinctCount,
     RepetitionBucket, NumericStats, NumericValueFrequency, StringStats, TemporalStats, BooleanStats, LengthStats,
-    Pattern, ValueFrequency, Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
+    TextComposition, CompositionBin, Pattern, ValueFrequency, Quantile, Histogram, KeyCandidate, RangeConstraint, EnumerationConstraint, ComparisonConstraint,
     ExpressionConstraint, Dependency, Relationship, FanOutStats, RelationshipConditioning, ConditioningCell,
     ConditionedFanOutStats, ConditionedValue, ConditioningBin, Semantic, SemanticEvidence, SubstitutionDomain,
 )  # fmt: skip
@@ -1429,7 +1434,7 @@ def _walk_closed_strings(
     for key, value in node.items():
         child_path = f"{path}.{key}"
         if allowed_keys is not None and key not in allowed_keys and child_path not in domain_paths:
-            if not _is_non_string_scalar(value):
+            if ".composition" in path or not _is_non_string_scalar(value):
                 paths.append(child_path)
             continue
         _walk_closed_strings(
@@ -2181,6 +2186,7 @@ def _k_violations(
                 values = df.selectExpr(f"{identifier(constraint.column)} AS v")
                 literals = [str(v).lower() if isinstance(v, bool) else str(v) for v in constraint.values]
                 listed.append((f"{constraint.column} enumeration", values, literals))
+        violations.update(composition_violations(table, df, k, privacy=profile.privacy))
         violations.update(_pair_cell_k_violations(table, df, k))
         for label, values, literals in listed:
             counts = {

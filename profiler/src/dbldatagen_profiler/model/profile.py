@@ -26,7 +26,8 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.9.0"
+SPEC_VERSION = "0.10.0"
+BASE_SPEC_VERSION = "0.9.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -415,16 +416,112 @@ class ValueFrequency(_SpecModel):
     frequency: Fraction
 
 
+class CompositionBin(_SpecModel):
+    """Fixed-grid interval [lower, upper), with numeric mass and source-value support.
+
+    The first/last bins absorb observations beyond their outer edges. Bounds are public
+    grid boundaries selected only from cells supported by k source values. The last share cell includes 1.
+    Word-length counts count tokens; support counts distinct non-null source values.
+    """
+
+    lower: Annotated[float, Field(ge=0.0, strict=True, allow_inf_nan=False)]
+    upper: Annotated[float, Field(gt=0.0, strict=True, allow_inf_nan=False)]
+    count: Annotated[int, Field(ge=1, strict=True)]
+    support: Annotated[int, Field(ge=1, strict=True)]
+    lower_support: Annotated[int, Field(ge=1, strict=True)] | None = None
+    upper_support: Annotated[int, Field(ge=1, strict=True)] | None = None
+
+    @model_validator(mode="after")
+    def _bounds(self) -> CompositionBin:
+        if self.lower >= self.upper or self.support > self.count:
+            raise ValueError("composition interval requires lower < upper and support <= count")
+        return self
+
+
+class TextComposition(_SpecModel):
+    """Coarse numeric histograms for free text; no observed characters or words.
+
+    Shares use Python/Unicode letter, decimal-digit, whitespace and uppercase classes;
+    punctuation is the remaining characters. Words are non-whitespace runs.
+    """
+
+    letters: list[CompositionBin] = Field(min_length=1, max_length=16)
+    digits: list[CompositionBin] = Field(min_length=1, max_length=16)
+    whitespace: list[CompositionBin] = Field(min_length=1, max_length=16)
+    punctuation: list[CompositionBin] = Field(min_length=1, max_length=16)
+    uppercase: list[CompositionBin] = Field(min_length=1, max_length=16)
+    value_length: list[CompositionBin] = Field(min_length=1, max_length=32)
+    word_length: list[CompositionBin] | None = Field(default=None, min_length=1, max_length=32)
+    words_per_value: list[CompositionBin] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def _grids(self) -> TextComposition:
+        for name in type(self).model_fields:
+            bins = getattr(self, name)
+            grid = (
+                COMPOSITION_COUNT_GRID
+                if name in {"word_length", "words_per_value", "value_length"}
+                else COMPOSITION_SHARE_GRID
+            )
+            for index, item in enumerate(bins or []):
+                if item.lower not in grid or item.upper not in grid:
+                    raise ValueError("composition bounds must use the public grid")
+                if index and bins[index - 1].upper > item.lower:
+                    raise ValueError("composition intervals must be ordered and disjoint")
+        return self
+
+
+COMPOSITION_SHARE_GRID = (0.0, 0.000000001, 0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0)
+COMPOSITION_COUNT_GRID = tuple(
+    float(n)
+    for n in (
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        8,
+        10,
+        12,
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        80,
+        96,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16384,
+        65536,
+        1048576,
+        16777216,
+        2147483648,
+    )
+)
+
+
 class StringStats(_SpecModel):
     """Statistics for a string column.
 
     Attributes:
+        composition: Optional k-supported, numeric-only free-text composition histograms.
         length: Optional distribution of value lengths.
         patterns: Optional regular expressions with the fraction of values each one matches.
         top_values: Optional most frequent values; each value must occur in at
             least `privacy.min_value_count` rows.
     """
 
+    composition: TextComposition | None = None
     length: LengthStats | None = None
     patterns: list[Pattern] | None = None
     top_values: list[ValueFrequency] | None = None
@@ -1112,7 +1209,7 @@ class PrivacyPolicy(_SpecModel):
             regexes are checked by the benchmark's privacy guard, not by this model.
         extremes: Treatment of data extremes (default "exact"). When "suppressed", numeric and temporal `min` and
             `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set
-            `generalized_outer_edges`.
+            `generalized_outer_edges`; composition summaries may not appear.
         enumerations: Treatment of `top_values` and enumeration constraints (default "exact"). When "suppressed",
             none of them may appear.
         allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may
@@ -1442,6 +1539,62 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy, *, strict: 
                 )
 
 
+_COMPOSITION_IDENTIFIER_HINT = re.compile(
+    r"(^|_)(e_?mail|email_?address|phone|mobile|telephone|first_?name|last_?name|full_?name|person_?name|"
+    r"street|address|address_?line|ssn|national_?id|tax_?id|credit_?card|card_?number|pan|iban|ip|ip_?address|"
+    r"(?:account|customer|user|member)_?id|other_?pii|secret|token|api_?key|password|credential)($|_)"
+)
+
+
+def composition_semantics_allowed(column: ColumnProfile) -> bool:
+    """Returns whether explicitly classified free text clears the identifier-name privacy floor."""
+    name = re.sub(r"[^a-z0-9]+", "_", column.name.lower()).strip("_")
+    semantic = column.semantic
+    return bool(
+        semantic is not None
+        and semantic.sensitivity == Sensitivity.FREE_TEXT
+        and semantic.pii_class == PiiClass.FREE_TEXT_PII
+        and not _COMPOSITION_IDENTIFIER_HINT.search(name)
+    )
+
+
+def _check_composition_privacy(column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy) -> None:
+    composition = column.string.composition if column.string else None
+    if composition is None:
+        return
+    k = policy.min_value_count
+    if policy.extremes == ValueTreatment.SUPPRESSED:
+        raise ValueError("composition is forbidden when extremes are suppressed")
+    if not composition_semantics_allowed(column):
+        raise ValueError("composition requires free_text_pii without an identifier name hint")
+    if value_count is None:
+        raise ValueError("composition requires known source-value support")
+    non_null = round(value_count * (1 - column.null_fraction))
+    if non_null < k:
+        raise ValueError("composition requires at least k non-null values")
+    for name in type(composition).model_fields:
+        _check_composition_histogram(getattr(composition, name) or [], name, non_null, k)
+
+
+def _check_composition_histogram(bins: list[CompositionBin], name: str, non_null: int, k: int) -> None:
+    if not bins:
+        return
+    if any(item.support < k or item.support > non_null for item in bins):
+        raise ValueError("composition interval has invalid k support")
+    for edge, support in ((bins[0].lower_support, bins[0].support), (bins[-1].upper_support, bins[-1].support)):
+        if edge is None or not k <= edge <= support:
+            raise ValueError("composition outer edge cell has invalid k support")
+    if any(item.lower_support is not None for item in bins[1:]) or any(
+        item.upper_support is not None for item in bins[:-1]
+    ):
+        raise ValueError("composition edge support belongs only on outer bins")
+    if name != "word_length":
+        if any(item.support != item.count for item in bins):
+            raise ValueError("composition per-value support must equal count")
+        if sum(item.count for item in bins) != non_null:
+            raise ValueError("composition per-value counts must cover the non-null population")
+
+
 def _check_column_privacy(  # noqa: PLR0912
     column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy, *, strict: bool = False
 ) -> None:
@@ -1466,6 +1619,7 @@ def _check_column_privacy(  # noqa: PLR0912
                 f"column {column.name!r}: repetition buckets must each cover at least {k} distinct values: {sparse}"
             )
     string = column.string or StringStats()
+    _check_composition_privacy(column, value_count, policy)
     numeric_top_values = column.numeric.top_values if column.numeric else None
     _check_numeric_top_values_privacy(column, numeric_top_values, policy)
     if column.semantic is not None and column.semantic.sensitivity in {
