@@ -90,30 +90,16 @@ def test_real_manifests_validate() -> None:
 
 ENTITY_IDS = {
     "tpcds_sf1": {
-        "customer": ("c_customer_id", "c_current_cdemo_sk", "c_current_hdemo_sk"),
+        "customer": ("c_customer_id", "c_current_cdemo_sk"),
         "customer_address": ("ca_address_id",),
         "date_dim": ("d_date_id",),
-        "item": ("i_item_id", "i_brand_id", "i_class_id", "i_category_id", "i_manufact_id", "i_manager_id"),
-        "store_sales": ("ss_sold_time_sk", "ss_cdemo_sk", "ss_hdemo_sk", "ss_store_sk", "ss_promo_sk"),
-        "web_sales": (
-            "ws_sold_time_sk",
-            "ws_bill_cdemo_sk",
-            "ws_bill_hdemo_sk",
-            "ws_ship_cdemo_sk",
-            "ws_ship_hdemo_sk",
-            "ws_web_page_sk",
-            "ws_web_site_sk",
-            "ws_ship_mode_sk",
-            "ws_warehouse_sk",
-            "ws_promo_sk",
-        ),
+        "item": ("i_item_id",),
+        "store_sales": ("ss_cdemo_sk",),
+        "web_sales": ("ws_bill_cdemo_sk", "ws_ship_cdemo_sk"),
     },
     "wanderbricks": {
         "booking_updates": ("booking_id", "booking_update_id"),
-        "customer_support_logs": ("support_agent_id",),
-        "page_views": ("view_id",),
         "payments": ("payment_id", "booking_id"),
-        "reviews": ("review_id",),
     },
     "simulated_retail": {"sales": ("customer_id",), "sales_orders": ("customer_id", "order_number")},
 }

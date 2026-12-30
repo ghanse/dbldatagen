@@ -3,7 +3,8 @@
 Row counts, keys, and foreign keys were measured on the sources in November 2026. A documented key or foreign
 key is declared only when it holds in the data; the ones that do not are listed in COVERAGE.md. Identifier columns
 that are no declared key or foreign key (a key or reference that does not hold, or one to a table outside the
-dataset) are declared as `entity_ids`, so the discriminator leaves them out like keys.
+dataset) are declared as `entity_ids`, so the discriminator leaves them out like keys, when the profiler suppresses
+their values or they are near-unique; low-cardinality codes stay features.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ TPCDS = RealDataset(
                 "c_email_address string, c_last_review_date_sk int, c_last_review_date int"
             ),
             primary_key=("c_customer_sk",),
-            entity_ids=("c_customer_id", "c_current_cdemo_sk", "c_current_hdemo_sk"),
+            entity_ids=("c_customer_id", "c_current_cdemo_sk"),
             privacy={
                 "c_customer_id": "direct_identifier",
                 "c_first_name": "direct_identifier",
@@ -114,7 +115,7 @@ TPCDS = RealDataset(
                 "i_container string, i_manager_id int, i_product_name string"
             ),
             primary_key=("i_item_sk",),
-            entity_ids=("i_item_id", "i_brand_id", "i_class_id", "i_category_id", "i_manufact_id", "i_manager_id"),
+            entity_ids=("i_item_id",),
         ),
         RealTable(
             name="store_sales",
@@ -130,7 +131,7 @@ TPCDS = RealDataset(
                 "ss_net_profit decimal(7,2)"
             ),
             primary_key=("ss_item_sk", "ss_ticket_number"),
-            entity_ids=("ss_sold_time_sk", "ss_cdemo_sk", "ss_hdemo_sk", "ss_store_sk", "ss_promo_sk"),
+            entity_ids=("ss_cdemo_sk",),
             privacy={
                 "ss_sold_date_sk": "quasi_identifier",
                 "ss_quantity": "quasi_identifier",
@@ -155,18 +156,7 @@ TPCDS = RealDataset(
                 "ws_net_paid_inc_ship decimal(7,2), ws_net_paid_inc_ship_tax decimal(7,2), ws_net_profit decimal(7,2)"
             ),
             primary_key=("ws_item_sk", "ws_order_number"),
-            entity_ids=(
-                "ws_sold_time_sk",
-                "ws_bill_cdemo_sk",
-                "ws_bill_hdemo_sk",
-                "ws_ship_cdemo_sk",
-                "ws_ship_hdemo_sk",
-                "ws_web_page_sk",
-                "ws_web_site_sk",
-                "ws_ship_mode_sk",
-                "ws_warehouse_sk",
-                "ws_promo_sk",
-            ),
+            entity_ids=("ws_bill_cdemo_sk", "ws_ship_cdemo_sk"),
             privacy={
                 "ws_sold_date_sk": "quasi_identifier",
                 "ws_ship_date_sk": "quasi_identifier",
@@ -275,7 +265,6 @@ WANDERBRICKS = RealDataset(
             "created_at string, messages array<struct<message:string,sender:string,sentiment:string,timestamp:string>>, "
             "support_agent_id string, ticket_id string, user_id bigint",
             ("ticket_id",),
-            entity_ids=("support_agent_id",),
             privacy={"messages.element.message": "free_text"},
         ),
         RealTable(
@@ -328,7 +317,6 @@ WANDERBRICKS = RealDataset(
             500_000,
             "device_type string, page_url string, property_id bigint, referrer string, timestamp timestamp, "
             "user_id bigint, view_id bigint",
-            entity_ids=("view_id",),
             privacy={
                 "device_type": "quasi_identifier",
                 "timestamp": "quasi_identifier",
@@ -386,7 +374,6 @@ WANDERBRICKS = RealDataset(
             99_793,
             "booking_id bigint, comment string, created_at timestamp, is_deleted boolean, property_id bigint, "
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
-            entity_ids=("review_id",),
             privacy={"comment": "free_text"},
             inference_secrets=("rating",),
         ),
