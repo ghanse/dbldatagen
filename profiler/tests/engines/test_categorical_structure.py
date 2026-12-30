@@ -100,17 +100,11 @@ def test_categorical_structure_is_default_and_independent_of_feature_flags(spark
     for frame in frames:
         baseline = _json(profile_dataframe("t", frame))
         assert _json(profile_dataframe("t", frame, features=[])) == baseline
-        for group in sorted(FEATURE_GROUPS - {"string_fidelity"}):
+        for group in sorted(FEATURE_GROUPS):
             assert _json(profile_dataframe("t", frame, features=[group])) == baseline
 
     assert _emitted(profile_dataframe("t", frames[1]).tables[0].columns)
     assert _cramers(frames[0])
-    string_profile = profile_dataframe("t", frames[0], features=["string_fidelity"])
-    default_profile = profile_dataframe("t", frames[0])
-    assert string_profile.tables[0].dependencies == default_profile.tables[0].dependencies
-    assert [column.string.top_values for column in string_profile.tables[0].columns if column.string] == [
-        column.string.top_values for column in default_profile.tables[0].columns if column.string
-    ]
 
 
 def test_emits_k_safe_cramers_v_for_a_dependent_full_support_pair(spark: SparkSession) -> None:
@@ -602,17 +596,9 @@ def test_default_key_fk_top_values_are_independent_of_remaining_flags(spark: Spa
     tables = _country_fk_tables(spark)
     privacy = PrivacyPolicy(min_value_count=10)
 
-    default_profile = profile_tables(tables, privacy=privacy)
-    baseline = _json(default_profile)
-    string_profile = profile_tables(tables, privacy=privacy, features=["string_fidelity"])
-    assert [table.dependencies for table in string_profile.tables] == [
-        table.dependencies for table in default_profile.tables
-    ]
-    assert [
-        column.string.top_values for table in string_profile.tables for column in table.columns if column.string
-    ] == [column.string.top_values for table in default_profile.tables for column in table.columns if column.string]
+    baseline = _json(profile_tables(tables, privacy=privacy))
     assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
-    for group in sorted(FEATURE_GROUPS - {"string_fidelity"}):
+    for group in sorted(FEATURE_GROUPS):
         assert _json(profile_tables(tables, privacy=privacy, features=[group])) == baseline
 
 

@@ -47,12 +47,12 @@ def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None
             "--baseline-features",
             "numeric_fidelity",
             "--candidate-features",
-            "string_fidelity,numeric_fidelity",
+            "identifier_statistics,numeric_fidelity",
         ],
     )
     args = client._arguments()
     assert args.baseline_features == "numeric_fidelity"
-    assert args.candidate_features == "string_fidelity,numeric_fidelity"
+    assert args.candidate_features == "identifier_statistics,numeric_fidelity"
 
 
 def test_main_rejects_non_contiguous_seeds(monkeypatch: pytest.MonkeyPatch) -> None:

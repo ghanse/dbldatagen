@@ -148,12 +148,14 @@ def _comparable(profile: Profile, key_columns: frozenset[tuple[str, str]] = froz
 
 
 def _drop_batch_only_string_stats(data: object) -> None:
-    """Drops string statistics that the mergeable streaming state does not retain (top values and patterns)."""
+    """Drops batch-only string statistics: top values, patterns, and length stddev (streaming does not emit them)."""
     if isinstance(data, dict):
         string = data.get("string")
         if isinstance(string, dict):
             string["top_values"] = None
             string["patterns"] = None
+            if isinstance(string.get("length"), dict):
+                string["length"]["stddev"] = None
         for value in data.values():
             _drop_batch_only_string_stats(value)
     elif isinstance(data, list):

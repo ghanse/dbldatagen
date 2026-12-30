@@ -227,8 +227,6 @@ def shapes_from_counts(
     index: int,
     k: int,
     excluded: Sequence[tuple[str, int]] = (),
-    *,
-    split_runs: bool = False,
 ) -> list[Shape]:
     """Returns the shapes of one expression from its shape-key counts, without the `excluded` value counts.
 
@@ -243,7 +241,6 @@ def shapes_from_counts(
         index: Expression index used in the aggregate aliases.
         k: Fewest rows a shape must cover.
         excluded: Values and their exact counts to leave out, such as the column's emitted top values.
-        split_runs: Whether each token sequence may split once by run length (see `_split_runs`).
 
     Returns:
         At most `4 * MAX_PATTERNS` shapes per level with at least `k` rows, by count and then tokens, then the
@@ -256,9 +253,7 @@ def shapes_from_counts(
         fine = _without_rare_short_codes(fine, counts[SHORT], k)
         domains = _domain_shapes(fine, counts[COARSE], counts[DOMAIN] or {}, k)
         counts[FINE] = fine
-    return [
-        shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k, split_runs=split_runs)
-    ] + domains
+    return [shape for level in (FINE, COARSE) for shape in _merge_keys(level, counts[level] or {}, k)] + domains
 
 
 def _domain_shapes(
@@ -499,7 +494,7 @@ def _exact_counts(items: object, keyed: object) -> dict[str, int] | None:
     return counts if sum(counts.values()) == keyed else None
 
 
-def _merge_keys(level: int, counts: Mapping[str, int], k: int, *, split_runs: bool = False) -> list[Shape]:
+def _merge_keys(level: int, counts: Mapping[str, int], k: int) -> list[Shape]:
     """Merges shape-key counts into shapes with the shortest and longest run at each position."""
     grouped: dict[str, list[tuple[list[int], int, set[int]]]] = {}
     for key, count in counts.items():
@@ -520,7 +515,7 @@ def _merge_keys(level: int, counts: Mapping[str, int], k: int, *, split_runs: bo
             variant=variant,
         )
         for tokens, entries in grouped.items()
-        for variant, part in enumerate(_split_runs(entries, k) if split_runs else [entries])
+        for variant, part in enumerate(_split_runs(entries, k))
         if sum(count for _, count, _ in part) >= k
     ]
     return sorted(shapes, key=lambda shape: (-shape.count, shape.tokens))[: 4 * MAX_PATTERNS]

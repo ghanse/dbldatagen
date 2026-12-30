@@ -247,7 +247,7 @@ def test_identical_builds_require_matching_features() -> None:
     }
     different_features = {
         **same_features,
-        "candidate_features": ["string_fidelity"],
+        "candidate_features": ["identifier_statistics"],
     }
     assert identical_profiler_builds(same_features) is True
     assert identical_profiler_builds(different_features) is False
