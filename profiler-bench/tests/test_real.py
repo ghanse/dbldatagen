@@ -8,7 +8,7 @@ import pyarrow as pa
 import pytest
 from pyspark.sql import SparkSession
 
-from profiler_bench.catalog import DATASETS, REAL_DATASETS, verify
+from profiler_bench.catalog import DATASETS, REAL_DATASETS, generate, verify
 from profiler_bench.catalog.__main__ import main
 from profiler_bench.catalog.manifest import ForeignKey
 from profiler_bench.catalog.real import (
@@ -25,6 +25,7 @@ from profiler_bench.catalog.real import (
 )
 from profiler_bench.catalog.real_datasets import WANDERBRICKS
 from profiler_bench.catalog.store import META_FILE, write_instance
+from profiler_bench.fidelity.reconstruction import declared_identifiers, discriminator_identifiers
 
 
 ENV = (WAREHOUSE_ENV, PROFILE_ENV, "DATABRICKS_HOST", "DATABRICKS_TOKEN", "DATABRICKS_CONFIG_PROFILE")
@@ -85,6 +86,35 @@ def test_real_manifests_validate() -> None:
             assert spec.sql.startswith(f"SELECT * FROM {spec.source} ORDER BY ")
             assert all(c.distribution is None and not c.formats for c in table.columns)
     assert REAL_DATASETS["tpcds_sf1"].manifest().table("date_dim").privacy_role == "calendar"
+
+
+ENTITY_IDS = {
+    "tpcds_sf1": {
+        "customer": ("c_customer_id", "c_current_cdemo_sk"),
+        "customer_address": ("ca_address_id",),
+        "date_dim": ("d_date_id",),
+        "item": ("i_item_id",),
+        "store_sales": ("ss_cdemo_sk",),
+        "web_sales": ("ws_bill_cdemo_sk", "ws_ship_cdemo_sk"),
+    },
+    "wanderbricks": {
+        "booking_updates": ("booking_id", "booking_update_id"),
+        "payments": ("payment_id", "booking_id"),
+    },
+    "simulated_retail": {"sales": ("customer_id",), "sales_orders": ("customer_id", "order_number")},
+}
+
+
+def test_entity_ids_are_declared_and_left_out_of_the_discriminator() -> None:
+    for dataset in REAL_DATASETS.values():
+        truth = dataset.manifest()
+        found = {t.name: t.entity_ids for t in truth.tables if t.entity_ids}
+        assert found == ENTITY_IDS.get(dataset.name, {}), dataset.name
+        for table in truth.tables:
+            keys = declared_identifiers(table, truth.foreign_keys)
+            assert not keys & set(table.entity_ids), table.name
+            assert discriminator_identifiers(table, truth.foreign_keys) == keys | set(table.entity_ids)
+    assert not any(t.entity_ids for d in DATASETS.values() for t in generate(d, "xs", 0)[1].tables)
 
 
 def test_real_attack_declarations_load_and_exclude_calendar_tables() -> None:
