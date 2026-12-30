@@ -4,6 +4,7 @@ import json
 import math
 import os
 import stat
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 import jsonschema
 import pyspark
 import pytest
-from pyspark.errors import StreamingQueryException
+from pyspark.errors import AnalysisException, StreamingQueryException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -59,6 +60,9 @@ SCHEMA = (
 INT64_MAX = 2**63 - 1
 DECIMAL38_MAX = Decimal("9" * 38)
 DECIMAL38_MIN = Decimal("-" + "9" * 38)
+# UC Volume / cloud FS listings can lag Spark writes; wait instead of assuming instant visibility.
+_FILE_WAIT_SECONDS = 60.0
+_FILE_POLL_SECONDS = 0.05
 
 
 def _rows(count: int = 150) -> list[tuple[Any, ...]]:
@@ -81,16 +85,51 @@ def _rows(count: int = 150) -> list[tuple[Any, ...]]:
     ]
 
 
+def _parquet_files(path: Path) -> set[Path]:
+    return set(path.glob("*.parquet")) if path.exists() else set()
+
+
+def _await_new_parquet(path: Path, before: set[Path], count: int = 1) -> set[Path]:
+    """Waits until `count` new `*.parquet` files are visible after a Spark write."""
+    deadline = time.monotonic() + _FILE_WAIT_SECONDS
+    newest: set[Path] = set()
+    while time.monotonic() < deadline:
+        newest = _parquet_files(path) - before
+        if len(newest) >= count:
+            return newest
+        time.sleep(_FILE_POLL_SECONDS)
+    raise TimeoutError(
+        f"timed out waiting for {count} new parquet file(s) under {path}; saw {sorted(p.name for p in newest)}"
+    )
+
+
+def _await_spark_parquet_files(spark: SparkSession, path: Path, count: int) -> None:
+    """Waits until Spark's file listing sees at least `count` parquet inputs (same view as readStream)."""
+    deadline = time.monotonic() + _FILE_WAIT_SECONDS
+    seen = 0
+    while time.monotonic() < deadline:
+        try:
+            seen = len(spark.read.parquet(str(path)).inputFiles())
+        except (AnalysisException, OSError):
+            seen = 0
+        if seen >= count:
+            return
+        time.sleep(_FILE_POLL_SECONDS)
+    raise TimeoutError(f"timed out waiting for Spark to list {count} parquet file(s) under {path}; saw {seen}")
+
+
 def _write_files(frames: list[DataFrame], path: Path) -> None:
     """Writes each frame as one parquet file, with modification times in list order after any existing files."""
-    offset = len(list(path.glob("*.parquet"))) if path.exists() else 0
+    offset = len(_parquet_files(path))
+    spark = frames[0].sparkSession
     for index, frame in enumerate(frames):
-        before = set(path.glob("*.parquet")) if path.exists() else set()
+        before = _parquet_files(path)
         frame.coalesce(1).write.mode("append").parquet(str(path))
         moment = 1_700_000_000 + offset + index
-        for file in set(path.glob("*.parquet")) - before:
-            ordered = file.rename(path / f"b{offset + index:06d}.parquet")
-            os.utime(ordered, (moment, moment))
+        (file,) = _await_new_parquet(path, before)
+        ordered = file.rename(path / f"b{offset + index:06d}.parquet")
+        os.utime(ordered, (moment, moment))
+    _await_spark_parquet_files(spark, path, offset + len(frames))
 
 
 def _write_splits(df: DataFrame, path: Path, splits: int) -> None:
@@ -111,6 +150,8 @@ def _run(
     pii_warmup_rows: int = PII_WARMUP_ROWS,
     max_files: int = 1,
 ) -> Profile:
+    # availableNow terminates once the source listing is exhausted; wait until Spark sees every file first.
+    _await_spark_parquet_files(spark, path, len(_parquet_files(path)))
     profiler = StreamingProfiler(
         {"t": _stream(spark, path, spark.read.parquet(str(path)).schema, max_files)},
         checkpoint_dir=checkpoint,
@@ -118,7 +159,7 @@ def _run(
         pii_warmup_rows=pii_warmup_rows,
     )
     profiler.start()
-    profiler.await_termination()
+    assert profiler.await_termination(), "availableNow stream did not finish processing the bounded source"
     profiler.stop()
     return profiler.profile()
 
@@ -367,13 +408,14 @@ def test_frozen_pii_labels_do_not_depend_on_batch_boundaries(spark: SparkSession
 
 def _write_earlier_file(frame: DataFrame, path: Path) -> Path:
     """Writes `frame` as one parquet file whose name and modification time sort before every existing file."""
-    before = set(path.glob("*.parquet"))
+    before = _parquet_files(path)
     frame.coalesce(1).write.mode("append").parquet(str(path))
-    (written,) = set(path.glob("*.parquet")) - before
+    (written,) = _await_new_parquet(path, before)
     earlier = written.rename(path / "a0.parquet")
     moment = min(file.stat().st_mtime for file in before) - 1
     os.utime(earlier, (moment, moment))
     assert earlier.name < min(file.name for file in before)
+    _await_spark_parquet_files(frame.sparkSession, path, len(before) + 1)
     return earlier
 
 
