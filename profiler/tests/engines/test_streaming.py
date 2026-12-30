@@ -62,7 +62,7 @@ INT64_MAX = 2**63 - 1
 DECIMAL38_MAX = Decimal("9" * 38)
 DECIMAL38_MIN = Decimal("-" + "9" * 38)
 # UC Volume / cloud FS listings can lag Spark writes; wait instead of assuming instant visibility.
-_FILE_WAIT_SECONDS = 60.0
+_FILE_WAIT_SECONDS = 180.0
 _FILE_POLL_SECONDS = 0.05
 
 
@@ -91,11 +91,21 @@ def _parquet_files(path: Path) -> set[Path]:
 
 
 def _normalize_fs_path(path: str | Path) -> str:
-    """Normalizes local and `file:` URIs so Spark `inputFiles()` can be compared to writer paths."""
+    """Normalizes local, `file:`, and `dbfs:` URIs so Spark `inputFiles()` can be compared to writer paths."""
     text = os.fspath(path)
-    if text.startswith("file:"):
+    if text.startswith(("file:", "dbfs:")):
         text = unquote(urlparse(text).path)
     return os.path.realpath(text)
+
+
+def test_normalize_fs_path() -> None:
+    volume = "/Volumes/cat/sch/vol/part-0000.parquet"
+    local = "/tmp/part-0000.parquet"
+    assert _normalize_fs_path(f"dbfs:{volume}") == os.path.realpath(volume)
+    assert _normalize_fs_path(f"file:{local}") == os.path.realpath(local)
+    assert _normalize_fs_path(f"file://{local}") == os.path.realpath(local)
+    assert _normalize_fs_path(volume) == os.path.realpath(volume)
+    assert _normalize_fs_path(Path(local)) == os.path.realpath(local)
 
 
 def _await_new_parquet(path: Path, before: set[Path], count: int = 1) -> set[Path]:
