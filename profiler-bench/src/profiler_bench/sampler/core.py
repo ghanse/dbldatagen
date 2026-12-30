@@ -40,6 +40,7 @@ from dbldatagen_profiler.model import (
     parse_temporal,
 )
 
+from .composition import draw_text
 from .report import ReportBuilder, SampleReport
 from .strings import StringMixture, string_mixture
 
@@ -991,6 +992,17 @@ def _string_values(
     column: ColumnProfile, count: int, rng: np.random.Generator, report: ReportBuilder, path: str
 ) -> list[str]:
     stats = column.string
+    if stats and stats.composition is not None:
+        report.add(path, "used", "string.composition")
+        for name in type(stats.composition).model_fields:
+            if getattr(stats.composition, name) is not None:
+                report.add(path, "used", f"string.composition.{name}")
+        if stats.length and stats.length.max is not None:
+            report.add(path, "used", "string.length")
+        return [
+            draw_text(stats.composition, rng, max_length=stats.length.max if stats.length else None)
+            for _ in range(count)
+        ]
     result: list[str] = []
     top_values = stats.top_values if stats and stats.top_values else []
     top_counts = [round(count * item.frequency) for item in top_values]
