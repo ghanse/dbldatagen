@@ -7,8 +7,9 @@ from pyspark.sql import SparkSession
 
 from dbldatagen_profiler.engines.spark.composition import _composition, _merge_bins
 from dbldatagen_profiler.engines.spark.engine import profile_dataframe
-from dbldatagen_profiler.model import dump_profile, load_profile
+from dbldatagen_profiler.model import PrivacyPolicy, ValueTreatment, dump_profile, load_profile
 from dbldatagen_profiler.model.profile import COMPOSITION_SHARE_GRID, TextComposition
+from dbldatagen_profiler.pii import PiiPolicy, PiiRule
 
 
 pytestmark = pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -18,7 +19,8 @@ def test_k_thinning() -> None:
     bins = _merge_bins(COMPOSITION_SHARE_GRID, [1, 2, 3, 4, 5, 6, 7, 11, 1], [1, 2, 3, 4, 5, 6, 7, 11, 1], 10)
     assert sum(b.count for b in bins) == 40
     assert all(b.support >= 10 for b in bins)
-    assert bins[0].lower == 0 and bins[-1].upper == 1
+    assert bins[0].lower == 0.6 and bins[-1].upper == 0.8
+    assert bins[0].lower_support == bins[-1].upper_support == 11
 
 
 def test_composition_counts_and_tiny_suppression(spark: SparkSession) -> None:
@@ -35,8 +37,7 @@ def test_composition_counts_and_tiny_suppression(spark: SparkSession) -> None:
     assert thinned is not None and thinned.word_length is None
     varied = spark.createDataFrame([("a",)] * 9 + [("bb",)] * 9, ["comment"])
     merged = _composition(varied, varied.comment, 10)
-    assert merged is not None and merged.word_length is not None
-    assert len(merged.word_length) == 1 and merged.word_length[0].support == 18
+    assert merged is None  # No individual value-length cell has k source values.
     controls = spark.createDataFrame([("hi\x1c42\x1fA",)] * 10, ["comment"])
     control_shape = _composition(controls, controls.comment, 10)
     assert control_shape is not None
@@ -72,3 +73,69 @@ def test_numeric_only(bad: object) -> None:
     data = {name: [bucket] for name in TextComposition.model_fields if name != "word_length"}
     with pytest.raises(ValueError):
         TextComposition.model_validate(data, context={"strict": True})
+
+
+@pytest.mark.parametrize("action", ["suppress", "drop"])
+def test_pii_policy_excludes_composition(action: str, spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Hello there, call 1234567890 please!",)] * 20, ["comment"])
+    policy = PiiPolicy(columns={"t.comment": PiiRule.model_validate({"action": action})})
+    profile = profile_dataframe("t", frame, features={"text_composition"}, pii_policy=policy)
+    assert profile.tables[0].columns[0].string is not None
+    assert profile.tables[0].columns[0].string.composition is None
+
+
+def test_single_value_tails_do_not_set_edges(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("abcd efgh",)] * 19 + [("9" * 3000,)], ["comment"])
+    composition = _composition(frame, frame.comment, 10)
+    assert composition is not None and composition.word_length is not None
+    assert composition.digits[-1].upper == 1e-9
+    assert composition.word_length[-1].upper == 5
+    assert composition.value_length[-1].upper == 10
+    assert sum(b.count for b in composition.word_length) == 39
+    for name in type(composition).model_fields:
+        bins = getattr(composition, name)
+        assert bins[0].lower_support >= 10 and bins[-1].upper_support >= 10
+
+
+def test_suppressed_extremes_and_strict_edge_validation(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Hello there, call 1234567890 please!",)] * 20, ["comment"])
+    profile = profile_dataframe("t", frame, features={"text_composition"})
+    data = profile.model_dump(mode="json")
+    field = data["tables"][0]["columns"][0]["string"]["composition"]["letters"][0]
+    field["lower_support"] = 1
+    with pytest.raises(ValueError, match="outer edge cell"):
+        load_profile(data, strict=True)
+    data = profile.model_dump(mode="json")
+    field = data["tables"][0]["columns"][0]["string"]["composition"]["letters"][0]
+    field["support"] -= 1
+    field["lower_support"] -= 1
+    field["upper_support"] -= 1
+    with pytest.raises(ValueError, match="support must equal count"):
+        load_profile(data, strict=True)
+    data = profile.model_dump(mode="json")
+    data["privacy"]["extremes"] = "suppressed"
+    with pytest.raises(ValueError, match="extremes are suppressed"):
+        load_profile(data, strict=True)
+    suppressed = profile_dataframe(
+        "t", frame, features={"text_composition"}, privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED)
+    )
+    assert suppressed.tables[0].columns[0].string is not None
+    assert suppressed.tables[0].columns[0].string.composition is None
+
+
+@pytest.mark.parametrize("change", ["phone", "pii_class"])
+def test_identifier_name_and_class_floor(change: str, spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Hello there, call 1234567890 please!",)] * 20, ["comment"])
+    profile = profile_dataframe("t", frame, features={"text_composition"})
+    data = profile.model_dump(mode="json")
+    column = data["tables"][0]["columns"][0]
+    if change == "phone":
+        column["name"] = "phone"
+    else:
+        column["semantic"]["pii_class"] = "phone"
+    with pytest.raises(ValueError, match="free_text_pii"):
+        load_profile(data, strict=True)
+    renamed = frame.withColumnRenamed("comment", "phone")
+    excluded = profile_dataframe("t", renamed, features={"text_composition"})
+    assert excluded.tables[0].columns[0].string is not None
+    assert excluded.tables[0].columns[0].string.composition is None

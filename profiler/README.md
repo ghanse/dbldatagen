@@ -596,6 +596,8 @@ and uppercase shares, plus value lengths, token lengths and tokens per value (to
 Every interval has numeric `lower`, `upper`, `count`, and `support` fields. Intervals are half-open,
 except the last share interval includes 1. Token counts count occurrences; support counts source
 values, conservatively bounded when bins merge. Adjacent bins merge until support reaches
-`privacy.min_value_count`; tiny columns and unsupported token distributions are omitted. Bounds
-come from public grids, never observed extrema. No words or observed characters are published.
+`privacy.min_value_count`; tiny columns and unsupported token distributions are omitted. Outer bounds come from public grid cells supported by at least k source values. Values beyond
+these bounds are folded into the outer bins; `lower_support` and `upper_support` record the raw
+source-value support of the boundary cells. Composition is omitted when extremes are suppressed,
+when PII policy suppresses or drops the column, or when an identifier name hint is present. No words or observed characters are published.
 Profiles without the new field retain spec 0.9 and their existing output bytes.

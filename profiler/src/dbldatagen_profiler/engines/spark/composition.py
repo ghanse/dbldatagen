@@ -7,13 +7,15 @@ from itertools import pairwise
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
-from dbldatagen_profiler.model import PrivacyPolicy, Sensitivity, StringStats, TableProfile
+from dbldatagen_profiler.model import PrivacyPolicy, StringStats, TableProfile, ValueTreatment
 from dbldatagen_profiler.model.profile import (
     COMPOSITION_COUNT_GRID,
     COMPOSITION_SHARE_GRID,
     CompositionBin,
     TextComposition,
+    composition_semantics_allowed,
 )
+from dbldatagen_profiler.pii.policy import PiiPolicy, profile_statistics_allowed
 
 
 def _measurements(value: Column) -> dict[str, Column]:
@@ -40,11 +42,22 @@ def _merge_bins(
     """Merges neighbours using source-value support, never token mass.
 
     For token lengths the maximum is a conservative union-support lower bound.
-    All edges are public grid boundaries, never observed extrema.
+    Unsupported tails fold into cells with k source-value support; their cell edges bound the histogram.
     """
+    safe = [index for index, support in enumerate(supports) if support >= k]
+    if not safe:
+        return []
+    first, last = safe[0], safe[-1]
+    raw_supports = supports
+    counts, supports = counts.copy(), supports.copy()
+    counts[first] += sum(counts[:first])
+    counts[last] += sum(counts[last + 1 :])
+    supports[first] = counts[first] if disjoint else max(supports[: first + 1])
+    supports[last] = counts[last] if disjoint else max(supports[last:])
     result: list[CompositionBin] = []
-    start, mass, support, end = 0, 0, 0, 0
-    for index, (count, source_count) in enumerate(zip(counts, supports, strict=True)):
+    start, mass, support, end = first, 0, 0, first
+    for index in range(first, last + 1):
+        count, source_count = counts[index], supports[index]
         if count == 0:
             continue
         if mass == 0:
@@ -55,10 +68,8 @@ def _merge_bins(
         if support >= k:
             result.append(CompositionBin(lower=grid[start], upper=grid[end], count=mass, support=support))
             mass, support = 0, 0
-    if result and mass:
-        last = result.pop()
-        union = last.support + support if disjoint else max(last.support, support)
-        result.append(CompositionBin(lower=last.lower, upper=grid[end], count=last.count + mass, support=union))
+    result[0].lower_support = raw_supports[first]
+    result[-1].upper_support = raw_supports[last]
     return result
 
 
@@ -82,10 +93,6 @@ def _composition(df: DataFrame, value: Column, k: int) -> TextComposition | None
             expressions.extend(
                 [F.sum(size).alias(f"{name}_{index}_n"), F.sum((size > 0).cast("long")).alias(f"{name}_{index}_s")]
             )
-    token_sizes = F.size(measurements["word_length"])
-    expressions.extend(
-        [F.sum(token_sizes).alias("tokens"), F.sum((token_sizes > 0).cast("long")).alias("word_sources")]
-    )
     row = df.where(value.isNotNull()).agg(F.count(F.lit(1)).alias("n"), *expressions).first()
     if row is None or row["n"] < k:
         return None
@@ -103,16 +110,6 @@ def _composition(df: DataFrame, value: Column, k: int) -> TextComposition | None
             k,
             disjoint=name != "word_length",
         )
-        if name == "word_length" and not bins and int(row["word_sources"] or 0) >= k:
-            occupied = [i for i in range(len(grid) - 1) if row[f"{name}_{i}_n"]]
-            bins = [
-                CompositionBin(
-                    lower=grid[occupied[0]],
-                    upper=grid[occupied[-1] + 1],
-                    count=int(row["tokens"]),
-                    support=int(row["word_sources"]),
-                )
-            ]
         if bins:
             result[name] = bins
         elif name != "word_length":
@@ -120,12 +117,20 @@ def _composition(df: DataFrame, value: Column, k: int) -> TextComposition | None
     return TextComposition.model_validate(result, context={"strict": True})
 
 
-def with_composition(df: DataFrame, table: TableProfile, privacy: PrivacyPolicy) -> TableProfile:
+def with_composition(
+    df: DataFrame, table: TableProfile, privacy: PrivacyPolicy, pii_policy: PiiPolicy | None = None
+) -> TableProfile:
     """Adds aggregates to published top-level free text only, after PII suppression and key handling."""
+    if privacy.extremes == ValueTreatment.SUPPRESSED:
+        return table
     columns = []
     for source in table.columns:
         column = source
-        if column.string is not None and column.semantic and column.semantic.sensitivity == Sensitivity.FREE_TEXT:
+        if (
+            column.string is not None
+            and composition_semantics_allowed(column)
+            and profile_statistics_allowed(pii_policy, f"{table.name}.{column.name}", column.semantic)
+        ):
             composition = _composition(df, df[column.name], privacy.min_value_count)
             if composition is not None:
                 stats = column.string or StringStats()
