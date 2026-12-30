@@ -4,15 +4,17 @@ import json
 import math
 import os
 import stat
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import jsonschema
 import pyspark
 import pytest
-from pyspark.errors import StreamingQueryException
+from pyspark.errors import AnalysisException, StreamingQueryException
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
@@ -59,6 +61,9 @@ SCHEMA = (
 INT64_MAX = 2**63 - 1
 DECIMAL38_MAX = Decimal("9" * 38)
 DECIMAL38_MIN = Decimal("-" + "9" * 38)
+# UC Volume / cloud FS listings can lag Spark writes; wait instead of assuming instant visibility.
+_FILE_WAIT_SECONDS = 180.0
+_FILE_POLL_SECONDS = 0.05
 
 
 def _rows(count: int = 150) -> list[tuple[Any, ...]]:
@@ -81,21 +86,83 @@ def _rows(count: int = 150) -> list[tuple[Any, ...]]:
     ]
 
 
-def _write_files(frames: list[DataFrame], path: Path) -> None:
+def _parquet_files(path: Path) -> set[Path]:
+    return set(path.glob("*.parquet")) if path.exists() else set()
+
+
+def _normalize_fs_path(path: str | Path) -> str:
+    """Normalizes local, `file:`, and `dbfs:` URIs so Spark `inputFiles()` can be compared to writer paths."""
+    text = os.fspath(path)
+    if text.startswith(("file:", "dbfs:")):
+        text = unquote(urlparse(text).path)
+    return os.path.realpath(text)
+
+
+def test_normalize_fs_path() -> None:
+    volume = "/Volumes/cat/sch/vol/part-0000.parquet"
+    local = "/tmp/part-0000.parquet"
+    assert _normalize_fs_path(f"dbfs:{volume}") == os.path.realpath(volume)
+    assert _normalize_fs_path(f"file:{local}") == os.path.realpath(local)
+    assert _normalize_fs_path(f"file://{local}") == os.path.realpath(local)
+    assert _normalize_fs_path(volume) == os.path.realpath(volume)
+    assert _normalize_fs_path(Path(local)) == os.path.realpath(local)
+
+
+def _await_new_parquet(path: Path, before: set[Path], count: int = 1) -> set[Path]:
+    """Waits until `count` new `*.parquet` files are visible after a Spark write."""
+    deadline = time.monotonic() + _FILE_WAIT_SECONDS
+    newest: set[Path] = set()
+    while time.monotonic() < deadline:
+        newest = _parquet_files(path) - before
+        if len(newest) >= count:
+            return newest
+        time.sleep(_FILE_POLL_SECONDS)
+    raise TimeoutError(
+        f"timed out waiting for {count} new parquet file(s) under {path}; saw {sorted(p.name for p in newest)}"
+    )
+
+
+def _await_spark_parquet_files(spark: SparkSession, path: Path, expected: frozenset[Path] | set[Path]) -> None:
+    """Waits until Spark's file listing sees exactly the expected parquet inputs (same view as readStream)."""
+    want = {_normalize_fs_path(file) for file in expected}
+    deadline = time.monotonic() + _FILE_WAIT_SECONDS
+    seen: set[str] = set()
+    while time.monotonic() < deadline:
+        try:
+            seen = {_normalize_fs_path(file) for file in spark.read.parquet(str(path)).inputFiles()}
+        except (AnalysisException, OSError):
+            seen = set()
+        if seen == want:
+            return
+        time.sleep(_FILE_POLL_SECONDS)
+    raise TimeoutError(
+        f"timed out waiting for Spark to list {sorted(Path(p).name for p in want)} under {path}; "
+        f"saw {sorted(Path(p).name for p in seen)}"
+    )
+
+
+def _write_files(frames: list[DataFrame], path: Path) -> frozenset[Path]:
     """Writes each frame as one parquet file, with modification times in list order after any existing files."""
-    offset = len(list(path.glob("*.parquet"))) if path.exists() else 0
+    existing = _parquet_files(path)
+    offset = len(existing)
+    spark = frames[0].sparkSession
+    written: set[Path] = set()
     for index, frame in enumerate(frames):
-        before = set(path.glob("*.parquet")) if path.exists() else set()
+        before = _parquet_files(path)
         frame.coalesce(1).write.mode("append").parquet(str(path))
         moment = 1_700_000_000 + offset + index
-        for file in set(path.glob("*.parquet")) - before:
-            ordered = file.rename(path / f"b{offset + index:06d}.parquet")
-            os.utime(ordered, (moment, moment))
+        (file,) = _await_new_parquet(path, before)
+        ordered = file.rename(path / f"b{offset + index:06d}.parquet")
+        os.utime(ordered, (moment, moment))
+        written.add(ordered)
+    expected = frozenset(existing | written)
+    _await_spark_parquet_files(spark, path, expected)
+    return expected
 
 
-def _write_splits(df: DataFrame, path: Path, splits: int) -> None:
+def _write_splits(df: DataFrame, path: Path, splits: int) -> frozenset[Path]:
     """Writes `df` as `splits` parquet files, interleaving rows by id."""
-    _write_files([df.where(F.col("id") % splits == split) for split in range(splits)], path)
+    return _write_files([df.where(F.col("id") % splits == split) for split in range(splits)], path)
 
 
 def _stream(spark: SparkSession, path: Path, schema: T.StructType, max_files: int = 1) -> DataFrame:
@@ -106,11 +173,14 @@ def _run(
     spark: SparkSession,
     path: Path,
     checkpoint: Path,
+    expected_files: frozenset[Path] | set[Path],
     *,
     privacy: PrivacyPolicy | None = None,
     pii_warmup_rows: int = PII_WARMUP_ROWS,
     max_files: int = 1,
 ) -> Profile:
+    # availableNow terminates once the source listing is exhausted; wait until Spark sees every written file first.
+    _await_spark_parquet_files(spark, path, expected_files)
     profiler = StreamingProfiler(
         {"t": _stream(spark, path, spark.read.parquet(str(path)).schema, max_files)},
         checkpoint_dir=checkpoint,
@@ -118,7 +188,10 @@ def _run(
         pii_warmup_rows=pii_warmup_rows,
     )
     profiler.start()
-    profiler.await_termination()
+    timeout = int(_FILE_WAIT_SECONDS)
+    assert profiler.await_termination(
+        timeout=timeout
+    ), f"availableNow stream did not finish processing the bounded source within {timeout}s"
     profiler.stop()
     return profiler.profile()
 
@@ -231,9 +304,9 @@ def _distinct_counts(data: object) -> list[object]:
 @pytest.mark.parametrize("max_files", [10, 4, 1])
 def test_stream_matches_batch_profile(spark: SparkSession, tmp_path: Path, max_files: int) -> None:
     source = tmp_path / "source"
-    _write_splits(spark.createDataFrame(_rows(), SCHEMA), source, 10)
+    files = _write_splits(spark.createDataFrame(_rows(), SCHEMA), source, 10)
     batch = profile_dataframe("t", spark.read.parquet(str(source)))
-    stream = _run(spark, source, tmp_path / "checkpoint", max_files=max_files)
+    stream = _run(spark, source, tmp_path / "checkpoint", files, max_files=max_files)
     checkpoint = read_checkpoint(tmp_path / "checkpoint" / "t" / STATE_FILE)
     assert checkpoint.batches == ((0, math.ceil(10 / max_files) - 1),)
     _assert_matches_batch(batch, stream)
@@ -294,8 +367,8 @@ def test_restart_after_crash_gives_same_profile(
     spark: SparkSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persisted: bool
 ) -> None:
     source = tmp_path / "source"
-    _write_splits(spark.createDataFrame(_rows(60), SCHEMA), source, 3)
-    expected = _run(spark, source, tmp_path / "reference")
+    files = _write_splits(spark.createDataFrame(_rows(60), SCHEMA), source, 3)
+    expected = _run(spark, source, tmp_path / "reference", files)
     write = profiler_module.write_checkpoint
 
     def crash(path: Path, checkpoint: Checkpoint) -> None:
@@ -308,9 +381,9 @@ def test_restart_after_crash_gives_same_profile(
 
     monkeypatch.setattr(profiler_module, "write_checkpoint", crash)
     with pytest.raises(StreamingQueryException):
-        _run(spark, source, tmp_path / "checkpoint")
+        _run(spark, source, tmp_path / "checkpoint", files)
     monkeypatch.undo()
-    restarted = _run(spark, source, tmp_path / "checkpoint")
+    restarted = _run(spark, source, tmp_path / "checkpoint", files)
     assert restarted.tables[0].row_count == 60
     assert _comparable(restarted) == _comparable(expected)
 
@@ -318,29 +391,31 @@ def test_restart_after_crash_gives_same_profile(
 def test_mid_stream_snapshots_validate_against_json_schema(spark: SparkSession, tmp_path: Path) -> None:
     source, checkpoint = tmp_path / "source", tmp_path / "checkpoint"
     df = spark.createDataFrame(_rows(), SCHEMA)
-    _write_splits(df.where("id < 50"), source, 1)
+    files = _write_splits(df.where("id < 50"), source, 1)
     schema = spark.read.parquet(str(source)).schema
     empty = StreamingProfiler({"t": _stream(spark, source, schema)}, checkpoint_dir=checkpoint).profile()
-    first = _run(spark, source, checkpoint)
-    _write_splits(df.where("id >= 50"), source, 1)
-    final = _run(spark, source, checkpoint)
+    first = _run(spark, source, checkpoint, files)
+    files = _write_splits(df.where("id >= 50"), source, 1)
+    final = _run(spark, source, checkpoint, files)
     for snapshot in (empty, first, final):
         jsonschema.validate(json.loads(snapshot.model_dump_json()), profile_json_schema())
     assert [snapshot.tables[0].row_count for snapshot in (empty, first, final)] == [0, 50, 150]
 
 
-def _contacts(spark: SparkSession, path: Path) -> None:
+def _contacts(spark: SparkSession, path: Path) -> frozenset[Path]:
     """Writes 10 files of 20 rows: 100 email rows, then 100 rows of words."""
     rows = [(i, f"person{i}@example.com" if i < 100 else f"hello world {i % 5}") for i in range(200)]
     df = spark.createDataFrame(rows, "id int, contact string")
-    _write_files([df.where((F.col("id") >= start) & (F.col("id") < start + 20)) for start in range(0, 200, 20)], path)
+    return _write_files(
+        [df.where((F.col("id") >= start) & (F.col("id") < start + 20)) for start in range(0, 200, 20)], path
+    )
 
 
 def test_pii_labels_freeze_after_warmup(spark: SparkSession, tmp_path: Path) -> None:
     source = tmp_path / "source"
-    _contacts(spark, source)
-    frozen = _run(spark, source, tmp_path / "frozen", pii_warmup_rows=100)
-    unfrozen = _run(spark, source, tmp_path / "unfrozen")
+    files = _contacts(spark, source)
+    frozen = _run(spark, source, tmp_path / "frozen", files, pii_warmup_rows=100)
+    unfrozen = _run(spark, source, tmp_path / "unfrozen", files)
     frozen_label, unfrozen_label = (profile.tables[0].columns[1].semantic for profile in (frozen, unfrozen))
     assert frozen_label is not None and frozen_label.pii_class == PiiClass.EMAIL
     assert unfrozen_label is None
@@ -352,11 +427,11 @@ def test_pii_labels_freeze_after_warmup(spark: SparkSession, tmp_path: Path) -> 
 
 def test_frozen_pii_labels_do_not_depend_on_batch_boundaries(spark: SparkSession, tmp_path: Path) -> None:
     source = tmp_path / "source"
-    _contacts(spark, source)
+    files = _contacts(spark, source)
     frozen = []
     for max_files in (10, 4, 1):
         directory = tmp_path / f"checkpoint{max_files}"
-        _run(spark, source, directory, pii_warmup_rows=110, max_files=max_files)
+        _run(spark, source, directory, files, pii_warmup_rows=110, max_files=max_files)
         frozen.append(json.loads((directory / "t" / STATE_FILE).read_text(encoding="utf-8"))["pii"])
     assert frozen[0] is not None
     assert frozen[0]["semantics"]["contact"]["pii_class"] == "email"
@@ -365,16 +440,18 @@ def test_frozen_pii_labels_do_not_depend_on_batch_boundaries(spark: SparkSession
     assert frozen[2] == frozen[0]
 
 
-def _write_earlier_file(frame: DataFrame, path: Path) -> Path:
+def _write_earlier_file(frame: DataFrame, path: Path) -> frozenset[Path]:
     """Writes `frame` as one parquet file whose name and modification time sort before every existing file."""
-    before = set(path.glob("*.parquet"))
+    before = _parquet_files(path)
     frame.coalesce(1).write.mode("append").parquet(str(path))
-    (written,) = set(path.glob("*.parquet")) - before
+    (written,) = _await_new_parquet(path, before)
     earlier = written.rename(path / "a0.parquet")
     moment = min(file.stat().st_mtime for file in before) - 1
     os.utime(earlier, (moment, moment))
     assert earlier.name < min(file.name for file in before)
-    return earlier
+    expected = frozenset(before | {earlier})
+    _await_spark_parquet_files(frame.sparkSession, path, expected)
+    return expected
 
 
 @pytest.mark.parametrize(("warmup", "frozen_first"), [(40, True), (45, False)])
@@ -382,12 +459,12 @@ def test_warmup_set_is_arrival_order(spark: SparkSession, tmp_path: Path, warmup
     source, checkpoint = tmp_path / "source", tmp_path / "checkpoint"
     rows = [(i, f"person{i}@example.com") for i in range(40)] + [(i, f"hello world {i % 5}") for i in range(40, 60)]
     df = spark.createDataFrame(rows, "id int, contact string")
-    _write_files([df.where("id < 20"), df.where("id >= 20 and id < 40")], source)
-    first = _run(spark, source, checkpoint, pii_warmup_rows=warmup, max_files=10)
+    files = _write_files([df.where("id < 20"), df.where("id >= 20 and id < 40")], source)
+    first = _run(spark, source, checkpoint, files, pii_warmup_rows=warmup, max_files=10)
     state = json.loads((checkpoint / "t" / STATE_FILE).read_text(encoding="utf-8"))
     assert (state["pii"] is not None) == frozen_first
-    _write_earlier_file(df.where("id >= 40"), source)
-    final = _run(spark, source, checkpoint, pii_warmup_rows=warmup, max_files=10)
+    files = _write_earlier_file(df.where("id >= 40"), source)
+    final = _run(spark, source, checkpoint, files, pii_warmup_rows=warmup, max_files=10)
     state = json.loads((checkpoint / "t" / STATE_FILE).read_text(encoding="utf-8"))
     assert state["batches"] == [[0, 1]] and state["pii"] is not None and state["sample"] == []
     label = final.tables[0].columns[1].semantic
@@ -556,11 +633,11 @@ def test_empty_batches_and_all_null_columns_match_batch(spark: SparkSession, tmp
 
 def test_stream_matches_batch_in_non_utc_session(spark: SparkSession, tmp_path: Path) -> None:
     source = tmp_path / "source"
-    _write_splits(spark.createDataFrame(_rows(40), SCHEMA), source, 2)
+    files = _write_splits(spark.createDataFrame(_rows(40), SCHEMA), source, 2)
     previous = spark.conf.get("spark.sql.session.timeZone")
     spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
     try:
-        stream = _run(spark, source, tmp_path / "checkpoint")
+        stream = _run(spark, source, tmp_path / "checkpoint", files)
         batch = profile_dataframe("t", spark.read.parquet(str(source)))
         assert spark.conf.get("spark.sql.session.timeZone") == "America/Los_Angeles"
     finally:
@@ -572,8 +649,10 @@ def test_stream_matches_batch_in_non_utc_session(spark: SparkSession, tmp_path: 
 
 def test_snapshot_follows_suppressed_extremes(spark: SparkSession, tmp_path: Path) -> None:
     source = tmp_path / "source"
-    _write_splits(spark.createDataFrame(_rows(40), SCHEMA), source, 2)
-    profile = _run(spark, source, tmp_path / "checkpoint", privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED))
+    files = _write_splits(spark.createDataFrame(_rows(40), SCHEMA), source, 2)
+    profile = _run(
+        spark, source, tmp_path / "checkpoint", files, privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED)
+    )
     columns = {column.name: column for column in profile.tables[0].columns}
     assert columns["big"].numeric is not None and columns["big"].numeric.min is None
     assert columns["ts"].temporal is not None and columns["ts"].temporal.max is None
@@ -582,11 +661,11 @@ def test_snapshot_follows_suppressed_extremes(spark: SparkSession, tmp_path: Pat
 
 def test_rejects_pii_policy_and_mismatched_checkpoint(spark: SparkSession, tmp_path: Path) -> None:
     source = tmp_path / "source"
-    _write_splits(spark.createDataFrame([(1, "a")], "id int, label string"), source, 1)
+    files = _write_splits(spark.createDataFrame([(1, "a")], "id int, label string"), source, 1)
     schema = spark.read.parquet(str(source)).schema
     with pytest.raises(NotImplementedError):
         StreamingProfiler({"t": _stream(spark, source, schema)}, checkpoint_dir=tmp_path / "c", pii_policy={})
-    _run(spark, source, tmp_path / "c")
+    _run(spark, source, tmp_path / "c", files)
     other = spark.readStream.schema("id long").parquet(str(source))
     with pytest.raises(ValueError, match="does not match"):
         StreamingProfiler({"t": other}, checkpoint_dir=tmp_path / "c")
