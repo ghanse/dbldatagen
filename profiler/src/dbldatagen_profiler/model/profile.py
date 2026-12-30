@@ -26,7 +26,7 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.9.0"
+SPEC_VERSION = "0.10.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
@@ -415,16 +415,109 @@ class ValueFrequency(_SpecModel):
     frequency: Fraction
 
 
+class CompositionBin(_SpecModel):
+    """Fixed-grid interval [lower, upper), with numeric mass and source-value support.
+
+    The last share bin includes 1. Bounds are public grid boundaries, never observed extrema.
+    Word-length counts count tokens; support counts distinct non-null source values.
+    """
+
+    lower: Annotated[float, Field(ge=0, strict=True, allow_inf_nan=False)]
+    upper: Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+    count: Annotated[int, Field(ge=1, strict=True)]
+    support: Annotated[int, Field(ge=1, strict=True)]
+
+    @model_validator(mode="after")
+    def _bounds(self) -> CompositionBin:
+        if self.lower >= self.upper or self.support > self.count:
+            raise ValueError("composition interval requires lower < upper and support <= count")
+        return self
+
+
+class TextComposition(_SpecModel):
+    """Coarse numeric histograms for free text; no observed characters or words.
+
+    Shares use Python/Unicode letter, decimal-digit, whitespace and uppercase classes;
+    punctuation is the remaining characters. Words are non-whitespace runs.
+    """
+
+    letters: list[CompositionBin] = Field(min_length=1, max_length=16)
+    digits: list[CompositionBin] = Field(min_length=1, max_length=16)
+    whitespace: list[CompositionBin] = Field(min_length=1, max_length=16)
+    punctuation: list[CompositionBin] = Field(min_length=1, max_length=16)
+    uppercase: list[CompositionBin] = Field(min_length=1, max_length=16)
+    value_length: list[CompositionBin] = Field(min_length=1, max_length=32)
+    word_length: list[CompositionBin] | None = Field(default=None, min_length=1, max_length=32)
+    words_per_value: list[CompositionBin] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode="after")
+    def _grids(self) -> TextComposition:
+        for name in type(self).model_fields:
+            bins = getattr(self, name)
+            grid = (
+                COMPOSITION_COUNT_GRID
+                if name in {"word_length", "words_per_value", "value_length"}
+                else COMPOSITION_SHARE_GRID
+            )
+            for index, item in enumerate(bins or []):
+                if item.lower not in grid or item.upper not in grid:
+                    raise ValueError("composition bounds must use the public grid")
+                if index and bins[index - 1].upper > item.lower:
+                    raise ValueError("composition intervals must be ordered and disjoint")
+        return self
+
+
+COMPOSITION_SHARE_GRID = (0.0, 0.000000001, 0.01, 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0)
+COMPOSITION_COUNT_GRID = tuple(
+    float(n)
+    for n in (
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        8,
+        10,
+        12,
+        16,
+        20,
+        24,
+        32,
+        40,
+        48,
+        64,
+        80,
+        96,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+        8192,
+        16384,
+        65536,
+        1048576,
+        16777216,
+        2147483648,
+    )
+)
+
+
 class StringStats(_SpecModel):
     """Statistics for a string column.
 
     Attributes:
+        composition: Optional k-supported, numeric-only free-text composition histograms.
         length: Optional distribution of value lengths.
         patterns: Optional regular expressions with the fraction of values each one matches.
         top_values: Optional most frequent values; each value must occur in at
             least `privacy.min_value_count` rows.
     """
 
+    composition: TextComposition | None = None
     length: LengthStats | None = None
     patterns: list[Pattern] | None = None
     top_values: list[ValueFrequency] | None = None
@@ -1442,6 +1535,24 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy, *, strict: 
                 )
 
 
+def _check_composition_privacy(column: ColumnProfile, value_count: int | None, k: int) -> None:
+    string = column.string or StringStats()
+    if string.composition is not None:
+        if column.semantic is None or column.semantic.sensitivity != Sensitivity.FREE_TEXT:
+            raise ValueError("composition requires a free-text string column")
+        if value_count is None:
+            raise ValueError("composition requires known source-value support")
+        non_null = round(value_count * (1 - column.null_fraction))
+        if non_null < k:
+            raise ValueError("composition requires at least k non-null values")
+        for name in type(string.composition).model_fields:
+            bins = getattr(string.composition, name) or []
+            if any(item.support < k or item.support > non_null for item in bins):
+                raise ValueError("composition interval has invalid k support")
+            if name != "word_length" and sum(item.count for item in bins) != non_null:
+                raise ValueError("composition per-value counts must cover the non-null population")
+
+
 def _check_column_privacy(  # noqa: PLR0912
     column: ColumnProfile, value_count: int | None, policy: PrivacyPolicy, *, strict: bool = False
 ) -> None:
@@ -1466,6 +1577,7 @@ def _check_column_privacy(  # noqa: PLR0912
                 f"column {column.name!r}: repetition buckets must each cover at least {k} distinct values: {sparse}"
             )
     string = column.string or StringStats()
+    _check_composition_privacy(column, value_count, k)
     numeric_top_values = column.numeric.top_values if column.numeric else None
     _check_numeric_top_values_privacy(column, numeric_top_values, policy)
     if column.semantic is not None and column.semantic.sensitivity in {

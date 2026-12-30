@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "dbldatagen profile spec 0.9.0. Generated from dbldatagen_profiler.model; do not edit.",
+  "$comment": "dbldatagen profile spec 0.10.0. Generated from dbldatagen_profiler.model; do not edit.",
   "$defs": {
     "BooleanStats": {
       "description": "Statistics for a boolean column.\n\nAttributes:\n    true_fraction: Fraction of non-null values that are true.",
@@ -267,6 +267,39 @@
         "right"
       ],
       "title": "ComparisonConstraint",
+      "type": "object"
+    },
+    "CompositionBin": {
+      "description": "Fixed-grid interval [lower, upper), with numeric mass and source-value support.\n\nThe last share bin includes 1. Bounds are public grid boundaries, never observed extrema.\nWord-length counts count tokens; support counts distinct non-null source values.",
+      "properties": {
+        "lower": {
+          "minimum": 0,
+          "title": "Lower",
+          "type": "number"
+        },
+        "upper": {
+          "exclusiveMinimum": 0,
+          "title": "Upper",
+          "type": "number"
+        },
+        "count": {
+          "minimum": 1,
+          "title": "Count",
+          "type": "integer"
+        },
+        "support": {
+          "minimum": 1,
+          "title": "Support",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lower",
+        "upper",
+        "count",
+        "support"
+      ],
+      "title": "CompositionBin",
       "type": "object"
     },
     "ConditionedFanOutStats": {
@@ -1608,8 +1641,19 @@
       "type": "object"
     },
     "StringStats": {
-      "description": "Statistics for a string column.\n\nAttributes:\n    length: Optional distribution of value lengths.\n    patterns: Optional regular expressions with the fraction of values each one matches.\n    top_values: Optional most frequent values; each value must occur in at\n        least `privacy.min_value_count` rows.",
+      "description": "Statistics for a string column.\n\nAttributes:\n    composition: Optional k-supported, numeric-only free-text composition histograms.\n    length: Optional distribution of value lengths.\n    patterns: Optional regular expressions with the fraction of values each one matches.\n    top_values: Optional most frequent values; each value must occur in at\n        least `privacy.min_value_count` rows.",
       "properties": {
+        "composition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TextComposition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "length": {
           "anyOf": [
             {
@@ -1913,6 +1957,102 @@
         }
       },
       "title": "TemporalStats",
+      "type": "object"
+    },
+    "TextComposition": {
+      "description": "Coarse numeric histograms for free text; no observed characters or words.\n\nShares use Python/Unicode letter, decimal-digit, whitespace and uppercase classes;\npunctuation is the remaining characters. Words are non-whitespace runs.",
+      "properties": {
+        "letters": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Letters",
+          "type": "array"
+        },
+        "digits": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Digits",
+          "type": "array"
+        },
+        "whitespace": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Whitespace",
+          "type": "array"
+        },
+        "punctuation": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Punctuation",
+          "type": "array"
+        },
+        "uppercase": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "title": "Uppercase",
+          "type": "array"
+        },
+        "value_length": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Value Length",
+          "type": "array"
+        },
+        "word_length": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/CompositionBin"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Word Length"
+        },
+        "words_per_value": {
+          "items": {
+            "$ref": "#/$defs/CompositionBin"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "title": "Words Per Value",
+          "type": "array"
+        }
+      },
+      "required": [
+        "letters",
+        "digits",
+        "whitespace",
+        "punctuation",
+        "uppercase",
+        "value_length",
+        "words_per_value"
+      ],
+      "title": "TextComposition",
       "type": "object"
     },
     "ValueFrequency": {

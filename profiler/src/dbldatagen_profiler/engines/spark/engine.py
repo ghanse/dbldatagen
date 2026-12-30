@@ -19,6 +19,7 @@ from pyspark.sql import types as T
 from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark import patterns
+from dbldatagen_profiler.engines.spark.composition import with_composition
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
 from dbldatagen_profiler.features import enabled, normalize_features
 from dbldatagen_profiler.model import (
@@ -246,8 +247,14 @@ def profile_tables(
             published = [
                 _with_repetition(tables[table.name], table, keys[table.name], policy, pii_policy) for table in published
             ]
+        if enabled(features, "text_composition"):
+            published = [with_composition(tables[table.name], table, policy) for table in published]
         result = Profile(
-            spec_version=SPEC_VERSION,
+            spec_version=(
+                SPEC_VERSION
+                if any(column.string and column.string.composition for table in published for column in table.columns)
+                else "0.9.0"
+            ),
             created_at=datetime.now(timezone.utc),
             engine=EngineInfo(name="pyspark", version=pyspark.__version__),
             privacy=policy,

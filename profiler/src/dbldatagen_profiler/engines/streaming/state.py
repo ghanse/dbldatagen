@@ -40,7 +40,6 @@ from dbldatagen_profiler.engines.spark.engine import (
     _utc_session_time_zones,
 )
 from dbldatagen_profiler.model import (
-    SPEC_VERSION,
     BooleanStats,
     ColumnProfile,
     DistinctCount,
@@ -312,7 +311,8 @@ def profile_states(
         raise ValueError("at least one table is required")
     policy = privacy or PrivacyPolicy()
     result = Profile(
-        spec_version=SPEC_VERSION,
+        # Streaming does not emit the opt-in 0.10 composition field. Preserve its 0.9 bytes.
+        spec_version="0.9.0",
         created_at=datetime.now(timezone.utc),
         engine=EngineInfo(name=ENGINE_NAME, version=pyspark.__version__),
         privacy=policy,
