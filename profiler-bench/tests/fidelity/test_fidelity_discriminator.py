@@ -126,6 +126,32 @@ def test_retail_like_real_vs_real_is_near_chance_after_the_fix(retail_ceiling: R
     assert gap.gap == 0.0
 
 
+def test_entity_ids_are_not_features_and_nothing_else_changes(
+    spark: SparkSession, retail_ceiling: ReconstructionScore
+) -> None:
+    products = PRODUCTS.model_copy(update={"entity_ids": ("category",)})
+    items = ITEMS.model_copy(update={"entity_ids": ("quantity",)})
+    manifest = RETAIL.model_copy(update={"tables": (products, ORDERS, items)})
+    score = score_reconstruction(_retail(spark, 0), _retail(spark, 1), manifest, seed=0)
+    before, after = _units(retail_ceiling), _units(score)
+    dropped = {
+        "products": 1,
+        "order_items": 1,
+        "order_items['order_id'] -> orders['order_id']": 1,
+        "order_items['product_id'] -> products['product_id']": 2,
+    }
+    assert sorted(after) == sorted(before)
+    for unit in before:
+        assert after[unit].features == before[unit].features - dropped.get(unit, 0), unit
+    assert after["products"].excluded == ["category", "product_id"]
+    assert after["order_items"].excluded == ["line_no", "order_id", "product_id", "quantity"]
+    assert after["orders"].excluded == before["orders"].excluded
+    for unit in set(dropped) - {"products", "order_items"}:
+        assert sorted(after[unit].excluded) == sorted({*before[unit].excluded, "quantity"}), unit
+    repetition = {(t.name, c.path) for t in score.tables for c in t.columns if "repetition" in c.metrics}
+    assert {("products", "category"), ("order_items", "quantity")} <= repetition
+
+
 def test_retail_like_real_vs_real_is_separable_without_the_fix(
     spark: SparkSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -5,9 +5,9 @@ Row counts, null fractions of top-level columns, distinct counts, constraints, k
 aggregates over the full tables.
 
 The discriminator sees row values, not relational identities: keys, foreign-key columns, unique or monotonic columns,
-and near-unique integer identifiers are left out of its features (their quality has dedicated metrics), and its
-train/test split keeps every entity (the rows sharing a foreign-key or primary-key value) in one half. Each foreign
-key also gets a discriminator on child rows joined to their parent's non-key columns.
+declared entity ids, and near-unique integer identifiers are left out of its features (their quality has dedicated
+metrics), and its train/test split keeps every entity (the rows sharing a foreign-key or primary-key value) in one
+half. Each foreign key also gets a discriminator on child rows joined to their parent's non-key columns.
 """
 
 from __future__ import annotations
@@ -270,7 +270,7 @@ def _score_table(
             synth_frames[ROW_FRAME],
             usable,
             {leaf.path: leaf.root for leaf in real_leaves},
-            declared_identifiers(truth, foreign_keys),
+            discriminator_identifiers(truth, foreign_keys),
             real_df.schema,
             _split_columns(truth, foreign_keys, real_frames[ROW_FRAME]),
             seed,
@@ -808,6 +808,11 @@ def declared_identifiers(truth: Table, foreign_keys: Sequence[ForeignKey]) -> se
     return names | {c.name for c in truth.columns if c.unique or c.monotonic}
 
 
+def discriminator_identifiers(truth: Table, foreign_keys: Sequence[ForeignKey]) -> set[str]:
+    """Returns the top-level columns of `truth` the discriminator leaves out: `declared_identifiers` and entity ids."""
+    return declared_identifiers(truth, foreign_keys) | set(truth.entity_ids)
+
+
 def _split_columns(truth: Table, foreign_keys: Sequence[ForeignKey], frame: pd.DataFrame) -> list[tuple[str, ...]]:
     """Returns the entity columns of a table's rows for the discriminator's split, largest entities first.
 
@@ -857,7 +862,7 @@ def _discriminator(
         synth: Synth row frame.
         kinds: Kind of every candidate feature path.
         roots: Top-level column of every leaf path; derived `#` features take the root of their leaf.
-        declared: Top-level columns the manifest declares as identifiers, see `declared_identifiers`.
+        declared: Top-level columns the manifest declares as identifiers, see `discriminator_identifiers`.
         schema: Real Spark schema, used to find undeclared integer identifiers.
         split_by: Entity columns of the split, see `_split_columns`; empty splits by position. A side whose entities
             leave the fit or test fold empty (a constant synthetic key) splits by position instead: key quality has
@@ -953,7 +958,7 @@ def _join_discriminator(
         synth_rows,
         kinds,
         {leaf.path: leaf.root for leaf in leaves},
-        declared_identifiers(child, manifest.foreign_keys),
+        discriminator_identifiers(child, manifest.foreign_keys),
         real_df.schema,
         _split_columns(child, manifest.foreign_keys, real_rows),
         seed,
@@ -967,11 +972,11 @@ def _joined(
 ) -> DataFrame:
     """Returns the child's atomic columns inner-joined to the parent's, named `<parent>:<column>`.
 
-    Parent columns that are identifiers (`declared_identifiers`) are left out. A parent key held by several rows
+    Parent columns that are identifiers (`discriminator_identifiers`) are left out. A parent key held by several rows
     (a broken synthetic key) keeps one of them, the least by value, so the join cannot multiply the child rows.
     """
     child, parent = frames[fk.child_table], frames[fk.parent_table]
-    hidden = declared_identifiers(tables[fk.parent_table], foreign_keys)
+    hidden = discriminator_identifiers(tables[fk.parent_table], foreign_keys)
     keys = [f"__fk{i}" for i in range(len(fk.parent_columns))]
     values = [
         quoted(f.name).alias(f"{fk.parent_table}:{f.name}")

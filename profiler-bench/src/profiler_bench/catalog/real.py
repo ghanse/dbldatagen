@@ -142,6 +142,7 @@ class RealTable:
         columns: Schema as `name type` pairs separated by commas, with Spark SQL type strings.
         primary_key: Primary key columns, when the documented key holds in the data.
         unique_keys: Other unique column sets.
+        entity_ids: Identifier columns that are no declared key or foreign key (see `manifest.Table`).
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
         quasi_identifiers: Column sets split into two disjoint attacker views for linkability.
         inference_secrets: Columns used only as inference-attack targets, not by the value-leak guard.
@@ -155,6 +156,7 @@ class RealTable:
     columns: str
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
+    entity_ids: tuple[str, ...] = ()
     privacy: Mapping[str, Privacy] = field(default_factory=dict)
     quasi_identifiers: tuple[tuple[str, ...], ...] = ()
     inference_secrets: tuple[str, ...] = ()
@@ -217,6 +219,7 @@ class RealDataset:
                     description=f"Exported from {spec.source}. {spec.description}".strip(),
                     primary_key=spec.primary_key,
                     unique_keys=spec.unique_keys,
+                    entity_ids=spec.entity_ids,
                     columns=spec.manifest_columns(),
                     quasi_identifiers=tuple(
                         QuasiIdentifierSet(

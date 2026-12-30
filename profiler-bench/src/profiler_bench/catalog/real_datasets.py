@@ -1,7 +1,9 @@
 """Real datasets in the catalog, with their sources, licences, keys, privacy classes, and pinned hashes.
 
 Row counts, keys, and foreign keys were measured on the sources in November 2026. A documented key or foreign
-key is declared only when it holds in the data; the ones that do not are listed in COVERAGE.md.
+key is declared only when it holds in the data; the ones that do not are listed in COVERAGE.md. Identifier columns
+that are no declared key or foreign key (a key or reference that does not hold, or one to a table outside the
+dataset) are declared as `entity_ids`, so the discriminator leaves them out like keys.
 """
 
 from __future__ import annotations
@@ -48,6 +50,7 @@ TPCDS = RealDataset(
                 "c_email_address string, c_last_review_date_sk int, c_last_review_date int"
             ),
             primary_key=("c_customer_sk",),
+            entity_ids=("c_customer_id", "c_current_cdemo_sk", "c_current_hdemo_sk"),
             privacy={
                 "c_customer_id": "direct_identifier",
                 "c_first_name": "direct_identifier",
@@ -72,6 +75,7 @@ TPCDS = RealDataset(
                 "ca_zip string, ca_country string, ca_gmt_offset decimal(5,2), ca_location_type string"
             ),
             primary_key=("ca_address_sk",),
+            entity_ids=("ca_address_id",),
             privacy={
                 "ca_address_id": "direct_identifier",
                 "ca_street_number": "quasi_identifier",
@@ -95,6 +99,7 @@ TPCDS = RealDataset(
                 "d_current_quarter string, d_current_year string"
             ),
             primary_key=("d_date_sk",),
+            entity_ids=("d_date_id",),
             privacy_role="calendar",
         ),
         RealTable(
@@ -109,6 +114,7 @@ TPCDS = RealDataset(
                 "i_container string, i_manager_id int, i_product_name string"
             ),
             primary_key=("i_item_sk",),
+            entity_ids=("i_item_id", "i_brand_id", "i_class_id", "i_category_id", "i_manufact_id", "i_manager_id"),
         ),
         RealTable(
             name="store_sales",
@@ -124,6 +130,7 @@ TPCDS = RealDataset(
                 "ss_net_profit decimal(7,2)"
             ),
             primary_key=("ss_item_sk", "ss_ticket_number"),
+            entity_ids=("ss_sold_time_sk", "ss_cdemo_sk", "ss_hdemo_sk", "ss_store_sk", "ss_promo_sk"),
             privacy={
                 "ss_sold_date_sk": "quasi_identifier",
                 "ss_quantity": "quasi_identifier",
@@ -148,6 +155,18 @@ TPCDS = RealDataset(
                 "ws_net_paid_inc_ship decimal(7,2), ws_net_paid_inc_ship_tax decimal(7,2), ws_net_profit decimal(7,2)"
             ),
             primary_key=("ws_item_sk", "ws_order_number"),
+            entity_ids=(
+                "ws_sold_time_sk",
+                "ws_bill_cdemo_sk",
+                "ws_bill_hdemo_sk",
+                "ws_ship_cdemo_sk",
+                "ws_ship_hdemo_sk",
+                "ws_web_page_sk",
+                "ws_web_site_sk",
+                "ws_ship_mode_sk",
+                "ws_warehouse_sk",
+                "ws_promo_sk",
+            ),
             privacy={
                 "ws_sold_date_sk": "quasi_identifier",
                 "ws_ship_date_sk": "quasi_identifier",
@@ -210,6 +229,7 @@ WANDERBRICKS = RealDataset(
             "booking_id bigint, booking_update_id bigint, check_in date, check_out date, created_at timestamp, "
             "guests_count int, property_id bigint, status string, total_amount float, updated_at timestamp, "
             "user_id bigint",
+            entity_ids=("booking_id", "booking_update_id"),
             privacy={
                 "check_in": "quasi_identifier",
                 "check_out": "quasi_identifier",
@@ -255,6 +275,7 @@ WANDERBRICKS = RealDataset(
             "created_at string, messages array<struct<message:string,sender:string,sentiment:string,timestamp:string>>, "
             "support_agent_id string, ticket_id string, user_id bigint",
             ("ticket_id",),
+            entity_ids=("support_agent_id",),
             privacy={"messages.element.message": "free_text"},
         ),
         RealTable(
@@ -307,6 +328,7 @@ WANDERBRICKS = RealDataset(
             500_000,
             "device_type string, page_url string, property_id bigint, referrer string, timestamp timestamp, "
             "user_id bigint, view_id bigint",
+            entity_ids=("view_id",),
             privacy={
                 "device_type": "quasi_identifier",
                 "timestamp": "quasi_identifier",
@@ -319,6 +341,7 @@ WANDERBRICKS = RealDataset(
             49_638,
             "payment_id bigint, booking_id bigint, amount decimal(15,4), payment_method string, status string, "
             "payment_date timestamp",
+            entity_ids=("payment_id", "booking_id"),
             privacy={
                 "payment_method": "quasi_identifier",
                 "payment_date": "quasi_identifier",
@@ -363,6 +386,7 @@ WANDERBRICKS = RealDataset(
             99_793,
             "booking_id bigint, comment string, created_at timestamp, is_deleted boolean, property_id bigint, "
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
+            entity_ids=("review_id",),
             privacy={"comment": "free_text"},
             inference_secrets=("rating",),
         ),
@@ -498,6 +522,7 @@ SIMULATED_RETAIL = RealDataset(
             360,
             "customer_id bigint, customer_name string, product_name string, order_date date, product_category string, "
             "product string, total_price bigint",
+            entity_ids=("customer_id",),
             privacy={
                 "customer_name": "direct_identifier",
                 "order_date": "quasi_identifier",
@@ -512,6 +537,7 @@ SIMULATED_RETAIL = RealDataset(
             4_074,
             "clicked_items string, customer_id bigint, customer_name string, number_of_line_items bigint, "
             "order_datetime bigint, order_number bigint, ordered_products string, promo_info string",
+            entity_ids=("customer_id", "order_number"),
             privacy={
                 "customer_name": "direct_identifier",
                 "number_of_line_items": "quasi_identifier",
