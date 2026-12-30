@@ -118,6 +118,14 @@ class PiiPolicy(BaseModel):
         return str(yaml.safe_dump(self.model_dump(mode="json", exclude_none=True), sort_keys=False))
 
 
+def profile_statistics_allowed(policy: PiiPolicy | None, reference: str, semantic: Semantic | None) -> bool:
+    """Uses the resolved policy to exclude dropped or suppressed columns from optional statistics."""
+    if policy is None:
+        return True
+    rule = policy.resolve(reference, semantic)[0] if semantic is not None else policy.columns.get(reference)
+    return rule is None or rule.action not in {PiiAction.DROP, PiiAction.SUPPRESS}
+
+
 def load_policy(source: str | bytes | Path | dict[str, Any]) -> PiiPolicy:
     """Loads a policy from YAML, JSON, a path, or an already parsed mapping."""
     if isinstance(source, Path):

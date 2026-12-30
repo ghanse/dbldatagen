@@ -13,7 +13,10 @@ def test_normalize_accepts_known_groups_and_dedupes() -> None:
     assert normalize_features(["numeric_fidelity", "numeric_fidelity", "string_fidelity"]) == frozenset(
         {"numeric_fidelity", "string_fidelity"}
     )
-    assert frozenset({"string_fidelity", "numeric_fidelity", "identifier_statistics"}) == FEATURE_GROUPS
+    assert (
+        frozenset({"string_fidelity", "numeric_fidelity", "identifier_statistics", "text_composition"})
+        == FEATURE_GROUPS
+    )
     assert normalize_features(FEATURE_GROUPS) == FEATURE_GROUPS
 
 
