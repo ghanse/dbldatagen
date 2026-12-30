@@ -273,12 +273,12 @@
       "description": "Fixed-grid interval [lower, upper), with numeric mass and source-value support.\n\nThe first/last bins absorb observations beyond their outer edges. Bounds are public\ngrid boundaries selected only from cells supported by k source values. The last share cell includes 1.\nWord-length counts count tokens; support counts distinct non-null source values.",
       "properties": {
         "lower": {
-          "minimum": 0,
+          "minimum": 0.0,
           "title": "Lower",
           "type": "number"
         },
         "upper": {
-          "exclusiveMinimum": 0,
+          "exclusiveMinimum": 0.0,
           "title": "Upper",
           "type": "number"
         },

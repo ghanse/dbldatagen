@@ -424,8 +424,8 @@ class CompositionBin(_SpecModel):
     Word-length counts count tokens; support counts distinct non-null source values.
     """
 
-    lower: Annotated[float, Field(ge=0, strict=True, allow_inf_nan=False)]
-    upper: Annotated[float, Field(gt=0, strict=True, allow_inf_nan=False)]
+    lower: Annotated[float, Field(ge=0.0, strict=True, allow_inf_nan=False)]
+    upper: Annotated[float, Field(gt=0.0, strict=True, allow_inf_nan=False)]
     count: Annotated[int, Field(ge=1, strict=True)]
     support: Annotated[int, Field(ge=1, strict=True)]
     lower_support: Annotated[int, Field(ge=1, strict=True)] | None = None
