@@ -56,6 +56,7 @@ names fail loudly. Allowed groups:
 
 | Group | Scope |
 |---|---|
+| `text_composition` | K-supported numeric character shares and value/token lengths for free text |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -594,3 +595,15 @@ uv run --package dbldatagen-profiler dbldatagen-profile validate --strict profil
 ```
 
 In Python, use `dbldatagen_profiler.model.load_profile(text, strict=True)`.
+
+Feature `text_composition` (spec 0.10) adds `string.composition` on top-level free-text columns.
+It contains fixed-grid histograms of per-value letter, decimal-digit, whitespace, punctuation/other,
+and uppercase shares, plus value lengths, token lengths and tokens per value (tokens are non-whitespace runs).
+Every interval has numeric `lower`, `upper`, `count`, and `support` fields. Intervals are half-open,
+except the last share interval includes 1. Token counts count occurrences; support counts source
+values, conservatively bounded when bins merge. Adjacent bins merge until support reaches
+`privacy.min_value_count`; tiny columns and unsupported token distributions are omitted. Outer bounds come from public grid cells supported by at least k source values. Values beyond
+these bounds are folded into the outer bins; `lower_support` and `upper_support` record the raw
+source-value support of the boundary cells. Composition is omitted when extremes are suppressed,
+when PII policy suppresses or drops the column, or when an identifier name hint is present. No words or observed characters are published.
+Profiles without the new field retain spec 0.9 and their existing output bytes.

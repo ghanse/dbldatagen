@@ -7,12 +7,14 @@ profiles as JSON and to build the spec's JSON Schema.
 
 from dbldatagen_profiler.model.io import dump_profile, load_profile, profile_json_schema, render_json_schema
 from dbldatagen_profiler.model.profile import (
+    BASE_SPEC_VERSION,
     SPEC_VERSION,
     BooleanStats,
     Cardinality,
     CheckConstraint,
     ColumnProfile,
     ComparisonConstraint,
+    CompositionBin,
     ConditionedFanOutStats,
     ConditionedValue,
     ConditioningBin,
@@ -52,6 +54,7 @@ from dbldatagen_profiler.model.profile import (
     TableProfile,
     TemporalPair,
     TemporalStats,
+    TextComposition,
     ValueFrequency,
     ValueTreatment,
     canonicalize_iso_fraction,
@@ -61,12 +64,14 @@ from dbldatagen_profiler.model.profile import (
 
 
 __all__ = [
+    "BASE_SPEC_VERSION",
     "SPEC_VERSION",
     "BooleanStats",
     "Cardinality",
     "CheckConstraint",
     "ColumnProfile",
     "ComparisonConstraint",
+    "CompositionBin",
     "ConditionedFanOutStats",
     "ConditionedValue",
     "ConditioningBin",
@@ -106,6 +111,7 @@ __all__ = [
     "TableProfile",
     "TemporalPair",
     "TemporalStats",
+    "TextComposition",
     "ValueFrequency",
     "ValueTreatment",
     "canonicalize_iso_fraction",

@@ -596,10 +596,21 @@ def test_default_key_fk_top_values_are_independent_of_remaining_flags(spark: Spa
     tables = _country_fk_tables(spark)
     privacy = PrivacyPolicy(min_value_count=10)
 
-    baseline = _json(profile_tables(tables, privacy=privacy))
+    default_profile = profile_tables(tables, privacy=privacy)
+    baseline = _json(default_profile)
     assert _json(profile_tables(tables, privacy=privacy, features=[])) == baseline
     for group in sorted(FEATURE_GROUPS):
-        assert _json(profile_tables(tables, privacy=privacy, features=[group])) == baseline
+        flagged = profile_tables(tables, privacy=privacy, features=[group])
+        if group == "text_composition":
+            # This fixture includes reviews.comment; only its new additive statistics may differ.
+            assert flagged.tables[-1].columns[-1].string is not None
+            assert flagged.tables[-1].columns[-1].string.composition is not None
+            flagged.spec_version = default_profile.spec_version
+            for table in flagged.tables:
+                for column in table.columns:
+                    if column.string:
+                        column.string.composition = None
+        assert _json(flagged) == baseline
 
 
 def test_default_suppresses_identifier_like_foreign_keys_even_when_k_safe(spark: SparkSession) -> None:

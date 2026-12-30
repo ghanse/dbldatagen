@@ -13,6 +13,7 @@ from collections.abc import Collection, Iterable
 
 FEATURE_GROUPS = frozenset(
     {
+        "text_composition",
         "numeric_fidelity",
         "identifier_statistics",
     }

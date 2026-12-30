@@ -19,9 +19,11 @@ from pyspark.sql import types as T
 from pyspark.sql.window import Window
 
 from dbldatagen_profiler.engines.spark import patterns
+from dbldatagen_profiler.engines.spark.composition import with_composition
 from dbldatagen_profiler.engines.spark.conditioning import condition_relationships, key_columns
 from dbldatagen_profiler.features import enabled, normalize_features
 from dbldatagen_profiler.model import (
+    BASE_SPEC_VERSION,
     SPEC_VERSION,
     BooleanStats,
     ColumnProfile,
@@ -57,7 +59,7 @@ from dbldatagen_profiler.model import (
 )
 from dbldatagen_profiler.model.profile import QUANTILE_INTERVALS, interval_holds_k
 from dbldatagen_profiler.pii.detect import analyze_table
-from dbldatagen_profiler.pii.policy import PiiAction, PiiPolicy
+from dbldatagen_profiler.pii.policy import PiiAction, PiiPolicy, profile_statistics_allowed
 
 
 # Spark session is forced to UTC; date_format emits a fixed microsecond fraction so Python
@@ -243,8 +245,14 @@ def profile_tables(
             published = [
                 _with_repetition(tables[table.name], table, keys[table.name], policy, pii_policy) for table in published
             ]
+        if enabled(features, "text_composition"):
+            published = [with_composition(tables[table.name], table, policy, pii_policy) for table in published]
         result = Profile(
-            spec_version=SPEC_VERSION,
+            spec_version=(
+                SPEC_VERSION
+                if any(column.string and column.string.composition for table in published for column in table.columns)
+                else BASE_SPEC_VERSION
+            ),
             created_at=datetime.now(timezone.utc),
             engine=EngineInfo(name="pyspark", version=pyspark.__version__),
             privacy=policy,
@@ -1060,14 +1068,7 @@ def _repetition_eligible(
         column.numeric and (column.numeric.top_values or column.numeric.histogram)
     ):
         return False
-    if pii_policy is None:
-        return True
-    rule = (
-        pii_policy.resolve(reference, column.semantic)[0]
-        if column.semantic is not None
-        else pii_policy.columns.get(reference)
-    )
-    return rule is None or rule.action not in {PiiAction.DROP, PiiAction.SUPPRESS}
+    return profile_statistics_allowed(pii_policy, reference, column.semantic)
 
 
 def _repetition_buckets(counts: Mapping[int, int], k: int) -> list[RepetitionBucket] | None:
