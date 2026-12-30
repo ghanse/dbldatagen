@@ -2,15 +2,38 @@
 
 from __future__ import annotations
 
+import builtins
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 
 import pytest
+from pyspark import cloudpickle
 from pyspark.sql import SparkSession
 
 from dbldatagen_profiler.engines.spark import profile_tables
 from dbldatagen_profiler.model import ColumnProfile, LogicalType, PrivacyPolicy, ValueTreatment
 from profiler_bench.fidelity.privacy import _unexpected_profile_strings
-from profiler_bench.fidelity.text_composition import composition_violations
+from profiler_bench.fidelity.text_composition import _measurement_function, composition_violations, measurements
+
+
+def test_executor_measurement_function_needs_no_benchmark_package_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = cloudpickle.dumps(_measurement_function(("letters", "digits", "value_length")))
+    original_import = builtins.__import__
+
+    def no_benchmark_import(
+        name: str,
+        global_vars: Mapping[str, object] | None = None,
+        local_vars: Mapping[str, object] | None = None,
+        fromlist: Sequence[str] = (),
+        level: int = 0,
+    ) -> object:
+        if name.startswith("profiler_bench"):
+            raise AssertionError(f"executor imported benchmark package: {name}")
+        return original_import(name, global_vars, local_vars, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", no_benchmark_import)
+    restored = cloudpickle.loads(payload)
+    assert restored("Ab3") == measurements("Ab3")[:2] + measurements("Ab3")[5:6]
 
 
 def test_guard_counts_real_source_values_and_rejects_forged_support(spark: SparkSession) -> None:

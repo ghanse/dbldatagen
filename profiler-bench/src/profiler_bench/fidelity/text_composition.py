@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
@@ -25,22 +25,32 @@ _COUNT_NAMES = frozenset({"word_length", "words_per_value", "value_length"})
 
 def measurements(text: str) -> list[list[float]]:
     """Python implementation independent of the producer's Spark expressions."""
-    size = max(1, len(text))
-    letters = sum(unicodedata.category(char).startswith("L") for char in text)
-    digits = sum(unicodedata.category(char) == "Nd" for char in text)
-    spaces = sum(char.isspace() for char in text)
-    uppercase = sum(unicodedata.category(char) == "Lu" for char in text)
-    values = {
-        "letters": [letters / size],
-        "digits": [digits / size],
-        "whitespace": [spaces / size],
-        "punctuation": [(len(text) - letters - digits - spaces) / size],
-        "uppercase": [uppercase / size],
-        "value_length": [float(len(text))],
-        "word_length": [float(len(word)) for word in text.split()],
-        "words_per_value": [float(len(text.split()))],
-    }
-    return [values[name] for name in _NAMES]
+    return _measurement_function(_NAMES)(text)
+
+
+def _measurement_function(names: tuple[str, ...]) -> Callable[[str], list[list[float]]]:
+    """Builds a self-contained executor closure from driver-resolved field names."""
+
+    def measure(text: str) -> list[list[float]]:
+        size = max(1, len(text))
+        letters = sum(unicodedata.category(char).startswith("L") for char in text)
+        digits = sum(unicodedata.category(char) == "Nd" for char in text)
+        spaces = sum(char.isspace() for char in text)
+        uppercase = sum(unicodedata.category(char) == "Lu" for char in text)
+        words = text.split()
+        values = {
+            "letters": [letters / size],
+            "digits": [digits / size],
+            "whitespace": [spaces / size],
+            "punctuation": [(len(text) - letters - digits - spaces) / size],
+            "uppercase": [uppercase / size],
+            "value_length": [float(len(text))],
+            "word_length": [float(len(word)) for word in words],
+            "words_per_value": [float(len(words))],
+        }
+        return [values[name] for name in names]
+
+    return measure
 
 
 def _nested_compositions(columns: list[ColumnProfile], prefix: str) -> Iterator[str]:
@@ -80,7 +90,9 @@ def _audit(raw: TextComposition, frame: DataFrame, k: int) -> int:
     except (ValueError, TypeError):
         return 1
     measure = F.udf(
-        measurements, T.ArrayType(T.ArrayType(T.DoubleType(), containsNull=False), containsNull=False), useArrow=False
+        _measurement_function(tuple(_NAMES)),
+        T.ArrayType(T.ArrayType(T.DoubleType(), containsNull=False), containsNull=False),
+        useArrow=False,
     )
     values = frame.where(F.col("v").isNotNull()).select(measure("v").alias("m"))
     expressions = []
