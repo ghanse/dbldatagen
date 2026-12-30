@@ -270,7 +270,7 @@
       "type": "object"
     },
     "CompositionBin": {
-      "description": "Fixed-grid interval [lower, upper), with numeric mass and source-value support.\n\nThe last share bin includes 1. Bounds are public grid boundaries, never observed extrema.\nWord-length counts count tokens; support counts distinct non-null source values.",
+      "description": "Fixed-grid interval [lower, upper), with numeric mass and source-value support.\n\nThe first/last bins absorb observations beyond their outer edges. Bounds are public\ngrid boundaries selected only from cells supported by k source values. The last share cell includes 1.\nWord-length counts count tokens; support counts distinct non-null source values.",
       "properties": {
         "lower": {
           "minimum": 0,
@@ -291,6 +291,32 @@
           "minimum": 1,
           "title": "Support",
           "type": "integer"
+        },
+        "lower_support": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lower Support"
+        },
+        "upper_support": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upper Support"
         }
       },
       "required": [
@@ -1169,7 +1195,7 @@
       "type": "string"
     },
     "PrivacyPolicy": {
-      "description": "Privacy policy that the producer applied when writing the profile.\n\nAttributes:\n    min_value_count: Fewest rows a literal value must occur in before it may appear in `top_values` or an\n        enumeration constraint, and fewest rows a string pattern must match (default 10). Literals embedded in\n        regexes are checked by the benchmark's privacy guard, not by this model.\n    extremes: Treatment of data extremes (default \"exact\"). When \"suppressed\", numeric and temporal `min` and\n        `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set\n        `generalized_outer_edges`.\n    enumerations: Treatment of `top_values` and enumeration constraints (default \"exact\"). When \"suppressed\",\n        none of them may appear.\n    allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may\n        appear (default false).",
+      "description": "Privacy policy that the producer applied when writing the profile.\n\nAttributes:\n    min_value_count: Fewest rows a literal value must occur in before it may appear in `top_values` or an\n        enumeration constraint, and fewest rows a string pattern must match (default 10). Literals embedded in\n        regexes are checked by the benchmark's privacy guard, not by this model.\n    extremes: Treatment of data extremes (default \"exact\"). When \"suppressed\", numeric and temporal `min` and\n        `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set\n        `generalized_outer_edges`; composition summaries may not appear.\n    enumerations: Treatment of `top_values` and enumeration constraints (default \"exact\"). When \"suppressed\",\n        none of them may appear.\n    allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may\n        appear (default false).",
       "properties": {
         "min_value_count": {
           "default": 10,
