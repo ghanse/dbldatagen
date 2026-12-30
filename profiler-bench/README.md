@@ -783,7 +783,7 @@ make bench-lint    # black, ruff, mypy
 Tests marked `network` export one tiny real table from a warehouse. They are skipped unless selected with
 `-m network`, and skip themselves when `PROFILER_BENCH_DATABRICKS_WAREHOUSE_ID` is unset.
 
-P1.6ae (metrics 2.20): the sampler consumes `string.composition` using random ASCII characters
+P1.6ae (metrics 2.21): the sampler consumes `string.composition` using random ASCII characters
 from fixed letter, digit and punctuation classes, with spaces separating generated tokens.
 It draws value length, word length, words per value and class shares from the numeric histograms.
 Independent marginals can conflict: total length and class mass take precedence, token count is
@@ -791,3 +791,7 @@ bounded by whitespace, and token lengths are rescaled to fit. `SampleReport.used
 consumed histogram. Profiles without composition use the frozen sampler path without extra RNG draws.
 The privacy guard independently recomputes Unicode measurements from all REAL values, checks
 token mass and k source-value support for every interval, and rejects strings and unknown keys.
+
+When composition is present, `_string_values` uses its histograms and ignores `distinct_count`
+and `string.patterns`. The guard treats outer bins as open tails, verifies k REAL source values
+in each raw outer grid cell, and rejects nested composition and composition under suppressed extremes.

@@ -2186,7 +2186,7 @@ def _k_violations(
                 values = df.selectExpr(f"{identifier(constraint.column)} AS v")
                 literals = [str(v).lower() if isinstance(v, bool) else str(v) for v in constraint.values]
                 listed.append((f"{constraint.column} enumeration", values, literals))
-        violations.update(composition_violations(table, df, k))
+        violations.update(composition_violations(table, df, k, privacy=profile.privacy))
         violations.update(_pair_cell_k_violations(table, df, k))
         for label, values, literals in listed:
             counts = {

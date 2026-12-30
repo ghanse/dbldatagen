@@ -8,6 +8,7 @@ import pytest
 from pyspark.sql import SparkSession
 
 from dbldatagen_profiler.engines.spark import profile_tables
+from dbldatagen_profiler.model import ColumnProfile, LogicalType, PrivacyPolicy, ValueTreatment
 from profiler_bench.fidelity.privacy import _unexpected_profile_strings
 from profiler_bench.fidelity.text_composition import composition_violations
 
@@ -34,3 +35,33 @@ def test_guard_rejects_unknown_numeric_keys_and_strings(key: str, value: object,
     data = deepcopy(profile.model_dump(mode="json"))
     data["tables"][0]["columns"][0]["string"]["composition"][key] = value
     assert _unexpected_profile_strings(profile, {"t": frame}, data=data)
+
+
+def test_guard_checks_boundary_cells_and_accepts_folded_tails(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("abcd efgh",)] * 19 + [("9" * 3000,)], ["comment"])
+    table = profile_tables({"t": frame}, features={"text_composition"}).tables[0]
+    assert table.columns[0].string is not None and table.columns[0].string.composition is not None
+    assert composition_violations(table, frame, 10) == {}
+    for name, upper in [("digits", 1.0), ("word_length", 4096.0), ("value_length", 4096.0)]:
+        forged = table.model_copy(deep=True)
+        histogram = getattr(forged.columns[0].string.composition, name)
+        histogram[-1].upper = upper
+        histogram[-1].upper_support = histogram[-1].support
+        assert composition_violations(forged, frame, 10), name
+
+
+def test_guard_rejects_suppressed_and_nested_composition(spark: SparkSession) -> None:
+    frame = spark.createDataFrame([("Hello there, call 1234567890 please!",)] * 20, ["comment"])
+    table = profile_tables({"t": frame}, features={"text_composition"}).tables[0]
+    assert composition_violations(table, frame, 10, privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED))
+    child = table.columns[0].model_copy(update={"value_count": 20})
+    parent = ColumnProfile(
+        name="payload",
+        logical_type=LogicalType.STRUCT,
+        source_type="struct<comment:string>",
+        nullable=False,
+        null_fraction=0,
+        children=[child],
+    )
+    nested = table.model_copy(update={"columns": [parent]})
+    assert composition_violations(nested, frame, 10)
