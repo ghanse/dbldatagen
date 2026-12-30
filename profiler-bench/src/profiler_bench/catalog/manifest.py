@@ -470,6 +470,9 @@ class Table(_Model):
         description: What the table models.
         primary_key: Primary key columns, if any.
         unique_keys: Other unique column sets.
+        entity_ids: Columns that identify or reference an entity but are no declared key or foreign key: a
+            documented key or reference that does not hold in the data, or one whose parent table is not in the
+            dataset (e.g. a CDC `customer_id`). The discriminator leaves them out like keys; privacy ignores them.
         columns: Every column of the table, in order.
         checks: Check constraints that hold for every row.
         functional_dependencies: Functional dependencies between columns.
@@ -493,6 +496,7 @@ class Table(_Model):
     description: str = ""
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
+    entity_ids: tuple[str, ...] = ()
     columns: tuple[Column, ...]
     checks: tuple[Check, ...] = ()
     functional_dependencies: tuple[FunctionalDependency, ...] = ()
@@ -511,6 +515,7 @@ class Table(_Model):
         referenced = [
             *self.primary_key,
             *(c for key in self.unique_keys for c in key),
+            *self.entity_ids,
             *(c for fd in self.functional_dependencies for c in (*fd.determinant, *fd.dependent)),
             *(c for dep in self.dependencies for c in dep.columns),
             *(c for check in self.checks for c in _check_columns(check)),

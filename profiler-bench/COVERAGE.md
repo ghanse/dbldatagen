@@ -72,6 +72,16 @@ Documented keys that do **not** hold, so they are not declared (measured on the 
 | `simulated_retail.customers` | `customer_id` | 28,670 distinct over 28,813 rows (CDC versions), so `sales.customer_id` and `sales_orders.customer_id` reference no key |
 | `simulated_retail.sales_orders` | `order_number` | 4,000 distinct over 4,074 rows |
 
+Identifier columns that are no declared key or foreign key are declared as `entity_ids` (listed per table in
+`real_datasets.py`) when the profiler suppresses their values or they are near-unique entity references: the CDC
+and orphaned ids above whose key or reference does not hold, business keys beside a surrogate key (`c_customer_id`,
+`ca_address_id`, `d_date_id`, `i_item_id`), and TPC-DS customer-demographics references (1.9M parents). The
+discriminator leaves them out like keys; repetition scores still cover them, and the privacy guard does not read
+them. Low-cardinality codes and broken ids with few values stay features: item brand, class, category,
+manufacturer, and manager ids; household-demographics, time, store, promotion, web page and site, ship-mode, and
+warehouse surrogate keys; `support_agent_id`, `page_views.view_id` (5,000 values), `reviews.review_id` (1,000);
+and attribute codes (`d_*_seq`, `state_or_province_code`, `tax_code`, street and suite numbers, `tax_id`).
+
 Each real dataset has one sample, so reconstruction and privacy have no independent holdout or real-vs-real ceiling,
 and structure scoring has no planted truth to compare against. Wiring real datasets into the evaluator (skip
 structure when `ground_truth` is `none`; split a holdout) is not done yet.

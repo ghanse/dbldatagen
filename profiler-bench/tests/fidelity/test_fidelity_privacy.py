@@ -79,6 +79,14 @@ def test_copied_rows_fail_the_guard(real: dict[str, DataFrame], profile: Profile
     assert checks["profile.sensitive_value_leaks"]
 
 
+def test_entity_ids_do_not_change_the_guard(real: dict[str, DataFrame], profile: Profile) -> None:
+    manifest = _retail_manifest()
+    declared = {"customers": ("segment", "email"), "orders": ("customer_id", "status")}
+    tables = tuple(t.model_copy(update={"entity_ids": declared.get(t.name, ())}) for t in manifest.tables)
+    with_ids = manifest.model_copy(update={"tables": tables})
+    assert score_privacy(real, real, profile, with_ids) == score_privacy(real, real, profile, manifest)
+
+
 def test_sensitive_values_in_the_profile_are_found(
     spark: SparkSession, real: dict[str, DataFrame], profile: Profile
 ) -> None:
