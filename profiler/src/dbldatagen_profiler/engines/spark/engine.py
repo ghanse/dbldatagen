@@ -58,7 +58,7 @@ from dbldatagen_profiler.model import (
     canonicalize_iso_fraction,
 )
 from dbldatagen_profiler.model.profile import QUANTILE_INTERVALS, interval_holds_k
-from dbldatagen_profiler.pii.detect import analyze_table
+from dbldatagen_profiler.pii.detect import analyze_table, is_address_component_name, is_address_component_word
 from dbldatagen_profiler.pii.policy import PiiAction, PiiPolicy, profile_statistics_allowed
 
 
@@ -217,7 +217,12 @@ def profile_tables(
         pii_policy.validate_columns(references)
     policy = privacy or PrivacyPolicy()
     with _utc_session_time_zones(tables.values()):
-        analyses = {name: analyze_table(frame) for name, frame in tables.items()} if detect_pii else {}
+        pii_precision = enabled(features, "pii_precision")
+        analyses = (
+            {name: analyze_table(frame, precision=pii_precision) for name, frame in tables.items()}
+            if detect_pii
+            else {}
+        )
         profiled_tables = [
             _profile_table(
                 name,
@@ -229,6 +234,7 @@ def profile_tables(
                 emit_numeric_values=numeric_fidelity,
                 max_top_values=max_top_values,
                 numeric_fidelity=numeric_fidelity,
+                pii_precision=pii_precision and detect_pii,
             )
             for name, frame in tables.items()
         ]
@@ -337,6 +343,7 @@ def _profile_table(
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     numeric_fidelity: bool = False,
+    pii_precision: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
     pairs = _pearson_pairs(df)
@@ -346,6 +353,7 @@ def _profile_table(
         (path, expr)
         for path, expr in patterns.string_paths(df.schema)
         if not _is_free_text(semantics.get(".".join(path)))
+        and not (pii_precision and _vocabulary_only(path[-1], semantics.get(".".join(path))))
     ]
     count_shapes = (
         patterns.sketch_shape_counts if _fold_value_counts(df.sparkSession) else patterns.collect_shape_counts
@@ -412,7 +420,14 @@ def _profile_table(
         for index, field in enumerate(df.schema.fields)
     ]
     protected = [
-        _protect_column(column, table=name, path=column.name, semantics=semantics, pii_policy=pii_policy)
+        _protect_column(
+            column,
+            table=name,
+            path=column.name,
+            semantics=semantics,
+            pii_policy=pii_policy,
+            pii_precision=pii_precision,
+        )
         for column in columns
     ]
     targets = [
@@ -1417,6 +1432,16 @@ def _with_string_patterns(
     return patterns.with_patterns(columns, found)
 
 
+def _vocabulary_only(name: str, semantic: Semantic | None) -> bool:
+    """Whether `pii_precision` relaxed this street-component column (e.g. ``ca_street_type``) from an address.
+
+    Such a column may publish only top values in the street suffix and direction vocabulary and gets no patterns,
+    so an off-vocabulary value (an address the detection sample missed, or one repeated at least k times) is never
+    published; it stays in the unpublished remainder.
+    """
+    return semantic is None and is_address_component_name(name)
+
+
 def _is_free_text(semantic: Semantic | None) -> bool:
     """Returns whether a column is detected as free text, which gets no string patterns."""
     return semantic is not None and semantic.sensitivity == Sensitivity.FREE_TEXT
@@ -1445,6 +1470,7 @@ def _protect_column(
     path: str,
     semantics: Mapping[str, Any],
     pii_policy: PiiPolicy | None = None,
+    pii_precision: bool = False,
 ) -> ColumnProfile:
     updates: dict[str, Any] = {}
     semantic = semantics.get(path)
@@ -1486,6 +1512,9 @@ def _protect_column(
             updates["temporal"] = column.temporal.model_copy(update={"min": None, "max": None, "quantiles": None})
     if forbid_literals and column.string is not None:
         updates["string"] = column.string.model_copy(update={"top_values": None})
+    elif pii_precision and column.string is not None and _vocabulary_only(column.name, semantic):
+        kept = [item for item in column.string.top_values or [] if is_address_component_word(item.value)]
+        updates["string"] = column.string.model_copy(update={"top_values": kept or None})
     if column.numeric is not None and column.numeric.top_values and (semantic is not None or forbid_literals):
         numeric = updates.get("numeric", column.numeric)
         updates["numeric"] = numeric.model_copy(update={"top_values": None})
@@ -1497,6 +1526,7 @@ def _protect_column(
                 path=f"{path}.{child.name}",
                 semantics=semantics,
                 pii_policy=pii_policy,
+                pii_precision=pii_precision,
             )
             for child in column.children
         ]

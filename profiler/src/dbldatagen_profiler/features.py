@@ -16,6 +16,7 @@ FEATURE_GROUPS = frozenset(
         "text_composition",
         "numeric_fidelity",
         "identifier_statistics",
+        "pii_precision",
     }
 )
 

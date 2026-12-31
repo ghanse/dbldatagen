@@ -35,6 +35,19 @@ _CARD_SPAN = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _IBAN = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _POSTAL = re.compile(r"^\d{5}(?:-\d{4})?$")
+_ADDRESS_COMPONENT = re.compile(r"(^|_)(type|suffix|prefix|dir|direction)($|_)")
+# USPS-style street suffixes and directionals, compared lowercased without a trailing period.
+_ADDRESS_COMPONENT_WORDS = frozenset(
+    {
+        *("street", "st", "str", "avenue", "ave", "av", "road", "rd", "boulevard", "blvd", "lane", "ln"),
+        *("drive", "dr", "court", "ct", "way", "wy", "place", "pl", "circle", "cir", "parkway", "pkwy"),
+        *("highway", "hwy", "terrace", "ter", "trail", "trl", "square", "sq", "alley", "aly", "plaza", "plz"),
+        *("expressway", "expy", "freeway", "fwy", "loop", "pike", "row", "walk", "crescent", "cres"),
+        *("n", "s", "e", "w", "ne", "nw", "se", "sw", "north", "south", "east", "west"),
+        *("northeast", "northwest", "southeast", "southwest"),
+    }
+)
+ADDRESS_COMPONENT_MATCH_THRESHOLD = 0.95
 
 _HINTS: tuple[tuple[PiiClass, Sensitivity, re.Pattern[str]], ...] = (
     (PiiClass.EMAIL, Sensitivity.DIRECT_IDENTIFIER, re.compile(r"(^|_)(e_?mail|email_?address)($|_)")),
@@ -73,38 +86,43 @@ def _detect_table(frame: DataFrame, sample_rows: int, seed: int) -> dict[str, Se
     return _detect_rows(frame, rows)
 
 
-def _detect_rows(frame: DataFrame, rows: Sequence[Row]) -> dict[str, Semantic]:
+def _detect_rows(frame: DataFrame, rows: Sequence[Row], *, precision: bool = False) -> dict[str, Semantic]:
     result: dict[str, Semantic] = {}
     for field in frame.schema:
         values = [row[field.name] for row in rows if row[field.name] is not None]
-        _detect_field(field, values, field.name, result)
+        _detect_field(field, values, field.name, result, precision)
     return result
 
 
-def _detect_field(field: T.StructField, values: list[object], path: str, result: dict[str, Semantic]) -> None:
+def _detect_field(
+    field: T.StructField, values: list[object], path: str, result: dict[str, Semantic], precision: bool = False
+) -> None:
     data_type = field.dataType
     if not isinstance(data_type, (T.StructType, T.ArrayType, T.MapType)):
-        semantic = _classify(field, values)
+        semantic = _classify(field, values, precision=precision)
         if semantic is not None:
             result[path] = semantic
     if isinstance(data_type, T.StructType):
         for child in data_type.fields:
             child_values = [_struct_value(value, child.name) for value in values]
-            _detect_field(child, [value for value in child_values if value is not None], f"{path}.{child.name}", result)
+            _detect_field(
+                child, [value for value in child_values if value is not None], f"{path}.{child.name}", result, precision
+            )
     elif isinstance(data_type, T.ArrayType):
         elements = [element for value in values if isinstance(value, list | tuple) for element in value]
         child = T.StructField("element", data_type.elementType, data_type.containsNull)
-        _detect_field(child, [value for value in elements if value is not None], f"{path}.element", result)
+        _detect_field(child, [value for value in elements if value is not None], f"{path}.element", result, precision)
     elif isinstance(data_type, T.MapType):
         mappings = [value for value in values if isinstance(value, dict)]
         keys = [key for value in mappings for key in value]
         map_values = [item for value in mappings for item in value.values()]
-        _detect_field(T.StructField("key", data_type.keyType, False), keys, f"{path}.key", result)
+        _detect_field(T.StructField("key", data_type.keyType, False), keys, f"{path}.key", result, precision)
         _detect_field(
             T.StructField("value", data_type.valueType, data_type.valueContainsNull),
             [value for value in map_values if value is not None],
             f"{path}.value",
             result,
+            precision,
         )
 
 
@@ -117,11 +135,16 @@ def _struct_value(value: object, name: str) -> object:
 
 
 def analyze_table(
-    frame: DataFrame, sample_rows: int = 10_000, seed: int = 0
+    frame: DataFrame, sample_rows: int = 10_000, seed: int = 0, *, precision: bool = False
 ) -> tuple[dict[str, Semantic], list[tuple[list[str], float, int]]]:
-    """Detects semantics and quasi-identifiers from one collected sample."""
+    """Detects semantics and quasi-identifiers from one collected sample.
+
+    ``precision`` (feature group ``pii_precision``) stops street-suffix and direction columns from being
+    classified as street addresses, and classifies fixed-width codes with embedded PII spans as literal-free
+    direct identifiers (patterns of character classes, no values) instead of free text (no patterns).
+    """
     rows = _sample(frame, sample_rows, seed)
-    semantics = _detect_rows(frame, rows)
+    semantics = _detect_rows(frame, rows, precision=precision)
     return semantics, _find_quasi_identifier_sets(frame, semantics, rows)
 
 
@@ -131,9 +154,11 @@ def _sample(frame: DataFrame, sample_rows: int, seed: int) -> list[Row]:
     return frame.orderBy(order, *columns).limit(sample_rows).collect()
 
 
-def _classify(field: T.StructField, values: list[object]) -> Semantic | None:
+def _classify(field: T.StructField, values: list[object], *, precision: bool = False) -> Semantic | None:
     name = re.sub(r"[^a-z0-9]+", "_", field.name.lower()).strip("_")
     hint = next(((kind, sensitivity) for kind, sensitivity, pattern in _HINTS if pattern.search(name)), None)
+    if precision and _is_address_label(field.name, values):
+        hint = None
     evidence: list[SemanticEvidence] = []
     if hint:
         evidence.append(SemanticEvidence(method=EvidenceMethod.COLUMN_NAME, match_rate=1.0))
@@ -192,9 +217,12 @@ def _classify(field: T.StructField, values: list[object]) -> Semantic | None:
     span_rate = _rate(values, _contains_pii_span)
     if span_rate >= FREE_TEXT_MATCH_THRESHOLD:
         evidence.append(SemanticEvidence(method=EvidenceMethod.PII_SPAN, match_rate=span_rate))
+        # A fixed-width code is not prose but may embed real identifiers: as a direct identifier it publishes no
+        # literals, yet unlike free text it keeps patterns of character classes.
+        code = precision and _is_fixed_width_code(values)
         return Semantic(
-            pii_class=PiiClass.FREE_TEXT_PII,
-            sensitivity=Sensitivity.FREE_TEXT,
+            pii_class=PiiClass.OTHER if code else PiiClass.FREE_TEXT_PII,
+            sensitivity=Sensitivity.DIRECT_IDENTIFIER if code else Sensitivity.FREE_TEXT,
             confidence=min(0.95, 0.6 + span_rate * 0.35),
             evidence=evidence,
         )
@@ -301,6 +329,39 @@ def _plausible_birth_date(value: object) -> bool:
     today = date.today()
     age = today.year - moment.year - ((today.month, today.day) < (moment.month, moment.day))
     return 0 <= age <= 120
+
+
+def is_address_component_name(name: str) -> bool:
+    """Whether a column name has the street-address hint and names only a component, e.g. ``ca_street_type``."""
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    hint = next((kind for kind, _, pattern in _HINTS if pattern.search(normalized)), None)
+    return hint == PiiClass.STREET_ADDRESS and _ADDRESS_COMPONENT.search(normalized) is not None
+
+
+def is_address_component_word(value: object) -> bool:
+    """Whether a value is a street suffix or direction from the fixed vocabulary (case-insensitive)."""
+    return str(value).strip().rstrip(".").lower() in _ADDRESS_COMPONENT_WORDS
+
+
+def _is_address_label(name: str, values: list[object]) -> bool:
+    """Whether an address-hinted column only names a component (e.g. ``street_type``) holding street suffixes or
+    directions: at least 95% of sampled values are in the fixed component vocabulary. Such a column still publishes
+    only vocabulary values (enforced by the engine), never the rest."""
+    if not values or not is_address_component_name(name):
+        return False
+    known = sum(is_address_component_word(value) for value in values)
+    return known >= ADDRESS_COMPONENT_MATCH_THRESHOLD * len(values)
+
+
+def _is_fixed_width_code(values: list[object]) -> bool:
+    """Whether every value is a string of one shared length with no whitespace."""
+    texts = [value for value in values if isinstance(value, str)]
+    return (
+        bool(texts)
+        and len(texts) == len(values)
+        and len({len(text) for text in texts}) == 1
+        and not any(char.isspace() for text in texts for char in text)
+    )
 
 
 def _contains_pii_span(value: object) -> bool:
