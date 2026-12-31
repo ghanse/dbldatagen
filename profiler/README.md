@@ -579,6 +579,70 @@ rotate it when access changes. The CLI requires a key of at least 32 bytes in a 
 users unless `--allow-insecure-key-file` is explicitly supplied. Names and street addresses embedded in free text are
 not currently detected or replaced; validator-shaped spans such as emails, phones, cards, IDs, and IP addresses are.
 
+### Differential privacy mode
+
+`privacy.mode = "dp"` (rsi-0031) makes the whole profile `(epsilon, delta)`-differentially private for one privacy
+unit, so data sampled from it is too (post-processing). `epsilon` and `delta` are required; there is no default
+budget yet. With the mode off (the default), profiles are byte-identical to the build without it.
+
+```python
+from dbldatagen_profiler.engines.spark import profile_tables
+from dbldatagen_profiler.model import PrivacyPolicy
+
+privacy = PrivacyPolicy(mode="dp", epsilon=4.0, delta=1e-6)
+profile = profile_tables({"customers": customers, "orders": orders}, privacy=privacy)
+```
+
+**Privacy unit.** By default one row of each table. `unit_columns` names a column per table whose value is the unit
+(for example `[{"table": "customers", "column": "customer_id"}, {"table": "orders", "column": "customer_id"}]`);
+tables that name one share the unit, and
+`max_rows_per_unit` (required with it) bounds the rows a unit contributes to each of them. Extra rows are dropped
+before any statistic is computed, keeping the rows with the lowest `xxhash64` of the row (ties broken by the row's
+JSON), so the choice depends only on that unit's rows. Rows with a null unit value are single-row units. Unit columns
+publish no literals.
+
+**Accounting.** One zCDP accountant per run converts `(epsilon, delta)` to a budget `rho` (Bun and Steinke 2016),
+splits it across statistic families, and gives every release discrete Gaussian noise with
+`sigma = sensitivity / sqrt(2 * rho_release)` (at least 2). Half of `delta` is reserved for partition selection and
+shared by the planned selection releases; the other half converts `rho` to epsilon. `privacy.accounting` records
+`rho`, `rho_spent`, the reported `(epsilon_spent, delta_spent)`, the family weights, the unit of every table, every
+release with its `rho`, sensitivity, `sigma`, and selection `delta`, and the statistic kinds dp mode omits. Strict
+validation recomputes all of it.
+
+Default family weights (renormalised over the families a run has; set `privacy.budget_weights`, a list of `{family, weight}`, to change them):
+
+| Family | Weight | Releases (sensitivity; `m` = rows per unit in the table) |
+|---|---|---|
+| `counts` | 0.20 | row count, null count, boolean true count, distinct count (`m`); repetition buckets on a fixed 1, 2, 3-4, ... grid (`sqrt(2) m`) |
+| `distributions` | 0.35 | numeric and temporal values, and string and collection lengths: a fixed octave histogram for a DP range, a histogram over it for the support, and one over the support (unit bins for narrow integers, published as a histogram) for quantiles, min, max, mean, and stddev (`m` each, shares 1:1:2; lengths weigh half as much as values). The last two have about 8 sigma noisy rows per bin, at most 128 |
+| `top_values` | 0.20 | DP partition selection over string values, then their noisy counts (`m`; a unit touches at most `m` keys with at most `m` rows) |
+| `patterns` | 0.10 | DP partition selection over fine shape keys of the rows outside the selected top values, and over `domain@shape` keys of email values (`m`) |
+| `dependencies` | 0.10 | Pearson from noisy sums of values clipped to the DP range (`1024 sqrt(6) m` in units of 1/1024); Cramér's V and pair cells from a noisy table over the selected values plus `other` and null (`m`); temporal pairs from paired and ordered counts and a fixed lag grid (`sqrt(3) m`) |
+| `relationships` | 0.05 | per FK to a DP key: orphan key count (`m_parent + m_child` with a shared unit, else the larger) and fan-out histogram (`m_parent + sqrt(2) m_child`, else the larger of `m_parent` and `sqrt(2) m_child`) |
+
+Partition selection publishes a key only when its noisy count exceeds `min_count - 1 + m + sigma * sqrt(2 ln(m /
+delta_release))`, where keys with fewer than `min_count = ceil(sigma)` rows are dropped before noise; a key one unit
+brings into existence is published with probability at most `delta_release` (Gaussian thresholding, Wilson et al.
+2020). Keys are DP keys: key-named columns whose noisy null count is near 0 and noisy distinct count near the noisy
+row count, decided from the counts without extra budget. Min and max are never exact: they are the outer edges of the
+noisy histograms.
+
+**Not applied in dp mode.** k-thinning of quantiles and histograms, the 90% top-value coverage rule and the
+distinct-count cap, the wide-level linkage guards, the pattern language floor and short-code check, and the pair-cell
+grid rules. DP replaces them; the model skips its `min_value_count` checks for dp profiles. **Still applied.** No
+literals for direct identifiers, secrets, free text, or PII-policy columns; no key, foreign-key, or unit-column
+literals; `extremes` and `enumerations` suppression.
+
+**Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values` (`numeric_fidelity`), text
+composition (`text_composition`), relationship conditioning, quasi-identifier sets, composite keys, nested child
+statistics (children carry their schema only), the coarse pattern level, and PII detection evidence. PII detection
+still classifies columns from a data sample; that classification is not covered by the accountant, and dp profiles
+publish only its class and sensitivity at confidence 1.
+
+**Noise key.** Noise comes from HMAC-SHA256 streams of a secret key, `os.urandom(32)` by default. Pass
+`profile_tables(..., dp_key=key)` (at least 32 bytes) to reproduce a profile; the key is never written to it. The
+streaming engine rejects dp mode.
+
 ### Versioning
 
 `spec_version` follows `major.minor.patch`, and the major version is fixed by the JSON Schema (`^0\.` for this
@@ -595,6 +659,8 @@ field into an enum. Profiles the profiler wrote under an earlier minor version s
 
 Spec changes:
 
+- **0.11.0**: adds the dp-mode privacy fields (`mode`, `epsilon`, `delta`, `unit_columns`, `max_rows_per_unit`,
+  `budget_weights`, and `accounting`). Only dp profiles use 0.11.0; other profiles keep their earlier versions.
 - **0.3.0**: `semantic.evidence[].method` is the `EvidenceMethod` enum instead of a free string. Every method earlier
   profilers wrote is in the enum, so their profiles still load; an unknown method is rejected.
 - **0.2.0**: adds `semantic` and table quasi-identifier sets.

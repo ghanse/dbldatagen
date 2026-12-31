@@ -15,6 +15,7 @@ are strings, and `boolean` values are booleans.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator
 from datetime import date, datetime, time, timedelta
@@ -26,12 +27,14 @@ from typing import Annotated, Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationInfo, model_validator
 
 
-SPEC_VERSION = "0.10.0"
+SPEC_VERSION = "0.11.0"
+COMPOSITION_SPEC_VERSION = "0.10.0"
 BASE_SPEC_VERSION = "0.9.0"
 SUPPORTED_MAJOR_VERSION = int(SPEC_VERSION.split(".", maxsplit=1)[0])
 STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
 QUANTILE_INTERVALS = 6
+DP_FAMILIES = ("counts", "distributions", "top_values", "patterns", "dependencies", "relationships")
 _ROW_TOLERANCE = 1e-9
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -1200,13 +1203,102 @@ class ValueTreatment(str, Enum):
     SUPPRESSED = "suppressed"
 
 
+class UnitColumn(_SpecModel):
+    """Column whose value identifies a privacy unit in one table (dp mode).
+
+    Attributes:
+        table: Table name.
+        column: Column name.
+    """
+
+    table: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+
+
+class FamilyWeight(_SpecModel):
+    """Budget weight of one statistic family (dp mode).
+
+    Attributes:
+        family: Statistic family; see `dbldatagen_profiler.dp.FAMILIES`.
+        weight: Non-negative weight; a family's share of `rho` is its weight over the sum of the run's weights.
+    """
+
+    family: str = Field(min_length=1)
+    weight: Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+
+
+class DpUnit(_SpecModel):
+    """Privacy unit of one table in a dp-mode profile.
+
+    Attributes:
+        table: Table name.
+        column: Column whose value identifies a unit, or None when each row is its own unit.
+        max_rows: Most rows one unit contributes to the table; rows beyond it were dropped before profiling.
+    """
+
+    table: str = Field(min_length=1)
+    column: str | None = None
+    max_rows: Annotated[int, Field(ge=1)] = 1
+
+
+class DpRelease(_SpecModel):
+    """Budget one released statistic used, from the profile run's zCDP accountant.
+
+    Attributes:
+        name: Statistic name, such as `orders.amount:histogram`.
+        family: Statistic family; see `dbldatagen_profiler.dp.FAMILIES`.
+        rho: zCDP cost, `sensitivity ** 2 / (2 * sigma ** 2)`.
+        sensitivity: L2 sensitivity of the released counts for one privacy unit.
+        sigma: Standard deviation of the discrete Gaussian noise added to each count.
+        delta: Partition-selection failure probability; 0 for statistics over a fixed domain.
+    """
+
+    name: str = Field(min_length=1)
+    family: str = Field(min_length=1)
+    rho: Annotated[float, Field(ge=0.0)]
+    sensitivity: Annotated[float, Field(gt=0.0)]
+    sigma: Annotated[float, Field(gt=0.0)]
+    delta: Annotated[float, Field(ge=0.0, lt=1.0)] = 0.0
+
+
+class DpAccounting(_SpecModel):
+    """zCDP accounting of a dp-mode profile run, written by the producer.
+
+    The published guarantee is `(epsilon_spent, delta_spent)`-differential privacy for one privacy unit, with
+    `epsilon_spent <= privacy.epsilon` and `delta_spent <= privacy.delta`. See `dbldatagen_profiler.dp.accounting`.
+
+    Attributes:
+        rho: zCDP budget derived from `privacy.epsilon` and `delta_conversion`.
+        rho_spent: Sum of the releases' `rho`; at most `rho`.
+        delta_conversion: Delta used to convert `rho` to epsilon.
+        delta_selection: Delta reserved for partition selection; `delta_conversion + delta_selection = privacy.delta`.
+        epsilon_spent: Epsilon of `rho_spent` at `delta_conversion`.
+        delta_spent: `delta_conversion` plus the releases' `delta`.
+        family_weights: Budget weight per statistic family that the run used.
+        units: Privacy unit per table.
+        releases: Every released statistic and its budget.
+        omitted: Statistic kinds that dp mode does not release yet.
+    """
+
+    rho: Annotated[float, Field(gt=0.0)]
+    rho_spent: Annotated[float, Field(ge=0.0)]
+    delta_conversion: Annotated[float, Field(gt=0.0, lt=1.0)]
+    delta_selection: Annotated[float, Field(ge=0.0, lt=1.0)]
+    epsilon_spent: Annotated[float, Field(ge=0.0)]
+    delta_spent: Annotated[float, Field(gt=0.0, lt=1.0)]
+    family_weights: list[FamilyWeight]
+    units: list[DpUnit]
+    releases: list[DpRelease]
+    omitted: list[str] = Field(default_factory=list)
+
+
 class PrivacyPolicy(_SpecModel):
     """Privacy policy that the producer applied when writing the profile.
 
     Attributes:
         min_value_count: Fewest rows a literal value must occur in before it may appear in `top_values` or an
             enumeration constraint, and fewest rows a string pattern must match (default 10). Literals embedded in
-            regexes are checked by the benchmark's privacy guard, not by this model.
+            regexes are checked by the benchmark's privacy guard, not by this model. Not applied in dp mode.
         extremes: Treatment of data extremes (default "exact"). When "suppressed", numeric and temporal `min` and
             `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set
             `generalized_outer_edges`; composition summaries may not appear.
@@ -1214,12 +1306,108 @@ class PrivacyPolicy(_SpecModel):
             none of them may appear.
         allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may
             appear (default false).
+        mode: Optional "dp" for differential privacy. Every published statistic is then noisy and the profile as a
+            whole is `(epsilon, delta)`-differentially private for one privacy unit; the k-based rules tied to
+            `min_value_count` (k-thinning, the 90% top-value coverage rule, the pattern language floor, and the
+            pair-cell grid rules) are replaced by the DP mechanisms and are not applied. Structural rules (no
+            literals for direct identifiers, secrets, and free text; no key literals) still apply.
+        epsilon: Target epsilon; required in dp mode and forbidden otherwise.
+        delta: Target delta, in (0, 1); required in dp mode and forbidden otherwise.
+        unit_columns: Optional column per table whose value identifies a privacy unit; tables without one use one
+            row per unit. Tables that name a unit column share one unit domain (such as a customer id across
+            FK-linked tables). dp mode only.
+        max_rows_per_unit: Most rows one unit may contribute to each table that names a unit column; required with
+            `unit_columns`. Extra rows are dropped deterministically before any statistic is computed.
+        budget_weights: Optional budget weight per statistic family (default `dbldatagen_profiler.dp.DEFAULT_WEIGHTS`).
+        accounting: zCDP accounting written by the producer; required in a dp-mode profile.
     """
 
     min_value_count: Annotated[int, Field(ge=1)] = DEFAULT_MIN_VALUE_COUNT
     extremes: ValueTreatment = ValueTreatment.EXACT
     enumerations: ValueTreatment = ValueTreatment.EXACT
     allow_expression_constraints: bool = False
+    mode: Literal["dp"] | None = None
+    epsilon: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] | None = None
+    delta: Annotated[float, Field(gt=0.0, lt=1.0)] | None = None
+    unit_columns: list[UnitColumn] | None = None
+    max_rows_per_unit: Annotated[int, Field(ge=1)] | None = None
+    budget_weights: list[FamilyWeight] | None = None
+    accounting: DpAccounting | None = None
+
+    @model_validator(mode="after")
+    def _check_dp_fields(self) -> PrivacyPolicy:
+        dp_fields = ("epsilon", "delta", "unit_columns", "max_rows_per_unit", "budget_weights", "accounting")
+        if self.mode is None:
+            present = [name for name in dp_fields if getattr(self, name) is not None]
+            if present:
+                raise ValueError(f"privacy fields {present} require privacy.mode='dp'")
+            return self
+        if self.epsilon is None or self.delta is None:
+            raise ValueError("privacy.mode='dp' requires both epsilon and delta")
+        if (self.unit_columns is None) != (self.max_rows_per_unit is None):
+            raise ValueError("privacy.unit_columns and privacy.max_rows_per_unit must be given together")
+        if self.unit_columns is not None:
+            tables = [item.table for item in self.unit_columns]
+            if len(set(tables)) != len(tables):
+                raise ValueError("privacy.unit_columns names a table more than once")
+        if self.budget_weights is not None:
+            _check_family_weights(self.budget_weights, "privacy.budget_weights")
+        if self.accounting is not None:
+            _check_accounting(self, self.accounting)
+        return self
+
+    @property
+    def is_dp(self) -> bool:
+        """Whether the policy is differential-privacy mode."""
+        return self.mode == "dp"
+
+
+def _check_family_weights(weights: list[FamilyWeight], where: str) -> None:
+    families = [item.family for item in weights]
+    unknown = sorted(set(families) - set(DP_FAMILIES))
+    if unknown:
+        raise ValueError(f"{where} names unknown statistic families {unknown}")
+    if len(set(families)) != len(families):
+        raise ValueError(f"{where} names a family more than once")
+    if not any(item.weight > 0 for item in weights):
+        raise ValueError(f"{where} needs at least one positive weight")
+
+
+def _check_accounting(policy: PrivacyPolicy, accounting: DpAccounting) -> None:
+    """Checks that recorded zCDP accounting is internally consistent and within the declared budget."""
+    assert policy.epsilon is not None and policy.delta is not None
+    tolerance = 1e-9
+    if abs(accounting.delta_conversion + accounting.delta_selection - policy.delta) > tolerance * policy.delta:
+        raise ValueError("privacy.accounting deltas must add up to privacy.delta")
+    log_term = math.log(1 / accounting.delta_conversion)
+    budget = (math.sqrt(policy.epsilon + log_term) - math.sqrt(log_term)) ** 2
+    if abs(accounting.rho - budget) > tolerance * budget:
+        raise ValueError("privacy.accounting.rho does not match privacy.epsilon at delta_conversion")
+    spent = sum(release.rho for release in accounting.releases)
+    if abs(spent - accounting.rho_spent) > tolerance * max(spent, 1e-300) or spent > accounting.rho * (1 + tolerance):
+        raise ValueError("privacy.accounting releases must sum to rho_spent, at most rho")
+    selection = sum(release.delta for release in accounting.releases)
+    if selection > accounting.delta_selection * (1 + tolerance) + 1e-300:
+        raise ValueError("privacy.accounting selection deltas exceed delta_selection")
+    if abs(accounting.delta_spent - accounting.delta_conversion - selection) > tolerance * policy.delta:
+        raise ValueError("privacy.accounting.delta_spent must be delta_conversion plus the selection deltas")
+    epsilon = spent + 2 * math.sqrt(spent * log_term)
+    if abs(accounting.epsilon_spent - epsilon) > tolerance * max(epsilon, 1.0) or epsilon > policy.epsilon * (
+        1 + tolerance
+    ):
+        raise ValueError("privacy.accounting.epsilon_spent must match rho_spent and stay within privacy.epsilon")
+    for release in accounting.releases:
+        if release.family not in DP_FAMILIES:
+            raise ValueError(f"privacy.accounting release {release.name!r} has unknown family {release.family!r}")
+        expected = release.sensitivity**2 / (2 * release.sigma**2)
+        if abs(release.rho - expected) > tolerance * expected:
+            raise ValueError(
+                f"privacy.accounting release {release.name!r} rho does not match its sensitivity and sigma"
+            )
+    names = [release.name for release in accounting.releases]
+    if len(set(names)) != len(names):
+        raise ValueError("privacy.accounting repeats a release")
+    _check_family_weights(accounting.family_weights, "privacy.accounting.family_weights")
 
 
 class EngineInfo(_SpecModel):
@@ -1354,6 +1542,8 @@ class Profile(_SpecModel):
     def _check_conditioning(self, rel: Relationship, tables: dict[str, TableProfile]) -> None:
         conditioning = rel.conditioning
         assert conditioning is not None
+        if self.privacy.is_dp:
+            raise ValueError("relationship conditioning is not released in dp mode")
         parent = next((c for c in tables[rel.parent_table].columns if c.name == conditioning.parent_column), None)
         if parent is None:
             raise ValueError(
@@ -1386,8 +1576,13 @@ class Profile(_SpecModel):
     @model_validator(mode="after")
     def _check_privacy(self, info: ValidationInfo) -> Profile:
         strict = bool(info.context and info.context.get(STRICT_CONTEXT_KEY))
+        if self.privacy.is_dp:
+            self._check_dp()
         for table in self.tables:
             _check_table_privacy(table, self.privacy, strict=strict)
+            if self.privacy.is_dp:
+                # dp mode: noise and partition selection replace the k-based pair-cell and lag-interval rules.
+                continue
             for dependency in table.dependencies or []:
                 for cell in dependency.pair_cells or []:
                     if cell.count < self.privacy.min_value_count:
@@ -1412,6 +1607,22 @@ class Profile(_SpecModel):
                             f"temporal lag quantile intervals cover fewer than {self.privacy.min_value_count} rows"
                         )
         return self
+
+    def _check_dp(self) -> None:
+        """Checks that a dp-mode profile carries accounting whose units name real tables and columns."""
+        accounting = self.privacy.accounting
+        if accounting is None:
+            raise ValueError("a profile with privacy.mode='dp' must record privacy.accounting")
+        columns = {table.name: {column.name for column in table.columns} for table in self.tables}
+        units = {unit.table: unit for unit in accounting.units}
+        if len(units) != len(accounting.units) or set(units) != set(columns):
+            raise ValueError("privacy.accounting.units must name every table exactly once")
+        for unit in accounting.units:
+            if unit.column is not None and unit.column not in columns[unit.table]:
+                raise ValueError(f"privacy.accounting unit column {unit.column!r} is not a column of {unit.table!r}")
+        declared = {item.table: item.column for item in self.privacy.unit_columns or []}
+        if {table: unit.column for table, unit in units.items() if unit.column is not None} != declared:
+            raise ValueError("privacy.unit_columns does not match privacy.accounting.units")
 
 
 def _pair_cell_marginal_leftovers(
@@ -1520,6 +1731,10 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy, *, strict: 
     k = policy.min_value_count
     suppress_extremes = policy.extremes == ValueTreatment.SUPPRESSED
     suppress_enumerations = policy.enumerations == ValueTreatment.SUPPRESSED
+    if policy.is_dp and table.quasi_identifier_sets:
+        raise ValueError(
+            f"table {table.name!r}: quasi_identifier_sets are exact sample statistics, forbidden in dp mode"
+        )
     if any(column.value_count is not None for column in table.columns):
         raise ValueError(f"table {table.name!r}: value_count is only valid on nested columns")
     for top_level in table.columns:
@@ -1533,7 +1748,7 @@ def _check_table_privacy(table: TableProfile, policy: PrivacyPolicy, *, strict: 
         if isinstance(constraint, EnumerationConstraint):
             if suppress_enumerations:
                 raise ValueError(f"table {table.name!r}: enumeration present but privacy.enumerations is suppressed")
-            if constraint.min_value_count < k:
+            if constraint.min_value_count < k and not policy.is_dp:
                 raise ValueError(
                     f"table {table.name!r}: enumeration on {constraint.column!r} has values in fewer than {k} rows"
                 )
@@ -1612,15 +1827,20 @@ def _check_column_privacy(  # noqa: PLR0912
             literal-bearing statistics have no known value count, or a suppressed value class is present.
     """
     k = policy.min_value_count
-    if column.repetition is not None:
+    dp = policy.is_dp
+    if column.semantic is not None and dp and (column.semantic.evidence or column.semantic.confidence != 1.0):
+        raise ValueError(f"column {column.name!r}: dp mode publishes semantics without evidence, at confidence 1")
+    if column.repetition is not None and not dp:
         sparse = [bucket.distinct_count for bucket in column.repetition if bucket.distinct_count < k]
         if sparse:
             raise ValueError(
                 f"column {column.name!r}: repetition buckets must each cover at least {k} distinct values: {sparse}"
             )
     string = column.string or StringStats()
-    _check_composition_privacy(column, value_count, policy)
     numeric_top_values = column.numeric.top_values if column.numeric else None
+    if dp and (string.composition is not None or numeric_top_values):
+        raise ValueError(f"column {column.name!r}: composition and numeric top_values are not released in dp mode")
+    _check_composition_privacy(column, value_count, policy)
     _check_numeric_top_values_privacy(column, numeric_top_values, policy)
     if column.semantic is not None and column.semantic.sensitivity in {
         Sensitivity.DIRECT_IDENTIFIER,
@@ -1643,6 +1863,10 @@ def _check_column_privacy(  # noqa: PLR0912
     if value_count is None:
         if string.top_values or numeric_top_values or string.patterns or histogram is not None:
             raise ValueError(f"column {column.name!r}: nested patterns, top_values, or histogram require value_count")
+        return
+    if dp:
+        # dp mode: every count is noisy and keys pass DP partition selection, so the k-based rules below (repetition
+        # coverage, quantile support and intervals, histogram bins and totals, and rare values or patterns) do not apply.
         return
     non_null_rows = value_count * (1.0 - column.null_fraction)
     if column.repetition is not None:

@@ -1,0 +1,1499 @@
+{
+  "spec_version": "0.9.0",
+  "created_at": "2026-12-31T16:56:16.085022Z",
+  "engine": {
+    "name": "pyspark",
+    "version": "4.1.1"
+  },
+  "privacy": {
+    "min_value_count": 10,
+    "extremes": "exact",
+    "enumerations": "exact",
+    "allow_expression_constraints": false
+  },
+  "tables": [
+    {
+      "name": "customers",
+      "row_count": 600,
+      "columns": [
+        {
+          "name": "customer_id",
+          "logical_type": "int64",
+          "source_type": "bigint",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 600,
+            "exact": true
+          },
+          "numeric": {
+            "mean": 299.5,
+            "stddev": 173.349358234
+          },
+          "semantic": {
+            "pii_class": "account_id",
+            "sensitivity": "direct_identifier",
+            "confidence": 0.85,
+            "evidence": [
+              {
+                "method": "column_name",
+                "match_rate": 1.0
+              },
+              {
+                "method": "sample_uniqueness",
+                "match_rate": 1.0
+              }
+            ]
+          }
+        },
+        {
+          "name": "segment",
+          "logical_type": "string",
+          "source_type": "string",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 4,
+            "exact": true
+          },
+          "string": {
+            "length": {
+              "min": 4,
+              "max": 5,
+              "mean": 4.73333333333,
+              "stddev": 0.442585613863
+            },
+            "top_values": [
+              {
+                "value": "gamma",
+                "frequency": 0.2816666666666667
+              },
+              {
+                "value": "beta",
+                "frequency": 0.26666666666666666
+              },
+              {
+                "value": "alpha",
+                "frequency": 0.23666666666666666
+              },
+              {
+                "value": "delta",
+                "frequency": 0.215
+              }
+            ]
+          }
+        },
+        {
+          "name": "email",
+          "logical_type": "string",
+          "source_type": "string",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 600,
+            "exact": true
+          },
+          "string": {
+            "length": {
+              "min": 14,
+              "max": 19,
+              "mean": 17.3866666667,
+              "stddev": 1.56457727805
+            },
+            "patterns": [
+              {
+                "regex": "[a-z]{4}\\d{1,3}@example\\.com",
+                "coverage": 0.5233333333333333
+              },
+              {
+                "regex": "[a-z]{4}\\d{1,3}@mail\\.org",
+                "coverage": 0.4766666666666667
+              }
+            ]
+          },
+          "semantic": {
+            "pii_class": "email",
+            "sensitivity": "direct_identifier",
+            "confidence": 1.0,
+            "evidence": [
+              {
+                "method": "column_name",
+                "match_rate": 1.0
+              },
+              {
+                "method": "email",
+                "match_rate": 1.0
+              }
+            ]
+          }
+        },
+        {
+          "name": "age",
+          "logical_type": "int32",
+          "source_type": "int",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 73,
+            "exact": true
+          },
+          "numeric": {
+            "min": 18,
+            "max": 90,
+            "mean": 53.77,
+            "stddev": 20.8506198288,
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": 18
+              },
+              {
+                "q": 0.02,
+                "value": 19
+              },
+              {
+                "q": 0.04,
+                "value": 21
+              },
+              {
+                "q": 0.06,
+                "value": 22
+              },
+              {
+                "q": 0.08,
+                "value": 23
+              },
+              {
+                "q": 0.1,
+                "value": 24
+              },
+              {
+                "q": 0.12,
+                "value": 25
+              },
+              {
+                "q": 0.14,
+                "value": 27
+              },
+              {
+                "q": 0.16,
+                "value": 29
+              },
+              {
+                "q": 0.18,
+                "value": 30
+              },
+              {
+                "q": 0.2,
+                "value": 32
+              },
+              {
+                "q": 0.22,
+                "value": 34
+              },
+              {
+                "q": 0.24,
+                "value": 35
+              },
+              {
+                "q": 0.26,
+                "value": 36
+              },
+              {
+                "q": 0.28,
+                "value": 38
+              },
+              {
+                "q": 0.3,
+                "value": 40
+              },
+              {
+                "q": 0.32,
+                "value": 41
+              },
+              {
+                "q": 0.34,
+                "value": 43
+              },
+              {
+                "q": 0.36,
+                "value": 44
+              },
+              {
+                "q": 0.38,
+                "value": 46
+              },
+              {
+                "q": 0.4,
+                "value": 47
+              },
+              {
+                "q": 0.42,
+                "value": 49
+              },
+              {
+                "q": 0.44,
+                "value": 49
+              },
+              {
+                "q": 0.46,
+                "value": 51
+              },
+              {
+                "q": 0.48,
+                "value": 52
+              },
+              {
+                "q": 0.5,
+                "value": 54
+              },
+              {
+                "q": 0.52,
+                "value": 56
+              },
+              {
+                "q": 0.54,
+                "value": 57
+              },
+              {
+                "q": 0.56,
+                "value": 59
+              },
+              {
+                "q": 0.58,
+                "value": 60
+              },
+              {
+                "q": 0.6,
+                "value": 62
+              },
+              {
+                "q": 0.62,
+                "value": 63
+              },
+              {
+                "q": 0.64,
+                "value": 64
+              },
+              {
+                "q": 0.66,
+                "value": 66
+              },
+              {
+                "q": 0.68,
+                "value": 67
+              },
+              {
+                "q": 0.7,
+                "value": 68
+              },
+              {
+                "q": 0.72,
+                "value": 69
+              },
+              {
+                "q": 0.74,
+                "value": 70
+              },
+              {
+                "q": 0.76,
+                "value": 72
+              },
+              {
+                "q": 0.78,
+                "value": 73
+              },
+              {
+                "q": 0.8,
+                "value": 75
+              },
+              {
+                "q": 0.82,
+                "value": 76
+              },
+              {
+                "q": 0.84,
+                "value": 78
+              },
+              {
+                "q": 0.86,
+                "value": 79
+              },
+              {
+                "q": 0.88,
+                "value": 81
+              },
+              {
+                "q": 0.9,
+                "value": 82
+              },
+              {
+                "q": 0.92,
+                "value": 83
+              },
+              {
+                "q": 0.94,
+                "value": 85
+              },
+              {
+                "q": 0.96,
+                "value": 88
+              },
+              {
+                "q": 0.98,
+                "value": 89
+              },
+              {
+                "q": 1.0,
+                "value": 90
+              }
+            ]
+          }
+        },
+        {
+          "name": "balance",
+          "logical_type": "decimal",
+          "source_type": "decimal(10,2)",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "precision": 10,
+          "scale": 2,
+          "distinct_count": {
+            "value": 599,
+            "exact": true
+          },
+          "numeric": {
+            "min": "3.62",
+            "max": "998.09",
+            "mean": 501.211066667,
+            "stddev": 291.039968196,
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": "3.62"
+              },
+              {
+                "q": 0.02,
+                "value": "21.28"
+              },
+              {
+                "q": 0.04,
+                "value": "40.00"
+              },
+              {
+                "q": 0.06,
+                "value": "56.82"
+              },
+              {
+                "q": 0.08,
+                "value": "71.99"
+              },
+              {
+                "q": 0.1,
+                "value": "88.25"
+              },
+              {
+                "q": 0.12,
+                "value": "114.71"
+              },
+              {
+                "q": 0.14,
+                "value": "131.37"
+              },
+              {
+                "q": 0.16,
+                "value": "152.75"
+              },
+              {
+                "q": 0.18,
+                "value": "182.30"
+              },
+              {
+                "q": 0.2,
+                "value": "203.21"
+              },
+              {
+                "q": 0.22,
+                "value": "217.65"
+              },
+              {
+                "q": 0.24,
+                "value": "230.05"
+              },
+              {
+                "q": 0.26,
+                "value": "253.11"
+              },
+              {
+                "q": 0.28,
+                "value": "271.11"
+              },
+              {
+                "q": 0.3,
+                "value": "288.52"
+              },
+              {
+                "q": 0.32,
+                "value": "306.54"
+              },
+              {
+                "q": 0.34,
+                "value": "326.34"
+              },
+              {
+                "q": 0.36,
+                "value": "362.83"
+              },
+              {
+                "q": 0.38,
+                "value": "373.01"
+              },
+              {
+                "q": 0.4,
+                "value": "393.52"
+              },
+              {
+                "q": 0.42,
+                "value": "421.70"
+              },
+              {
+                "q": 0.44,
+                "value": "439.40"
+              },
+              {
+                "q": 0.46,
+                "value": "466.42"
+              },
+              {
+                "q": 0.48,
+                "value": "490.82"
+              },
+              {
+                "q": 0.5,
+                "value": "508.16"
+              },
+              {
+                "q": 0.52,
+                "value": "525.20"
+              },
+              {
+                "q": 0.54,
+                "value": "548.81"
+              },
+              {
+                "q": 0.56,
+                "value": "580.77"
+              },
+              {
+                "q": 0.58,
+                "value": "599.52"
+              },
+              {
+                "q": 0.6,
+                "value": "614.73"
+              },
+              {
+                "q": 0.62,
+                "value": "635.87"
+              },
+              {
+                "q": 0.64,
+                "value": "655.36"
+              },
+              {
+                "q": 0.66,
+                "value": "668.24"
+              },
+              {
+                "q": 0.68,
+                "value": "690.07"
+              },
+              {
+                "q": 0.7,
+                "value": "701.62"
+              },
+              {
+                "q": 0.72,
+                "value": "719.85"
+              },
+              {
+                "q": 0.74,
+                "value": "739.83"
+              },
+              {
+                "q": 0.76,
+                "value": "774.30"
+              },
+              {
+                "q": 0.78,
+                "value": "786.37"
+              },
+              {
+                "q": 0.8,
+                "value": "804.11"
+              },
+              {
+                "q": 0.82,
+                "value": "820.37"
+              },
+              {
+                "q": 0.84,
+                "value": "835.82"
+              },
+              {
+                "q": 0.86,
+                "value": "851.69"
+              },
+              {
+                "q": 0.88,
+                "value": "872.39"
+              },
+              {
+                "q": 0.9,
+                "value": "896.48"
+              },
+              {
+                "q": 0.92,
+                "value": "911.91"
+              },
+              {
+                "q": 0.94,
+                "value": "931.60"
+              },
+              {
+                "q": 0.96,
+                "value": "957.95"
+              },
+              {
+                "q": 0.98,
+                "value": "971.70"
+              },
+              {
+                "q": 1.0,
+                "value": "998.09"
+              }
+            ]
+          }
+        },
+        {
+          "name": "signup",
+          "logical_type": "date",
+          "source_type": "date",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 435,
+            "exact": true
+          },
+          "temporal": {
+            "min": "2020-01-01",
+            "max": "2022-06-16",
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": "2020-01-01"
+              },
+              {
+                "q": 0.05,
+                "value": "2020-02-05"
+              },
+              {
+                "q": 0.1,
+                "value": "2020-03-17"
+              },
+              {
+                "q": 0.25,
+                "value": "2020-08-07"
+              },
+              {
+                "q": 0.5,
+                "value": "2021-04-09"
+              },
+              {
+                "q": 0.75,
+                "value": "2021-11-05"
+              },
+              {
+                "q": 0.9,
+                "value": "2022-02-20"
+              },
+              {
+                "q": 0.95,
+                "value": "2022-04-03"
+              },
+              {
+                "q": 1.0,
+                "value": "2022-06-16"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vip",
+          "logical_type": "boolean",
+          "source_type": "boolean",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 2,
+            "exact": true
+          },
+          "boolean": {
+            "true_fraction": 0.30833333333333335
+          }
+        }
+      ],
+      "primary_key": {
+        "columns": [
+          "customer_id"
+        ],
+        "confidence": 1.0
+      },
+      "unique_keys": [
+        {
+          "columns": [
+            "email"
+          ],
+          "confidence": 1.0
+        }
+      ],
+      "dependencies": [
+        {
+          "columns": [
+            "age",
+            "balance"
+          ],
+          "method": "pearson",
+          "value": 0.059284167482
+        },
+        {
+          "columns": [
+            "balance",
+            "signup"
+          ],
+          "method": "pearson",
+          "value": 0.0174716467145
+        },
+        {
+          "columns": [
+            "age",
+            "signup"
+          ],
+          "method": "pearson",
+          "value": 0.0191394786919
+        }
+      ],
+      "quasi_identifier_sets": [
+        {
+          "columns": [
+            "segment",
+            "signup"
+          ],
+          "unique_fraction": 0.8316666666666667,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "age",
+            "signup"
+          ],
+          "unique_fraction": 0.9833333333333333,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "segment",
+            "age",
+            "signup"
+          ],
+          "unique_fraction": 0.9966666666666667,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "segment",
+            "signup",
+            "vip"
+          ],
+          "unique_fraction": 0.9133333333333333,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "age",
+            "signup",
+            "vip"
+          ],
+          "unique_fraction": 0.9966666666666667,
+          "k_anonymity": 1
+        }
+      ]
+    },
+    {
+      "name": "orders",
+      "row_count": 1500,
+      "columns": [
+        {
+          "name": "order_id",
+          "logical_type": "int64",
+          "source_type": "bigint",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 1500,
+            "exact": true
+          },
+          "numeric": {
+            "mean": 749.5,
+            "stddev": 433.157015411
+          }
+        },
+        {
+          "name": "customer_id",
+          "logical_type": "int64",
+          "source_type": "bigint",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 562,
+            "exact": true
+          },
+          "numeric": {
+            "mean": 301.339333333,
+            "stddev": 174.296463028
+          },
+          "semantic": {
+            "pii_class": "account_id",
+            "sensitivity": "direct_identifier",
+            "confidence": 0.3,
+            "evidence": [
+              {
+                "method": "column_name",
+                "match_rate": 1.0
+              },
+              {
+                "method": "sample_uniqueness",
+                "match_rate": 0.37466666666666665
+              }
+            ]
+          }
+        },
+        {
+          "name": "amount",
+          "logical_type": "float64",
+          "source_type": "double",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 1500,
+            "exact": true
+          },
+          "numeric": {
+            "min": 0.0181686246729,
+            "max": 864.235901644,
+            "mean": 102.500674844,
+            "stddev": 101.338380988,
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": 0.0181686246729
+              },
+              {
+                "q": 0.01,
+                "value": 0.932305407986
+              },
+              {
+                "q": 0.02,
+                "value": 1.95063544793
+              },
+              {
+                "q": 0.03,
+                "value": 3.41774713551
+              },
+              {
+                "q": 0.04,
+                "value": 4.71051618672
+              },
+              {
+                "q": 0.05,
+                "value": 6.45901363546
+              },
+              {
+                "q": 0.06,
+                "value": 7.08980553591
+              },
+              {
+                "q": 0.07,
+                "value": 8.47556836292
+              },
+              {
+                "q": 0.08,
+                "value": 9.43041181785
+              },
+              {
+                "q": 0.09,
+                "value": 10.5010647072
+              },
+              {
+                "q": 0.1,
+                "value": 11.6094843192
+              },
+              {
+                "q": 0.11,
+                "value": 12.4400466032
+              },
+              {
+                "q": 0.12,
+                "value": 14.3573930116
+              },
+              {
+                "q": 0.13,
+                "value": 15.3276396546
+              },
+              {
+                "q": 0.14,
+                "value": 16.6511196001
+              },
+              {
+                "q": 0.15,
+                "value": 17.5490977759
+              },
+              {
+                "q": 0.16,
+                "value": 18.6989333164
+              },
+              {
+                "q": 0.17,
+                "value": 20.1826630831
+              },
+              {
+                "q": 0.18,
+                "value": 21.1203654568
+              },
+              {
+                "q": 0.19,
+                "value": 22.1770199463
+              },
+              {
+                "q": 0.2,
+                "value": 23.4652358143
+              },
+              {
+                "q": 0.21,
+                "value": 24.232554547
+              },
+              {
+                "q": 0.22,
+                "value": 25.4095646405
+              },
+              {
+                "q": 0.23,
+                "value": 26.5399939383
+              },
+              {
+                "q": 0.24,
+                "value": 27.6792260536
+              },
+              {
+                "q": 0.25,
+                "value": 29.1679980361
+              },
+              {
+                "q": 0.26,
+                "value": 30.4551133772
+              },
+              {
+                "q": 0.27,
+                "value": 31.2870725649
+              },
+              {
+                "q": 0.28,
+                "value": 33.0458059629
+              },
+              {
+                "q": 0.29,
+                "value": 34.0692893326
+              },
+              {
+                "q": 0.3,
+                "value": 35.8843476365
+              },
+              {
+                "q": 0.31,
+                "value": 36.5767450217
+              },
+              {
+                "q": 0.32,
+                "value": 38.1960901065
+              },
+              {
+                "q": 0.33,
+                "value": 40.0869273272
+              },
+              {
+                "q": 0.34,
+                "value": 41.6997135206
+              },
+              {
+                "q": 0.35,
+                "value": 43.3283587537
+              },
+              {
+                "q": 0.36,
+                "value": 44.8472323181
+              },
+              {
+                "q": 0.37,
+                "value": 46.0174535897
+              },
+              {
+                "q": 0.38,
+                "value": 47.5205964085
+              },
+              {
+                "q": 0.39,
+                "value": 50.3732057039
+              },
+              {
+                "q": 0.4,
+                "value": 52.0701296267
+              },
+              {
+                "q": 0.41,
+                "value": 54.3243952506
+              },
+              {
+                "q": 0.42,
+                "value": 56.2913994372
+              },
+              {
+                "q": 0.43,
+                "value": 58.7538302844
+              },
+              {
+                "q": 0.44,
+                "value": 60.2482093669
+              },
+              {
+                "q": 0.45,
+                "value": 62.6713194466
+              },
+              {
+                "q": 0.46,
+                "value": 64.5425699195
+              },
+              {
+                "q": 0.47,
+                "value": 66.598696704
+              },
+              {
+                "q": 0.48,
+                "value": 68.8167374004
+              },
+              {
+                "q": 0.49,
+                "value": 70.4263383962
+              },
+              {
+                "q": 0.5,
+                "value": 72.5655966263
+              },
+              {
+                "q": 0.51,
+                "value": 74.9068658896
+              },
+              {
+                "q": 0.52,
+                "value": 76.1336436492
+              },
+              {
+                "q": 0.53,
+                "value": 78.7746574123
+              },
+              {
+                "q": 0.54,
+                "value": 81.0352086815
+              },
+              {
+                "q": 0.55,
+                "value": 83.4734705396
+              },
+              {
+                "q": 0.56,
+                "value": 85.5412186959
+              },
+              {
+                "q": 0.57,
+                "value": 87.7533103638
+              },
+              {
+                "q": 0.58,
+                "value": 90.6752322511
+              },
+              {
+                "q": 0.59,
+                "value": 93.7778629719
+              },
+              {
+                "q": 0.6,
+                "value": 96.5724585354
+              },
+              {
+                "q": 0.61,
+                "value": 98.9606244092
+              },
+              {
+                "q": 0.62,
+                "value": 101.813385201
+              },
+              {
+                "q": 0.63,
+                "value": 105.271923313
+              },
+              {
+                "q": 0.64,
+                "value": 107.595876281
+              },
+              {
+                "q": 0.65,
+                "value": 109.792959078
+              },
+              {
+                "q": 0.66,
+                "value": 111.764234471
+              },
+              {
+                "q": 0.67,
+                "value": 114.86993441
+              },
+              {
+                "q": 0.68,
+                "value": 116.508581
+              },
+              {
+                "q": 0.69,
+                "value": 118.525905731
+              },
+              {
+                "q": 0.7,
+                "value": 121.886837903
+              },
+              {
+                "q": 0.71,
+                "value": 124.426267825
+              },
+              {
+                "q": 0.72,
+                "value": 130.20744217
+              },
+              {
+                "q": 0.73,
+                "value": 135.554715081
+              },
+              {
+                "q": 0.74,
+                "value": 139.268512785
+              },
+              {
+                "q": 0.75,
+                "value": 142.19363206
+              },
+              {
+                "q": 0.76,
+                "value": 147.107195654
+              },
+              {
+                "q": 0.77,
+                "value": 150.495888164
+              },
+              {
+                "q": 0.78,
+                "value": 155.142024981
+              },
+              {
+                "q": 0.79,
+                "value": 158.241738127
+              },
+              {
+                "q": 0.8,
+                "value": 162.662688737
+              },
+              {
+                "q": 0.81,
+                "value": 166.363499173
+              },
+              {
+                "q": 0.82,
+                "value": 173.92192763
+              },
+              {
+                "q": 0.83,
+                "value": 179.671800877
+              },
+              {
+                "q": 0.84,
+                "value": 184.347614743
+              },
+              {
+                "q": 0.85,
+                "value": 192.074467994
+              },
+              {
+                "q": 0.86,
+                "value": 199.731801506
+              },
+              {
+                "q": 0.87,
+                "value": 208.807222158
+              },
+              {
+                "q": 0.88,
+                "value": 218.304072517
+              },
+              {
+                "q": 0.89,
+                "value": 227.382912834
+              },
+              {
+                "q": 0.9,
+                "value": 238.725996327
+              },
+              {
+                "q": 0.91,
+                "value": 252.5022369
+              },
+              {
+                "q": 0.92,
+                "value": 258.426405963
+              },
+              {
+                "q": 0.93,
+                "value": 271.758709474
+              },
+              {
+                "q": 0.94,
+                "value": 290.612131581
+              },
+              {
+                "q": 0.95,
+                "value": 309.415510877
+              },
+              {
+                "q": 0.96,
+                "value": 318.921481408
+              },
+              {
+                "q": 0.97,
+                "value": 351.100378593
+              },
+              {
+                "q": 0.98,
+                "value": 387.822813779
+              },
+              {
+                "q": 0.99,
+                "value": 467.151921853
+              },
+              {
+                "q": 1.0,
+                "value": 864.235901644
+              }
+            ]
+          }
+        },
+        {
+          "name": "ts",
+          "logical_type": "timestamp",
+          "source_type": "timestamp",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 1500,
+            "exact": true
+          },
+          "temporal": {
+            "min": "2021-01-01T00:41:45Z",
+            "max": "2021-04-26T17:17:42Z",
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": "2021-01-01T00:41:45Z"
+              },
+              {
+                "q": 0.01,
+                "value": "2021-01-02T00:15:53Z"
+              },
+              {
+                "q": 0.05,
+                "value": "2021-01-06T08:58:55Z"
+              },
+              {
+                "q": 0.1,
+                "value": "2021-01-12T14:09:32Z"
+              },
+              {
+                "q": 0.25,
+                "value": "2021-01-27T00:32:25Z"
+              },
+              {
+                "q": 0.5,
+                "value": "2021-02-26T22:12:25Z"
+              },
+              {
+                "q": 0.75,
+                "value": "2021-03-28T10:13:35Z"
+              },
+              {
+                "q": 0.9,
+                "value": "2021-04-14T09:45:25Z"
+              },
+              {
+                "q": 0.95,
+                "value": "2021-04-20T15:17:07Z"
+              },
+              {
+                "q": 0.99,
+                "value": "2021-04-25T14:44:36Z"
+              },
+              {
+                "q": 1.0,
+                "value": "2021-04-26T17:17:42Z"
+              }
+            ]
+          }
+        },
+        {
+          "name": "status",
+          "logical_type": "string",
+          "source_type": "string",
+          "nullable": true,
+          "null_fraction": 0.043333333333333335,
+          "distinct_count": {
+            "value": 3,
+            "exact": true
+          },
+          "string": {
+            "length": {
+              "min": 3,
+              "max": 7,
+              "mean": 4.62787456446,
+              "stddev": 1.70839363109
+            },
+            "top_values": [
+              {
+                "value": "new",
+                "frequency": 0.356794425087108
+              },
+              {
+                "value": "shipped",
+                "frequency": 0.32822299651567943
+              },
+              {
+                "value": "paid",
+                "frequency": 0.31498257839721255
+              }
+            ]
+          }
+        },
+        {
+          "name": "shipped_ts",
+          "logical_type": "timestamp",
+          "source_type": "timestamp",
+          "nullable": true,
+          "null_fraction": 0.0,
+          "distinct_count": {
+            "value": 1500,
+            "exact": true
+          },
+          "temporal": {
+            "min": "2021-01-03T00:41:45Z",
+            "max": "2021-04-28T17:17:42Z",
+            "quantiles": [
+              {
+                "q": 0.0,
+                "value": "2021-01-03T00:41:45Z"
+              },
+              {
+                "q": 0.01,
+                "value": "2021-01-04T00:15:53Z"
+              },
+              {
+                "q": 0.05,
+                "value": "2021-01-08T08:58:55Z"
+              },
+              {
+                "q": 0.1,
+                "value": "2021-01-14T14:09:32Z"
+              },
+              {
+                "q": 0.25,
+                "value": "2021-01-29T00:32:25Z"
+              },
+              {
+                "q": 0.5,
+                "value": "2021-02-28T22:12:25Z"
+              },
+              {
+                "q": 0.75,
+                "value": "2021-03-30T10:13:35Z"
+              },
+              {
+                "q": 0.9,
+                "value": "2021-04-16T09:45:25Z"
+              },
+              {
+                "q": 0.95,
+                "value": "2021-04-22T15:17:07Z"
+              },
+              {
+                "q": 0.99,
+                "value": "2021-04-27T14:44:36Z"
+              },
+              {
+                "q": 1.0,
+                "value": "2021-04-28T17:17:42Z"
+              }
+            ]
+          }
+        }
+      ],
+      "primary_key": {
+        "columns": [
+          "order_id"
+        ],
+        "confidence": 1.0
+      },
+      "dependencies": [
+        {
+          "columns": [
+            "amount",
+            "ts"
+          ],
+          "method": "pearson",
+          "value": 0.00887208797243
+        },
+        {
+          "columns": [
+            "amount",
+            "shipped_ts"
+          ],
+          "method": "pearson",
+          "value": 0.00887208797243
+        }
+      ],
+      "quasi_identifier_sets": [
+        {
+          "columns": [
+            "ts",
+            "status"
+          ],
+          "unique_fraction": 1.0,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "ts",
+            "shipped_ts"
+          ],
+          "unique_fraction": 1.0,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "status",
+            "shipped_ts"
+          ],
+          "unique_fraction": 1.0,
+          "k_anonymity": 1
+        },
+        {
+          "columns": [
+            "ts",
+            "status",
+            "shipped_ts"
+          ],
+          "unique_fraction": 1.0,
+          "k_anonymity": 1
+        }
+      ],
+      "temporal_pairs": [
+        {
+          "columns": [
+            "ts",
+            "shipped_ts"
+          ],
+          "paired_count": 1500,
+          "ordering_fraction": 1.0,
+          "lag_quantiles": [
+            {
+              "q": 0.01,
+              "value": 172800000000
+            },
+            {
+              "q": 0.05,
+              "value": 172800000000
+            },
+            {
+              "q": 0.1,
+              "value": 172800000000
+            },
+            {
+              "q": 0.25,
+              "value": 172800000000
+            },
+            {
+              "q": 0.5,
+              "value": 172800000000
+            },
+            {
+              "q": 0.75,
+              "value": 172800000000
+            },
+            {
+              "q": 0.9,
+              "value": 172800000000
+            },
+            {
+              "q": 0.95,
+              "value": 172800000000
+            },
+            {
+              "q": 0.99,
+              "value": 172800000000
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "child_table": "orders",
+      "child_columns": [
+        "customer_id"
+      ],
+      "parent_table": "customers",
+      "parent_columns": [
+        "customer_id"
+      ],
+      "coverage": 1.0,
+      "confidence": 1.0,
+      "fan_out": {
+        "min": 0,
+        "max": 8,
+        "mean": 2.5,
+        "stddev": 1.5866723717765214
+      }
+    }
+  ],
+  "substitution_domains": [
+    {
+      "name": "customers.customer_id",
+      "columns": [
+        "customers.customer_id",
+        "orders.customer_id"
+      ],
+      "serialization_version": "v1"
+    }
+  ]
+}
