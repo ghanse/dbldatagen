@@ -36,9 +36,18 @@ _IBAN = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _POSTAL = re.compile(r"^\d{5}(?:-\d{4})?$")
 _ADDRESS_COMPONENT = re.compile(r"(^|_)(type|suffix|prefix|dir|direction)($|_)")
-_LABEL_WORD = re.compile(r"^[A-Za-z][A-Za-z.]{0,15}$")
-MAX_LABEL_VALUES = 64
-MAX_LABEL_DISTINCT_FRACTION = 0.10
+# USPS-style street suffixes and directionals, compared lowercased without a trailing period.
+_ADDRESS_COMPONENT_WORDS = frozenset(
+    {
+        *("street", "st", "str", "avenue", "ave", "av", "road", "rd", "boulevard", "blvd", "lane", "ln"),
+        *("drive", "dr", "court", "ct", "way", "wy", "place", "pl", "circle", "cir", "parkway", "pkwy"),
+        *("highway", "hwy", "terrace", "ter", "trail", "trl", "square", "sq", "alley", "aly", "plaza", "plz"),
+        *("expressway", "expy", "freeway", "fwy", "loop", "pike", "row", "walk", "crescent", "cres"),
+        *("n", "s", "e", "w", "ne", "nw", "se", "sw", "north", "south", "east", "west"),
+        *("northeast", "northwest", "southeast", "southwest"),
+    }
+)
+ADDRESS_COMPONENT_MATCH_THRESHOLD = 0.95
 
 _HINTS: tuple[tuple[PiiClass, Sensitivity, re.Pattern[str]], ...] = (
     (PiiClass.EMAIL, Sensitivity.DIRECT_IDENTIFIER, re.compile(r"(^|_)(e_?mail|email_?address)($|_)")),
@@ -130,8 +139,9 @@ def analyze_table(
 ) -> tuple[dict[str, Semantic], list[tuple[list[str], float, int]]]:
     """Detects semantics and quasi-identifiers from one collected sample.
 
-    ``precision`` (feature group ``pii_precision``) stops address component labels and fixed-width codes
-    from being classified as street addresses or free text.
+    ``precision`` (feature group ``pii_precision``) stops street-suffix and direction columns from being
+    classified as street addresses, and classifies fixed-width codes with embedded PII spans as literal-free
+    direct identifiers (patterns of character classes, no values) instead of free text (no patterns).
     """
     rows = _sample(frame, sample_rows, seed)
     semantics = _detect_rows(frame, rows, precision=precision)
@@ -204,13 +214,15 @@ def _classify(field: T.StructField, values: list[object], *, precision: bool = F
         evidence.append(SemanticEvidence(method=EvidenceMethod.SAMPLE_UNIQUENESS, match_rate=uniqueness))
         if uniqueness >= ACCOUNT_UNIQUENESS_THRESHOLD:
             return Semantic(pii_class=hint[0], sensitivity=hint[1], confidence=0.85, evidence=evidence)
-    delimited = precision and _is_fixed_width_code(values)
-    span_rate = _rate(values, lambda value: _contains_pii_span(value, delimited=delimited))
+    span_rate = _rate(values, _contains_pii_span)
     if span_rate >= FREE_TEXT_MATCH_THRESHOLD:
         evidence.append(SemanticEvidence(method=EvidenceMethod.PII_SPAN, match_rate=span_rate))
+        # A fixed-width code is not prose but may embed real identifiers: as a direct identifier it publishes no
+        # literals, yet unlike free text it keeps patterns of character classes.
+        code = precision and _is_fixed_width_code(values)
         return Semantic(
-            pii_class=PiiClass.FREE_TEXT_PII,
-            sensitivity=Sensitivity.FREE_TEXT,
+            pii_class=PiiClass.OTHER if code else PiiClass.FREE_TEXT_PII,
+            sensitivity=Sensitivity.DIRECT_IDENTIFIER if code else Sensitivity.FREE_TEXT,
             confidence=min(0.95, 0.6 + span_rate * 0.35),
             evidence=evidence,
         )
@@ -320,15 +332,12 @@ def _plausible_birth_date(value: object) -> bool:
 
 
 def _is_address_label(name: str, values: list[object]) -> bool:
-    """Whether an address-hinted column only names a component (e.g. ``street_type``) holding a few short words."""
+    """Whether an address-hinted column only names a component (e.g. ``street_type``) holding street suffixes or
+    directions: at least 95% of sampled values are in the fixed component vocabulary."""
     if not values or not _ADDRESS_COMPONENT.search(name):
         return False
-    distinct = {str(value) for value in values}
-    return (
-        len(distinct) <= MAX_LABEL_VALUES
-        and len(distinct) <= MAX_LABEL_DISTINCT_FRACTION * len(values)
-        and all(_LABEL_WORD.fullmatch(value) for value in distinct)
-    )
+    known = sum(str(value).strip().rstrip(".").lower() in _ADDRESS_COMPONENT_WORDS for value in values)
+    return known >= ADDRESS_COMPONENT_MATCH_THRESHOLD * len(values)
 
 
 def _is_fixed_width_code(values: list[object]) -> bool:
@@ -342,17 +351,10 @@ def _is_fixed_width_code(values: list[object]) -> bool:
     )
 
 
-def _delimited(text: str, start: int, end: int) -> bool:
-    return (start == 0 or not text[start - 1].isalnum()) and (end == len(text) or not text[end].isalnum())
-
-
-def _contains_pii_span(value: object, *, delimited: bool = False) -> bool:
-    """Whether ``value`` embeds a PII span; ``delimited`` ignores spans run into adjacent letters or digits."""
+def _contains_pii_span(value: object) -> bool:
     text = str(value)
     basic_matches = [*_EMAIL_SPAN.finditer(text), *_PHONE_SPAN.finditer(text), *_SSN_SPAN.finditer(text)]
     basic_matches.extend(match for match in _CARD_SPAN.finditer(text) if _is_card(match.group()))
-    if delimited:
-        basic_matches = [match for match in basic_matches if _delimited(text, *match.span())]
     basic = any(match.span() != (0, len(text)) for match in basic_matches)
     if basic:
         return True
