@@ -567,7 +567,11 @@ def _privacy_attack_gate_detail(  # noqa: PLR0912
         values["measured_share"] = int(values["measured"]) / int(values["total"])
     pooled: dict[str, Any] = {}
     if _pooled_privacy_policy(policy):
-        pooled, failed_groups = _pooled_attack_results(fidelity_records, paired_control=_paired_control_policy(policy))
+        pooled, failed_groups = _pooled_attack_results(
+            fidelity_records,
+            paired_control=_paired_control_policy(policy),
+            powered_backstop=_powered_backstop_policy(policy),
+        )
         failed.extend(failed_groups)
         for values in by_attack.values():
             values["failed"] = 0
@@ -610,6 +614,16 @@ def _paired_control_policy(policy: dict[str, Any] | None) -> bool:
         return False
     try:
         return tuple(int(part) for part in str(policy.get("version", "0")).split(".")) >= (3, 5, 0)
+    except ValueError:
+        return False
+
+
+def _powered_backstop_policy(policy: dict[str, Any] | None) -> bool:
+    """Whether single-seed attack backstops require at least 30 control failures."""
+    if policy is None:
+        return False
+    try:
+        return tuple(int(part) for part in str(policy.get("version", "0")).split(".")) >= (3, 6, 0)
     except ValueError:
         return False
 
@@ -727,7 +741,9 @@ def _real_holdout_privacy(
         candidate = [record for record in records if record.get("role") == "candidate" and record.get("ok")]
         paired_control = _paired_control_policy(policy)
         pooled, pooled_failed = _pooled_guard_results(records, control_waiver=True, paired_control=paired_control)
-        attacks, attack_failed = _pooled_attack_results(records, paired_control=paired_control)
+        attacks, attack_failed = _pooled_attack_results(
+            records, paired_control=paired_control, powered_backstop=_powered_backstop_policy(policy)
+        )
         pooled.update(attacks)
         hard_failed: list[str] = []
         dataset_unmeasured: list[str] = []
@@ -766,7 +782,7 @@ def _real_holdout_privacy(
 
 
 def _pooled_attack_results(  # noqa: PLR0915
-    fidelity_records: Sequence[dict[str, Any]], *, paired_control: bool = False
+    fidelity_records: Sequence[dict[str, Any]], *, paired_control: bool = False, powered_backstop: bool = False
 ) -> tuple[dict[str, Any], list[str]]:
     """Returns pooled candidate attack estimates and labels that fail the pooled/control/backstop rules."""
     grouped: dict[tuple[str, str, str], dict[int, dict[str, Any]]] = defaultdict(dict)
@@ -789,13 +805,18 @@ def _pooled_attack_results(  # noqa: PLR0915
         shared_seeds = sorted(by_seed.keys() & control_by_seed.keys())
         full_control_coverage = len(shared_seeds) == len(by_seed)
         membership = name.endswith(".attack.membership_auc")
+        backstop_powered_seeds = sorted(
+            seed for seed, result in by_seed.items() if not powered_backstop or _attack_has_backstop_power(result)
+        )
         backstop_seeds = (
             []
             if membership
             else [
                 seed
                 for seed, result in by_seed.items()
-                if float(result["value"]) > 0.2 and float(result.get("ci_low") or 0) > 0
+                if seed in backstop_powered_seeds
+                and float(result["value"]) > 0.2
+                and float(result.get("ci_low") or 0) > 0
             ]
         )
         backstop = bool(backstop_seeds)
@@ -837,7 +858,12 @@ def _pooled_attack_results(  # noqa: PLR0915
             else control_signal is None or candidate_signal.point > control_signal.point
         )
         threshold_failed = threshold_fails and (not full_control_coverage or exceeds_control)
-        backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= set(shared_seeds)
+        powered_control_seeds = {
+            seed
+            for seed, result in control_by_seed.items()
+            if not powered_backstop or _attack_has_backstop_power(result)
+        }
+        backstop_covered = bool(backstop_seeds) and set(backstop_seeds) <= (set(shared_seeds) & powered_control_seeds)
         backstop_difference = (
             _control_difference(by_seed, control_by_seed, backstop_seeds, field) if backstop_covered else None
         )
@@ -859,6 +885,8 @@ def _pooled_attack_results(  # noqa: PLR0915
             "control_measured_seeds": shared_seeds,
             "control_covers_candidate": full_control_coverage,
             "backstop_seeds": sorted(backstop_seeds),
+            "backstop_powered_seeds": backstop_powered_seeds,
+            "backstop_min_control_failures": 30 if powered_backstop and not membership else None,
             "backstop_covered": backstop_covered,
             "backstop_control_difference": backstop_difference.to_dict() if backstop_difference else None,
             "exceeds_control": exceeds_control,
@@ -869,6 +897,13 @@ def _pooled_attack_results(  # noqa: PLR0915
         if group_failed:
             failed.append(label)
     return output, failed
+
+
+def _attack_has_backstop_power(result: dict[str, Any]) -> bool:
+    """Returns whether a risk estimate has at least 30 observed control failures."""
+    attacks = result.get("attacks")
+    control_rate = result.get("control_rate")
+    return attacks is not None and control_rate is not None and float(attacks) * (1.0 - float(control_rate)) >= 30
 
 
 def identical_profiler_builds(run: dict[str, Any]) -> bool:

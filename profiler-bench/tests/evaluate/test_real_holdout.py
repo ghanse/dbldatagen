@@ -339,6 +339,8 @@ def test_real_holdout_pools_attacks_and_keeps_backstop(values: list[float], expe
                 "ci_low": value - 0.01,
                 "measured": True,
                 "passed": value <= 0.05,
+                "attacks": 500.0,
+                "control_rate": 0.94,
             }
         }
     gate = _gate(_verdict_with(fidelity, speed), "real_holdout")
