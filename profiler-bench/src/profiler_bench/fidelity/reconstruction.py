@@ -201,9 +201,16 @@ def _score_table(
     _, synth_frames = timed(
         "bounded_frame_collect", "mixed_spark_driver", lambda: collect(synth_full, truth, synth_rows, cap, seed)
     )
+    # Collection frames use []/[key]/[value]; manifests name their element/key/value children.
+    scoring_leaves = [
+        leaf
+        for leaf in real_leaves
+        if _root(leaf.path).replace("[]", ".element").replace("[key]", ".key").replace("[value]", ".value")
+        not in truth.free_text
+    ]
     kinds = {
         leaf.path: leaf_kind(leaf, real_frames[leaf.frame][leaf.path], config.marginal.categorical_max_distinct)
-        for leaf in real_leaves
+        for leaf in scoring_leaves
     }
     columns = timed(
         "marginal_scoring",
@@ -220,14 +227,14 @@ def _score_table(
                 synth_rows,
                 config.marginal.top_values,
             )
-            for leaf in real_leaves
+            for leaf in scoring_leaves
             if leaf.root in good
         ],
     )
     columns += [
         ColumnScore(path=n, kind="missing", metrics={"missing": 0.0, "null_fraction": 0.0, "distinct": 0.0})
         for n in real_types
-        if n not in good
+        if n not in good and n not in truth.free_text
     ]
     repetition = timed(
         "repetition_scoring",
@@ -247,8 +254,8 @@ def _score_table(
         )
         for column in columns
     ]
-    row_frame_kinds = {leaf.path: kinds[leaf.path] for leaf in real_leaves if leaf.frame == ROW_FRAME}
-    row_frame_kinds |= _derive(real_leaves, kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], config)
+    row_frame_kinds = {leaf.path: kinds[leaf.path] for leaf in scoring_leaves if leaf.frame == ROW_FRAME}
+    row_frame_kinds |= _derive(scoring_leaves, kinds, real_frames[ROW_FRAME], synth_frames[ROW_FRAME], config)
     pairs = timed(
         "dependence_scoring",
         "driver_python",
@@ -366,7 +373,7 @@ def _repetition_scores(
     foreign_keys: Sequence[ForeignKey],
 ) -> dict[str, tuple[float, float]]:
     """Returns FoF score and TV distance for eligible non-key top-level columns."""
-    hidden = declared_identifiers(truth, foreign_keys)
+    hidden = declared_identifiers(truth, foreign_keys) | set(truth.free_text)
     eligible = {
         field.name
         for field in real.schema.fields
@@ -809,8 +816,8 @@ def declared_identifiers(truth: Table, foreign_keys: Sequence[ForeignKey]) -> se
 
 
 def discriminator_identifiers(truth: Table, foreign_keys: Sequence[ForeignKey]) -> set[str]:
-    """Returns the top-level columns of `truth` the discriminator leaves out: `declared_identifiers` and entity ids."""
-    return declared_identifiers(truth, foreign_keys) | set(truth.entity_ids)
+    """Returns paths the discriminator leaves out: relational identifiers, entity ids, and declared prose."""
+    return declared_identifiers(truth, foreign_keys) | set(truth.entity_ids) | set(truth.free_text)
 
 
 def _split_columns(truth: Table, foreign_keys: Sequence[ForeignKey], frame: pd.DataFrame) -> list[tuple[str, ...]]:

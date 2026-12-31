@@ -133,6 +133,7 @@ def _truth(n: int) -> Table:
     channel_probabilities = (np.asarray(TIER_PROBABILITIES) @ np.asarray(CHANNEL_GIVEN_TIER)).round(12).tolist()
     return Table(
         name="contacts",
+        free_text=("comment",),
         row_order="shuffled",
         description="One row per contact; string columns with known formats, shares, and cardinalities.",
         primary_key=("id",),
@@ -176,6 +177,7 @@ def _truth(n: int) -> Table:
             ),
             Column(
                 name="comment",
+                type="string",
                 null_rate=COMMENT_NULL_RATE,
                 privacy="free_text",
                 formats=(Format(regex=r"[a-z]+( [a-z]+)*", share=1.0),),

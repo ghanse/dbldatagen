@@ -116,6 +116,7 @@ TPCDS = RealDataset(
             ),
             primary_key=("i_item_sk",),
             entity_ids=("i_item_id",),
+            free_text=("i_item_desc",),
         ),
         RealTable(
             name="store_sales",
@@ -266,6 +267,7 @@ WANDERBRICKS = RealDataset(
             "support_agent_id string, ticket_id string, user_id bigint",
             ("ticket_id",),
             privacy={"messages.element.message": "free_text"},
+            free_text=("messages.element.message",),
         ),
         RealTable(
             "destinations",
@@ -274,6 +276,7 @@ WANDERBRICKS = RealDataset(
             "destination_id bigint, destination string, country string, state_or_province string, "
             "state_or_province_code string, description string",
             ("destination_id",),
+            free_text=("description",),
         ),
         RealTable(
             "employees",
@@ -345,6 +348,7 @@ WANDERBRICKS = RealDataset(
             "base_price float, property_type string, max_guests int, bedrooms int, bathrooms int, "
             "property_latitude float, property_longitude float, created_at date",
             ("property_id",),
+            free_text=("description",),
             privacy={
                 "description": "free_text",
                 "property_latitude": "quasi_identifier",
@@ -375,6 +379,7 @@ WANDERBRICKS = RealDataset(
             "booking_id bigint, comment string, created_at timestamp, is_deleted boolean, property_id bigint, "
             "rating double, review_id bigint, updated_at timestamp, user_id bigint",
             privacy={"comment": "free_text"},
+            free_text=("comment",),
             inference_secrets=("rating",),
         ),
         RealTable(

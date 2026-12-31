@@ -143,6 +143,7 @@ class RealTable:
         primary_key: Primary key columns, when the documented key holds in the data.
         unique_keys: Other unique column sets.
         entity_ids: Identifier columns that are no declared key or foreign key (see `manifest.Table`).
+        free_text: Long prose paths excluded only from accuracy scoring (see `manifest.Table`).
         privacy: Privacy class by column path; nested paths join names with dots (`messages.element.message`).
         quasi_identifiers: Column sets split into two disjoint attacker views for linkability.
         inference_secrets: Columns used only as inference-attack targets, not by the value-leak guard.
@@ -162,6 +163,7 @@ class RealTable:
     inference_secrets: tuple[str, ...] = ()
     privacy_role: Literal["calendar"] | None = None
     description: str = ""
+    free_text: tuple[str, ...] = ()
 
     @property
     def sql(self) -> str:
@@ -220,6 +222,7 @@ class RealDataset:
                     primary_key=spec.primary_key,
                     unique_keys=spec.unique_keys,
                     entity_ids=spec.entity_ids,
+                    free_text=spec.free_text,
                     columns=spec.manifest_columns(),
                     quasi_identifiers=tuple(
                         QuasiIdentifierSet(
