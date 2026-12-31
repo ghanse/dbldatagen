@@ -655,7 +655,7 @@ classification, eligibility, and budget split; only charged DP outputs (noisy co
 shape later releases. A sensitive column whose name gives no hint is not protected unless the PII policy names it,
 so list such columns in `columns` rules.
 
-**Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values` (`numeric_fidelity`), text
+**Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values`, text
 composition (`text_composition`), relationship conditioning, quasi-identifier sets, composite keys, nested child
 statistics (children carry their schema only), the coarse pattern level, sample-based PII detection, and the
 `pii_precision` heuristics.

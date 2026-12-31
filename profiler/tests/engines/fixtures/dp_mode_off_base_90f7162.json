@@ -1,6 +1,6 @@
 {
   "spec_version": "0.9.0",
-  "created_at": "2026-12-31T16:56:16.085022Z",
+  "created_at": "2026-12-31T22:06:33.651461Z",
   "engine": {
     "name": "pyspark",
     "version": "4.1.1"
@@ -137,6 +137,18 @@
             "value": 73,
             "exact": true
           },
+          "repetition": [
+            {
+              "min": 1,
+              "max": 8,
+              "distinct_count": 45
+            },
+            {
+              "min": 9,
+              "max": 16,
+              "distinct_count": 28
+            }
+          ],
           "numeric": {
             "min": 18,
             "max": 90,
