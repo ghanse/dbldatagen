@@ -45,14 +45,14 @@ def test_arguments_accept_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None
             "profiler-bench-databricks",
             "benchmark",
             "--baseline-features",
-            "numeric_fidelity",
+            "text_composition",
             "--candidate-features",
-            "identifier_statistics,numeric_fidelity",
+            "pii_precision,text_composition",
         ],
     )
     args = client._arguments()
-    assert args.baseline_features == "numeric_fidelity"
-    assert args.candidate_features == "identifier_statistics,numeric_fidelity"
+    assert args.baseline_features == "text_composition"
+    assert args.candidate_features == "pii_precision,text_composition"
 
 
 def test_main_rejects_non_contiguous_seeds(monkeypatch: pytest.MonkeyPatch) -> None:

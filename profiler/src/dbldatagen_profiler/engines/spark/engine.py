@@ -130,9 +130,8 @@ _CATEGORICAL_LOOKUP_CONCEPTS = frozenset(
 )
 # Category labels only: letters, spaces, and basic punctuation — no digits (so C1042 / A-17 / UUIDs fail closed).
 _CATEGORICAL_SHAPED_VALUE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z \-'.&,/]+$")
-_NUMERIC_FIDELITY = "numeric_fidelity"
-# percentile_approx goes through double, which holds 15 significant decimal digits exactly. With numeric_fidelity,
-# wider decimals on the deterministic path take exact nearest-rank quantiles from their sorted values instead.
+# percentile_approx goes through double, which holds 15 significant decimal digits exactly. Wider decimals on the
+# deterministic path take exact nearest-rank quantiles from their sorted values instead.
 _DOUBLE_EXACT_DIGITS = 15
 _MAX_PAIRWISE_STRING_COLUMNS = 50
 _MAX_COPY_RATE_EXCESS = Fraction(1, 100)
@@ -147,10 +146,9 @@ _MIN_CRAMERS_V = 0.1
 _RESIDUAL = object()
 
 # Spark 4.1 ApproxTopK is exact when every observed distinct value fits in the
-# tracked set. Null is an item, so reserve one slot beyond the 64-value ceiling.
+# tracked set. Null is an item, so reserve one slot beyond the 1,024-value numeric ceiling.
 _APPROX_TOP_K_VERSION = (4, 1)
 _NUMERIC_APPROX_TOP_K_ITEMS = _NUMERIC_TOP_VALUES_MAX_DISTINCT + 1
-_APPROX_TOP_K_ITEMS = _HISTOGRAM_MAX_DISTINCT + 1
 _FOLD_VALUE_COUNTS_CACHE: dict[int, bool] = {}
 
 # Spark merges floating-point partial sums and percentile_approx sketches in task-completion
@@ -211,7 +209,6 @@ def profile_tables(
     if max_top_values < 1:
         raise ValueError("max_top_values must be at least 1")
     features = normalize_features(features)
-    numeric_fidelity = enabled(features, _NUMERIC_FIDELITY)
     if pii_policy is not None:
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
@@ -231,9 +228,7 @@ def profile_tables(
                 analyses.get(name),
                 pii_policy,
                 emit_string_values=detect_pii,
-                emit_numeric_values=numeric_fidelity,
                 max_top_values=max_top_values,
-                numeric_fidelity=numeric_fidelity,
                 pii_precision=pii_precision and detect_pii,
             )
             for name, frame in tables.items()
@@ -246,11 +241,10 @@ def profile_tables(
             max_top_values=max_top_values,
         )
         relationships = condition_relationships(tables, published, relationships, policy)
-        if enabled(features, "identifier_statistics"):
-            keys = _key_references(published, relationships)
-            published = [
-                _with_repetition(tables[table.name], table, keys[table.name], policy, pii_policy) for table in published
-            ]
+        keys = _key_references(published, relationships)
+        published = [
+            _with_repetition(tables[table.name], table, keys[table.name], policy, pii_policy) for table in published
+        ]
         if enabled(features, "text_composition"):
             published = [with_composition(tables[table.name], table, policy, pii_policy) for table in published]
         result = Profile(
@@ -339,10 +333,8 @@ def _profile_table(
     analysis: tuple[dict[str, Any], list[tuple[list[str], float, int]]] | None,
     pii_policy: PiiPolicy | None,
     emit_string_values: bool = True,
-    emit_numeric_values: bool = False,
     aggregate_columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    numeric_fidelity: bool = False,
     pii_precision: bool = False,
 ) -> TableProfile:
     semantics, quasi_sets = analysis or ({}, [])
@@ -365,12 +357,10 @@ def _profile_table(
             df,
             aggregate_columns_per_chunk,
             include_string_counts=include_string_counts,
-            include_numeric_counts=emit_numeric_values,
             max_top_values=max_top_values,
         ),
         privacy,
         include_strings=emit_string_values,
-        include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
     )
     support = [values[f"c{index}_non_null"] for index in range(len(fields))]
@@ -384,7 +374,7 @@ def _profile_table(
                         df[field.name],
                         field.dataType,
                         index,
-                        _exact_quantile_support(field.dataType, support[index], numeric_fidelity),
+                        _exact_quantile_support(field.dataType, support[index]),
                     ),
                 )
                 for index, field in enumerate(fields)
@@ -413,9 +403,7 @@ def _profile_table(
             df=df,
             quantile_width=quantile_width,
             emit_string_values=emit_string_values,
-            emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
-            numeric_fidelity=numeric_fidelity,
         )
         for index, field in enumerate(df.schema.fields)
     ]
@@ -531,7 +519,6 @@ def _collect_column_aggregates(
     columns_per_chunk: int = _AGGREGATE_COLUMNS_PER_CHUNK,
     *,
     include_string_counts: bool = False,
-    include_numeric_counts: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> dict[str, Any]:
     """Collects bounded aggregate plans in schema order, rescanning ``df`` for each chunk.
@@ -555,7 +542,6 @@ def _collect_column_aggregates(
                 index,
                 fold_value_counts=fold_value_counts,
                 include_string_counts=include_string_counts,
-                include_numeric_counts=include_numeric_counts,
                 max_top_values=max_top_values,
             )
         ]
@@ -1590,7 +1576,6 @@ def _aggregate_expressions(
     *,
     fold_value_counts: bool = False,
     include_string_counts: bool = False,
-    include_numeric_counts: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> list[Column]:
     prefix = f"c{index}"
@@ -1608,11 +1593,9 @@ def _aggregate_expressions(
     ]
     if isinstance(data_type, _NUMERIC_TYPES):
         expressions.extend([F.min(column).alias(f"{prefix}_min"), F.max(column).alias(f"{prefix}_max")])
-        if isinstance(data_type, tuple(_INTEGER_BITS)) and fold_value_counts:
-            items = _NUMERIC_APPROX_TOP_K_ITEMS if include_numeric_counts else _APPROX_TOP_K_ITEMS
-            expressions.append(_approx_top_k(column.cast("long"), prefix, items))
-        elif fold_value_counts and include_numeric_counts:
-            expressions.append(_approx_top_k(column, prefix, _NUMERIC_APPROX_TOP_K_ITEMS))
+        if fold_value_counts:
+            counted = column.cast("long") if isinstance(data_type, tuple(_INTEGER_BITS)) else column
+            expressions.append(_approx_top_k(counted, prefix, _NUMERIC_APPROX_TOP_K_ITEMS))
     elif isinstance(data_type, _string_types()):
         length = F.length(column)
         expressions.extend([F.min(length).alias(f"{prefix}_length_min"), F.max(length).alias(f"{prefix}_length_max")])
@@ -1684,15 +1667,14 @@ def _order_sensitive_expressions(
     return [], []
 
 
-def _exact_quantile_support(data_type: T.DataType, support: int, numeric_fidelity: bool) -> int | None:
+def _exact_quantile_support(data_type: T.DataType, support: int) -> int | None:
     """Returns the support to compute exact quantiles over, or None to keep the double-valued sketch.
 
     Only decimals wider than a double's exact digits qualify, and only on the deterministic single-partition path,
     whose bound also caps the single-task sort of their values.
     """
     if (
-        numeric_fidelity
-        and isinstance(data_type, T.DecimalType)
+        isinstance(data_type, T.DecimalType)
         and data_type.precision > _DOUBLE_EXACT_DIGITS
         and 0 < support <= _DETERMINISTIC_MAX_VALUES
     ):
@@ -1737,10 +1719,8 @@ def _column_from_aggregate(
     nested: bool,
     df: DataFrame,
     emit_string_values: bool,
-    emit_numeric_values: bool,
     quantile_width: float = 0.0,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    numeric_fidelity: bool = False,
 ) -> ColumnProfile:
     prefix = f"c{index}"
     non_null = int(values[f"{prefix}_non_null"])
@@ -1777,9 +1757,7 @@ def _column_from_aggregate(
             field,
             privacy,
             emit_string_values,
-            emit_numeric_values,
             max_top_values,
-            numeric_fidelity,
         )
     return ColumnProfile(**attributes)
 
@@ -1789,9 +1767,7 @@ def _profile_children(
     field: T.StructField,
     privacy: PrivacyPolicy,
     emit_string_values: bool,
-    emit_numeric_values: bool,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    numeric_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     data_type = field.dataType
     value = df[_VALUE]
@@ -1805,9 +1781,7 @@ def _profile_children(
             fields,
             privacy,
             emit_string_values,
-            emit_numeric_values,
             max_top_values,
-            numeric_fidelity,
         )
     if isinstance(data_type, T.ArrayType):
         child_df = df.select(F.explode(value).alias(_VALUE))
@@ -1816,9 +1790,7 @@ def _profile_children(
             [(T.StructField("element", data_type.elementType, data_type.containsNull), child_df[_VALUE])],
             privacy,
             emit_string_values,
-            emit_numeric_values,
             max_top_values,
-            numeric_fidelity,
         )
     if not isinstance(data_type, T.MapType):
         raise TypeError(f"unsupported nested Spark data type: {data_type}")
@@ -1831,9 +1803,7 @@ def _profile_children(
         ],
         privacy,
         emit_string_values,
-        emit_numeric_values,
         max_top_values,
-        numeric_fidelity,
     )
 
 
@@ -1842,9 +1812,7 @@ def _profile_nested_fields(
     children: list[tuple[T.StructField, Column]],
     privacy: PrivacyPolicy,
     emit_string_values: bool,
-    emit_numeric_values: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
-    numeric_fidelity: bool = False,
 ) -> list[ColumnProfile]:
     """Profiles sibling nested fields with one aggregate per level when counts can be folded."""
     fold_value_counts = _fold_value_counts(df.sparkSession)
@@ -1858,7 +1826,6 @@ def _profile_nested_fields(
                 index,
                 fold_value_counts=fold_value_counts,
                 include_string_counts=include_string_counts,
-                include_numeric_counts=emit_numeric_values,
                 max_top_values=max_top_values,
             )
         )
@@ -1868,7 +1835,6 @@ def _profile_nested_fields(
         _collect_aggregate(df, expressions),
         privacy,
         include_strings=emit_string_values,
-        include_numeric=emit_numeric_values,
         max_top_values=max_top_values,
     )
     values.update(
@@ -1881,7 +1847,7 @@ def _profile_nested_fields(
                         column,
                         field.dataType,
                         index,
-                        _exact_quantile_support(field.dataType, values[f"c{index}_non_null"], numeric_fidelity),
+                        _exact_quantile_support(field.dataType, values[f"c{index}_non_null"]),
                     ),
                 )
                 for index, (field, column) in enumerate(children)
@@ -1899,9 +1865,7 @@ def _profile_nested_fields(
             nested=True,
             df=df.select(column.alias(_VALUE)),
             emit_string_values=emit_string_values,
-            emit_numeric_values=emit_numeric_values,
             max_top_values=max_top_values,
-            numeric_fidelity=numeric_fidelity,
         )
         for index, (field, column) in enumerate(children)
     ]
@@ -1986,7 +1950,6 @@ def _with_value_counts(
     privacy: PrivacyPolicy,
     *,
     include_strings: bool,
-    include_numeric: bool = False,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
 ) -> dict[str, Any]:
     """Adds bounded exact value counts for histogram and frequent-string statistics.
@@ -2004,8 +1967,7 @@ def _with_value_counts(
     numeric_columns = [
         (prefix, data_type)
         for prefix, _, data_type in columns
-        if include_numeric
-        and privacy.enumerations != ValueTreatment.SUPPRESSED
+        if privacy.enumerations != ValueTreatment.SUPPRESSED
         and isinstance(data_type, _NUMERIC_TYPES)
         and 2 <= int(values[f"{prefix}_distinct"]) <= _NUMERIC_TOP_VALUES_MAX_DISTINCT
     ]

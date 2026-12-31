@@ -349,7 +349,7 @@ def test_same_wheel_different_features_is_not_control() -> None:
         "baseline": {"wheel_sha256": "same-wheel"},
         "candidate": {"wheel_sha256": "same-wheel"},
         "baseline_features": [],
-        "candidate_features": ["numeric_fidelity"],
+        "candidate_features": ["text_composition"],
     }
     assert identical_profiler_builds(run) is False
     assert _control_guard(run).status == "pass"
@@ -359,7 +359,7 @@ def test_same_wheel_different_features_is_not_control() -> None:
     full["baseline"] = {"wheel_sha256": "same-wheel"}
     full["candidate"] = {"wheel_sha256": "same-wheel"}
     full["baseline_features"] = []
-    full["candidate_features"] = ["numeric_fidelity"]
+    full["candidate_features"] = ["text_composition"]
     verdict = evaluate_gates(
         speed_records=speed,
         fidelity_records=fidelity,
@@ -375,8 +375,8 @@ def test_same_wheel_same_features_is_control() -> None:
         "control": False,
         "baseline": {"wheel_sha256": "same-wheel"},
         "candidate": {"wheel_sha256": "same-wheel"},
-        "baseline_features": ["numeric_fidelity"],
-        "candidate_features": ["numeric_fidelity"],
+        "baseline_features": ["text_composition"],
+        "candidate_features": ["text_composition"],
     }
     assert identical_profiler_builds(run) is True
     assert _control_guard(run).status == "inconclusive"
@@ -385,8 +385,8 @@ def test_same_wheel_same_features_is_control() -> None:
     full = _run(control=False, n_speed=4, n_fid=6, distinct=False)
     full["baseline"] = {"wheel_sha256": "same-wheel"}
     full["candidate"] = {"wheel_sha256": "same-wheel"}
-    full["baseline_features"] = ["numeric_fidelity"]
-    full["candidate_features"] = ["numeric_fidelity"]
+    full["baseline_features"] = ["text_composition"]
+    full["candidate_features"] = ["text_composition"]
     verdict = evaluate_gates(
         speed_records=speed,
         fidelity_records=fidelity,

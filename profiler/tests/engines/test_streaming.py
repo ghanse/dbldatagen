@@ -258,8 +258,18 @@ def _assert_matches_batch(batch: Profile, stream: Profile) -> None:
 def _assert_equivalent(batch: object, stream: object, path: str = "") -> None:
     """Asserts exact equality except for float moments (rounding) and distinct counts (sketch bound)."""
     # Streaming checkpoints do not retain a mergeable percentile sketch or exact value counts.
-    # Quantiles, histograms, and temporal pairs are batch-profiler fields; shared statistics remain equivalent.
-    if path.endswith(("numeric.quantiles", "temporal.quantiles", "numeric.histogram", ".temporal_pairs")):
+    # Quantiles, histograms, numeric top values, repetition, and temporal pairs are batch-profiler fields; shared
+    # statistics remain equivalent.
+    if path.endswith(
+        (
+            "numeric.quantiles",
+            "temporal.quantiles",
+            "numeric.histogram",
+            "numeric.top_values",
+            ".repetition",
+            ".temporal_pairs",
+        )
+    ):
         assert stream is None
         return
     if isinstance(batch, dict):
