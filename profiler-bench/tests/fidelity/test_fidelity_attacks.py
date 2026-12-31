@@ -275,7 +275,11 @@ def test_privacy_attacks_gate_keeps_unmeasured_visible_when_measured_fails() -> 
 
 
 def _risk_records(
-    values: list[float], *, role: str = "candidate", measured: bool | set[int] = True
+    values: list[float],
+    *,
+    role: str = "candidate",
+    measured: bool | set[int] = True,
+    control_failures: int = 30,
 ) -> list[dict[str, object]]:
     def is_measured(seed: int) -> bool:
         return measured if isinstance(measured, bool) else seed in measured
@@ -297,6 +301,8 @@ def _risk_records(
                     "value": value,
                     "ci_low": value - 0.01 if is_measured(seed) else None,
                     "ci_high": value + 0.01 if is_measured(seed) else None,
+                    "attacks": 500.0,
+                    "control_rate": 1.0 - control_failures / 500.0,
                 }
             },
         }
@@ -304,7 +310,7 @@ def _risk_records(
     ]
 
 
-def _pooled_gate(records: list[dict[str, object]], *, version: str = "3.5.0"):  # noqa: ANN202
+def _pooled_gate(records: list[dict[str, object]], *, version: str = "3.6.0"):  # noqa: ANN202
     keys = {
         f"fidelity/candidate/retail/xs/seed-{record['seed']}" for record in records if record["role"] == "candidate"
     }
@@ -322,11 +328,31 @@ def test_consistent_risk_fails_the_pooled_attack_gate() -> None:
     assert gate.status == "fail"
 
 
-def test_one_large_risk_seed_trips_the_hard_backstop() -> None:
+def test_well_powered_large_risk_seed_trips_the_hard_backstop() -> None:
     gate = _pooled_gate(_risk_records([0.3, 0.0, 0.0, 0.0, 0.0]))
     pooled = gate.detail["pooled"]["retail/orders.attack.inference[amount]"]
     assert gate.status == "fail"
     assert pooled["backstop"] is True
+
+
+def test_underpowered_large_risk_seed_does_not_trip_the_hard_backstop() -> None:
+    gate = _pooled_gate(_risk_records([0.3, 0.0, 0.0, 0.0, 0.0], control_failures=14))
+    pooled = gate.detail["pooled"]["retail/orders.attack.inference[amount]"]
+    assert gate.status == "pass"
+    assert pooled["backstop"] is False
+    assert pooled["backstop_powered_seeds"] == []
+
+
+def test_missing_power_counts_keep_the_hard_backstop_fail_safe() -> None:
+    records = _risk_records([0.3, 0.0, 0.0, 0.0, 0.0])
+    attack = records[0]["privacy_attacks"]["orders.attack.inference[amount]"]  # type: ignore[index]
+    del attack["attacks"], attack["control_rate"]
+    assert _pooled_gate(records).status == "fail"
+
+
+def test_old_policy_keeps_underpowered_hard_backstop() -> None:
+    records = _risk_records([0.3, 0.0, 0.0, 0.0, 0.0], control_failures=14)
+    assert _pooled_gate(records, version="3.5.0").status == "fail"
 
 
 def test_measured_control_requires_candidate_to_be_strictly_worse() -> None:
@@ -352,6 +378,21 @@ def test_same_seed_equal_backstop_is_waived_by_control() -> None:
     values = [0.0, 0.0, 0.0, 0.0, 0.269]
     records = _risk_records(values) + _risk_records(values, role="baseline")
     assert _pooled_gate(records).status == "pass"
+
+
+def test_underpowered_control_cannot_waive_a_powered_backstop() -> None:
+    values = [0.0, 0.0, 0.0, 0.0, 0.269]
+    records = _risk_records(values) + _risk_records(values, role="baseline", control_failures=14)
+    assert _pooled_gate(records).status == "fail"
+
+
+def test_control_with_missing_power_counts_cannot_waive_a_powered_backstop() -> None:
+    values = [0.0, 0.0, 0.0, 0.0, 0.269]
+    candidate = _risk_records(values)
+    baseline = _risk_records(values, role="baseline")
+    attack = baseline[-1]["privacy_attacks"]["orders.attack.inference[amount]"]  # type: ignore[index]
+    del attack["attacks"], attack["control_rate"]
+    assert _pooled_gate(candidate + baseline).status == "fail"
 
 
 def test_backstop_unmeasured_in_control_cannot_be_waived() -> None:
