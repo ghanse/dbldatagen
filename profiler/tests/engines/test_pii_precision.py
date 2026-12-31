@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 from datetime import datetime, timezone
@@ -154,10 +155,21 @@ def _column(profile: Profile, table: str, name: str) -> ColumnProfile:
     return next(c for c in found.columns if c.name == name)
 
 
+def _without_runtime(text: str) -> str:
+    """Profile JSON with the runtime metadata (engine version, creation time) replaced by fixed values.
+
+    Every other field, including all table and column statistics, is compared exactly.
+    """
+    data = json.loads(text)
+    data["engine"] = {"name": data["engine"]["name"], "version": "<runtime>"}
+    data["created_at"] = "<runtime>"
+    return json.dumps(data, indent=2)
+
+
 def test_flag_off_matches_the_base_revision_byte_for_byte(spark: SparkSession) -> None:
-    base = BASE_PROFILE.read_text()
-    assert dump_profile(_profile(spark, None)) == base
-    assert dump_profile(_profile(spark, ["pii_precision"])) != base
+    base = _without_runtime(BASE_PROFILE.read_text())
+    assert _without_runtime(dump_profile(_profile(spark, None))) == base
+    assert _without_runtime(dump_profile(_profile(spark, ["pii_precision"]))) != base
 
 
 def test_flag_on_publishes_only_safe_statistics_and_validates_strictly(spark: SparkSession) -> None:
