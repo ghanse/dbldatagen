@@ -806,7 +806,9 @@ def _pooled_attack_results(  # noqa: PLR0915
         full_control_coverage = len(shared_seeds) == len(by_seed)
         membership = name.endswith(".attack.membership_auc")
         backstop_powered_seeds = sorted(
-            seed for seed, result in by_seed.items() if not powered_backstop or _attack_has_backstop_power(result)
+            seed
+            for seed, result in by_seed.items()
+            if not powered_backstop or _attack_has_backstop_power(result, missing_is_powered=True)
         )
         backstop_seeds = (
             []
@@ -899,11 +901,13 @@ def _pooled_attack_results(  # noqa: PLR0915
     return output, failed
 
 
-def _attack_has_backstop_power(result: dict[str, Any]) -> bool:
+def _attack_has_backstop_power(result: dict[str, Any], *, missing_is_powered: bool = False) -> bool:
     """Returns whether a risk estimate has at least 30 observed control failures."""
     attacks = result.get("attacks")
     control_rate = result.get("control_rate")
-    return attacks is not None and control_rate is not None and float(attacks) * (1.0 - float(control_rate)) >= 30
+    if attacks is None or control_rate is None:
+        return missing_is_powered
+    return float(attacks) * (1.0 - float(control_rate)) >= 30
 
 
 def identical_profiler_builds(run: dict[str, Any]) -> bool:
