@@ -57,7 +57,6 @@ names fail loudly. Allowed groups:
 | Group | Scope |
 |---|---|
 | `text_composition` | K-supported numeric character shares and value/token lengths for free text |
-| `string_fidelity` | String length spread; string patterns split by a shared run length |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
 
@@ -84,19 +83,18 @@ values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privac
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
 extra Spark job per table with an eligible column.
 
-`string_fidelity` publishes `string.length.stddev` for every string column, top-level and nested, with at least
-`privacy.min_value_count` non-null values, and lets each string
-shape split once into two patterns by a run length that most of its rows share, such as house numbers that are mostly
-four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one `\d{1,4}[ ][A-Z][a-z]{3,5}`.
-Both parts need at least `privacy.min_value_count` rows, and each must pass the same language and short-code rules as any
-other pattern, so splits add no literals and no smaller languages than those rules allow. It adds no Spark job.
-The other groups are empty plumbing and do not change profiles.
+String fidelity (rsi-0010, rsi-0024) became default on 2026-12-30 by human override. Its second benchmark round,
+`group-string-fidelity-s-fcdc3e3` (run 828193037648428), was rejected on `accuracy_mean` (+0.0016 against a +0.01 bar),
+but every real holdout improved: tpcds gap -0.025, wanderbricks -0.012, simulated_retail -0.003, with no regressions;
+see entries 352 and 354 in [the decision log](rsi/log.jsonl). The `string_fidelity` flag was deleted; passing
+`--feature string_fidelity` or `features={"string_fidelity"}` now raises an unknown-feature error.
+See [String patterns](#string-patterns) for the default behavior.
 
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
   --table customers=data/customers.parquet \
   --feature numeric_fidelity \
-  --feature string_fidelity \
+  --feature identifier_statistics \
   -o profile.json
 ```
 
@@ -181,6 +179,13 @@ too (with the same 4096 bound), and a short code below 10^6 strings is emitted o
 every value occurs in at least `min_value_count` rows. Values longer than 256 characters or with more than 24 runs are
 left to the fallback.
 
+A shape may split once into two patterns by a run length that most of its rows share, such as house numbers that are
+mostly four digits: `\d{4}[ ][A-Z][a-z]{3,5}` and `\d{1,3}[ ][A-Z][a-z]{3,5}` instead of one
+`\d{1,4}[ ][A-Z][a-z]{3,5}`. Both parts need at least `min_value_count` rows, and each must pass the same language and
+short-code rules as any other pattern, so splits add no literals and no smaller languages than those rules allow.
+Every string column, top-level and nested, with at least `min_value_count` non-null values also publishes
+`string.length.stddev`; neither adds a Spark job.
+
 Shape counts take one sketch-only Spark job per table: `approx_top_k` on Spark 4.1 and later, an exact grouped count
 on older versions. The counts are not folded into the column aggregate, because Spark plans that aggregate's exact
 distinct counts with one group per distinct value, and every group would hold every sketch (measured at 80 s against
@@ -240,7 +245,8 @@ With an interval trigger the command runs until interrupted and rewrites `profil
 The streaming engine requires pyspark 3.5 or later (for Spark's `hll_sketch_agg`); `StreamingProfiler` and
 `dbldatagen-profile stream` fail with a clear error on older versions. The batch engine still supports pyspark 3.4.1.
 Quantiles, string `top_values` and `patterns`, and cross-column dependencies are batch-only because streaming
-checkpoints do not retain mergeable percentile sketches, exact value or shape counts, or cross-column moments. Discovered primary and unique
+checkpoints do not retain mergeable percentile sketches, exact value or shape counts, or cross-column moments.
+String `length.stddev` is also batch-only for now. Discovered primary and unique
 keys, relationships (with fan-out and
 `conditioning`), and the literal suppression on key and foreign-key columns are also batch-only: the streaming engine
 does no key or foreign-key discovery, so its key columns keep min/max literals. Streaming parity for these fields is

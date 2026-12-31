@@ -692,7 +692,7 @@ uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi run \
   --baseline /path/to/baseline --candidate /path/to/candidate \
   --policy profiler-bench/policies/default.json --experiment-id demo [--datasets retail numeric] [--control] \
   [--suite synthetic|real|all] \
-  [--baseline-features numeric_fidelity] [--candidate-features string_fidelity identifier_statistics]
+  [--baseline-features numeric_fidelity] [--candidate-features numeric_fidelity identifier_statistics]
 uv run --package dbldatagen-profiler-bench python -m profiler_bench.rsi screen \
   --baseline /path/to/baseline --candidate /path/to/candidate \
   --policy profiler-bench/policies/default.json --experiment-id demo-screen
@@ -705,6 +705,8 @@ Ordered temporal pairs are now profiled by default; `temporal_structure` is no l
 including in the `baseline_features` / `candidate_features` job parameters.
 Categorical pairs, wide-level admission, lookup-key vocabularies, and pair cells are also profiled by default;
 `categorical_structure` is no longer a valid feature name in either CLI flags or job parameters.
+String length spread and run-length pattern splits are also profiled by default; `string_fidelity` is no longer a
+valid feature name in either CLI flags or job parameters.
 The same wheel may be used for both builds with different flags. Chosen groups are recorded in `run.json`, on each
 speed and fidelity sample, and in the baseline cache key. Same wheel + different features is a real comparison;
 same wheel + same features is a control. On Databricks, pass comma-separated
