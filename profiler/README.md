@@ -59,6 +59,7 @@ names fail loudly. Allowed groups:
 | `text_composition` | K-supported numeric character shares and value/token lengths for free text |
 | `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
 | `identifier_statistics` | Identifier repetition and same-row conditioning |
+| `pii_precision` | PII detection stops flagging address component labels and fixed-width codes |
 
 Ordered temporal pairs (`temporal_pairs`, rsi-0026) became default on 2026-12-10 after the accepted
 benchmark `group-temporal-structure-s-c0eeb13`. The `temporal_structure` flag was deleted; passing
@@ -82,6 +83,13 @@ have no `top_values` or histogram, and are not dropped or suppressed by a PII po
 values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
 into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
 extra Spark job per table with an eligible column.
+
+`pii_precision` (rsi-0029) narrows two detection rules. An address name hint (`street`, `address`) is dropped when the
+column name also contains a component word (`type`, `suffix`, `prefix`, `dir`, `direction`) and its sampled values are at
+most 64 distinct single words (letters and periods, up to 16 characters) covering at most 10% of the sampled rows, as in
+`ca_street_type`. A column whose values all share one length and contain no whitespace counts a PII span (email, phone,
+SSN, card) only when no letter or digit sits directly next to it, so digit runs inside codes like `i_formulation` are not
+treated as free text. Reclassified columns stay under the usual k-safety, top-value, and pattern rules.
 
 String fidelity (rsi-0010, rsi-0024) became default on 2026-12-30 by human override. Its second benchmark round,
 `group-string-fidelity-s-fcdc3e3` (run 828193037648428), was rejected on `accuracy_mean` (+0.0016 against a +0.01 bar),

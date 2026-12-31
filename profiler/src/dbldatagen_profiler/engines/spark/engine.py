@@ -217,7 +217,12 @@ def profile_tables(
         pii_policy.validate_columns(references)
     policy = privacy or PrivacyPolicy()
     with _utc_session_time_zones(tables.values()):
-        analyses = {name: analyze_table(frame) for name, frame in tables.items()} if detect_pii else {}
+        pii_precision = enabled(features, "pii_precision")
+        analyses = (
+            {name: analyze_table(frame, precision=pii_precision) for name, frame in tables.items()}
+            if detect_pii
+            else {}
+        )
         profiled_tables = [
             _profile_table(
                 name,

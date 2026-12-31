@@ -35,6 +35,10 @@ _CARD_SPAN = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
 _IBAN = re.compile(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", re.I)
 _POSTAL = re.compile(r"^\d{5}(?:-\d{4})?$")
+_ADDRESS_COMPONENT = re.compile(r"(^|_)(type|suffix|prefix|dir|direction)($|_)")
+_LABEL_WORD = re.compile(r"^[A-Za-z][A-Za-z.]{0,15}$")
+MAX_LABEL_VALUES = 64
+MAX_LABEL_DISTINCT_FRACTION = 0.10
 
 _HINTS: tuple[tuple[PiiClass, Sensitivity, re.Pattern[str]], ...] = (
     (PiiClass.EMAIL, Sensitivity.DIRECT_IDENTIFIER, re.compile(r"(^|_)(e_?mail|email_?address)($|_)")),
@@ -73,38 +77,43 @@ def _detect_table(frame: DataFrame, sample_rows: int, seed: int) -> dict[str, Se
     return _detect_rows(frame, rows)
 
 
-def _detect_rows(frame: DataFrame, rows: Sequence[Row]) -> dict[str, Semantic]:
+def _detect_rows(frame: DataFrame, rows: Sequence[Row], *, precision: bool = False) -> dict[str, Semantic]:
     result: dict[str, Semantic] = {}
     for field in frame.schema:
         values = [row[field.name] for row in rows if row[field.name] is not None]
-        _detect_field(field, values, field.name, result)
+        _detect_field(field, values, field.name, result, precision)
     return result
 
 
-def _detect_field(field: T.StructField, values: list[object], path: str, result: dict[str, Semantic]) -> None:
+def _detect_field(
+    field: T.StructField, values: list[object], path: str, result: dict[str, Semantic], precision: bool = False
+) -> None:
     data_type = field.dataType
     if not isinstance(data_type, (T.StructType, T.ArrayType, T.MapType)):
-        semantic = _classify(field, values)
+        semantic = _classify(field, values, precision=precision)
         if semantic is not None:
             result[path] = semantic
     if isinstance(data_type, T.StructType):
         for child in data_type.fields:
             child_values = [_struct_value(value, child.name) for value in values]
-            _detect_field(child, [value for value in child_values if value is not None], f"{path}.{child.name}", result)
+            _detect_field(
+                child, [value for value in child_values if value is not None], f"{path}.{child.name}", result, precision
+            )
     elif isinstance(data_type, T.ArrayType):
         elements = [element for value in values if isinstance(value, list | tuple) for element in value]
         child = T.StructField("element", data_type.elementType, data_type.containsNull)
-        _detect_field(child, [value for value in elements if value is not None], f"{path}.element", result)
+        _detect_field(child, [value for value in elements if value is not None], f"{path}.element", result, precision)
     elif isinstance(data_type, T.MapType):
         mappings = [value for value in values if isinstance(value, dict)]
         keys = [key for value in mappings for key in value]
         map_values = [item for value in mappings for item in value.values()]
-        _detect_field(T.StructField("key", data_type.keyType, False), keys, f"{path}.key", result)
+        _detect_field(T.StructField("key", data_type.keyType, False), keys, f"{path}.key", result, precision)
         _detect_field(
             T.StructField("value", data_type.valueType, data_type.valueContainsNull),
             [value for value in map_values if value is not None],
             f"{path}.value",
             result,
+            precision,
         )
 
 
@@ -117,11 +126,15 @@ def _struct_value(value: object, name: str) -> object:
 
 
 def analyze_table(
-    frame: DataFrame, sample_rows: int = 10_000, seed: int = 0
+    frame: DataFrame, sample_rows: int = 10_000, seed: int = 0, *, precision: bool = False
 ) -> tuple[dict[str, Semantic], list[tuple[list[str], float, int]]]:
-    """Detects semantics and quasi-identifiers from one collected sample."""
+    """Detects semantics and quasi-identifiers from one collected sample.
+
+    ``precision`` (feature group ``pii_precision``) stops address component labels and fixed-width codes
+    from being classified as street addresses or free text.
+    """
     rows = _sample(frame, sample_rows, seed)
-    semantics = _detect_rows(frame, rows)
+    semantics = _detect_rows(frame, rows, precision=precision)
     return semantics, _find_quasi_identifier_sets(frame, semantics, rows)
 
 
@@ -131,9 +144,11 @@ def _sample(frame: DataFrame, sample_rows: int, seed: int) -> list[Row]:
     return frame.orderBy(order, *columns).limit(sample_rows).collect()
 
 
-def _classify(field: T.StructField, values: list[object]) -> Semantic | None:
+def _classify(field: T.StructField, values: list[object], *, precision: bool = False) -> Semantic | None:
     name = re.sub(r"[^a-z0-9]+", "_", field.name.lower()).strip("_")
     hint = next(((kind, sensitivity) for kind, sensitivity, pattern in _HINTS if pattern.search(name)), None)
+    if precision and hint and hint[0] == PiiClass.STREET_ADDRESS and _is_address_label(name, values):
+        hint = None
     evidence: list[SemanticEvidence] = []
     if hint:
         evidence.append(SemanticEvidence(method=EvidenceMethod.COLUMN_NAME, match_rate=1.0))
@@ -189,7 +204,8 @@ def _classify(field: T.StructField, values: list[object]) -> Semantic | None:
         evidence.append(SemanticEvidence(method=EvidenceMethod.SAMPLE_UNIQUENESS, match_rate=uniqueness))
         if uniqueness >= ACCOUNT_UNIQUENESS_THRESHOLD:
             return Semantic(pii_class=hint[0], sensitivity=hint[1], confidence=0.85, evidence=evidence)
-    span_rate = _rate(values, _contains_pii_span)
+    delimited = precision and _is_fixed_width_code(values)
+    span_rate = _rate(values, lambda value: _contains_pii_span(value, delimited=delimited))
     if span_rate >= FREE_TEXT_MATCH_THRESHOLD:
         evidence.append(SemanticEvidence(method=EvidenceMethod.PII_SPAN, match_rate=span_rate))
         return Semantic(
@@ -303,10 +319,40 @@ def _plausible_birth_date(value: object) -> bool:
     return 0 <= age <= 120
 
 
-def _contains_pii_span(value: object) -> bool:
+def _is_address_label(name: str, values: list[object]) -> bool:
+    """Whether an address-hinted column only names a component (e.g. ``street_type``) holding a few short words."""
+    if not values or not _ADDRESS_COMPONENT.search(name):
+        return False
+    distinct = {str(value) for value in values}
+    return (
+        len(distinct) <= MAX_LABEL_VALUES
+        and len(distinct) <= MAX_LABEL_DISTINCT_FRACTION * len(values)
+        and all(_LABEL_WORD.fullmatch(value) for value in distinct)
+    )
+
+
+def _is_fixed_width_code(values: list[object]) -> bool:
+    """Whether every value is a string of one shared length with no whitespace."""
+    texts = [value for value in values if isinstance(value, str)]
+    return (
+        bool(texts)
+        and len(texts) == len(values)
+        and len({len(text) for text in texts}) == 1
+        and not any(char.isspace() for text in texts for char in text)
+    )
+
+
+def _delimited(text: str, start: int, end: int) -> bool:
+    return (start == 0 or not text[start - 1].isalnum()) and (end == len(text) or not text[end].isalnum())
+
+
+def _contains_pii_span(value: object, *, delimited: bool = False) -> bool:
+    """Whether ``value`` embeds a PII span; ``delimited`` ignores spans run into adjacent letters or digits."""
     text = str(value)
     basic_matches = [*_EMAIL_SPAN.finditer(text), *_PHONE_SPAN.finditer(text), *_SSN_SPAN.finditer(text)]
     basic_matches.extend(match for match in _CARD_SPAN.finditer(text) if _is_card(match.group()))
+    if delimited:
+        basic_matches = [match for match in basic_matches if _delimited(text, *match.span())]
     basic = any(match.span() != (0, len(text)) for match in basic_matches)
     if basic:
         return True
