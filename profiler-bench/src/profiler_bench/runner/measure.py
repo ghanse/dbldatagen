@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import resource
 import sys
 import time
@@ -36,6 +37,7 @@ def run_speed_samples(
     cached_baseline: Mapping[tuple[str, str], Sequence[dict[str, Any]]] | None = None,
     baseline_features: Sequence[str] | None = None,
     candidate_features: Sequence[str] | None = None,
+    candidate_privacy: Mapping[str, Any] | None = None,
     **_unused: Any,
 ) -> list[dict[str, Any]]:
     """Runs warmup and timed samples serially on the active Spark session."""
@@ -46,6 +48,7 @@ def run_speed_samples(
         "baseline": frozenset(baseline_features or ()),
         "candidate": frozenset(candidate_features or ()),
     }
+    privacy = {"baseline": None, "candidate": candidate_privacy}
     records: list[dict[str, Any]] = []
     case_index = 0
     for dataset in datasets:
@@ -69,6 +72,7 @@ def run_speed_samples(
                             dataset_seed=dataset_seed,
                             cache_dir=cache_dir,
                             features=features[role],
+                            privacy=privacy[role],
                         )
                     _write_record(samples_dir, record)
                     records.append(record)
@@ -89,9 +93,10 @@ def _one_sample(
     dataset_seed: int,
     cache_dir: Path | None,
     features: frozenset[str] = frozenset(),
+    privacy: Mapping[str, Any] | None = None,
     **_unused: Any,
 ) -> dict[str, Any]:
-    payload = _profile_once(build, dataset, tier, dataset_seed, policy, cache_dir, features)
+    payload = _profile_once(build, dataset, tier, dataset_seed, policy, cache_dir, features, privacy)
     record = {
         "kind": "speed",
         "role": role,
@@ -117,12 +122,13 @@ def _profile_once(
     policy: dict[str, Any],
     cache_dir: Path | None,
     features: frozenset[str] = frozenset(),
+    privacy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from pyspark.sql import SparkSession
 
     _prepare_profiler_import(Path(build.worktree))
     from dbldatagen_profiler.engines.spark.engine import profile_tables
-    from dbldatagen_profiler.model import dump_profile, load_profile
+    from dbldatagen_profiler.model import PrivacyPolicy, dump_profile, load_profile
     from profiler_bench.catalog import REAL_DATASETS
     from profiler_bench.catalog.real import load_part
     from profiler_bench.catalog.store import materialize, spark_fs_path
@@ -142,10 +148,21 @@ def _profile_once(
         }
     for frame in tables.values():
         frame.count()
-    profile_tables(tables, features=features or None)
+    privacy_policy = PrivacyPolicy.model_validate(privacy) if privacy is not None else None
+    profile_tables(
+        tables,
+        features=features or None,
+        privacy=privacy_policy,
+        dp_key=os.urandom(32) if privacy_policy is not None and privacy_policy.is_dp else None,
+    )
     gc.collect()
     cpu_before, wall_before = time.process_time(), time.perf_counter()
-    profile = profile_tables(tables, features=features or None)
+    profile = profile_tables(
+        tables,
+        features=features or None,
+        privacy=privacy_policy,
+        dp_key=os.urandom(32) if privacy_policy is not None and privacy_policy.is_dp else None,
+    )
     wall_s, cpu_s = time.perf_counter() - wall_before, time.process_time() - cpu_before
     profile_obj = json.loads(dump_profile(profile))
     load_profile(profile_obj, strict=False)

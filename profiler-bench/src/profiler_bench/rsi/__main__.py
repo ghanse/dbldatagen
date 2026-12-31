@@ -11,6 +11,7 @@ from pathlib import Path
 from dbldatagen_profiler.features import normalize_features
 from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.runner.data_volume import DataVolumeConfig, calibrate_targets, run_data_volume_experiment
+from profiler_bench.runner.dp_sweep import DpSweepConfig, run_dp_sweep
 from profiler_bench.runner.experiment import SUITES, ExperimentConfig, run_experiment
 from profiler_bench.runner.policy import DEFAULT_POLICY
 
@@ -51,6 +52,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     _add_compare_args(screen)
     screen.set_defaults(handler=_screen)
+
+    sweep = sub.add_parser("dp-sweep", help="Compare non-DP control with one DP candidate per epsilon.")
+    _add_compare_args(sweep)
+    sweep.add_argument("--epsilons", nargs="+", type=float, required=True)
+    sweep.add_argument("--delta", type=float, required=True)
+    sweep.add_argument("--suite", choices=SUITES, default="synthetic")
+    sweep.set_defaults(handler=_dp_sweep)
 
     evaluate = sub.add_parser("evaluate", help="Re-evaluate saved samples without re-running.")
     evaluate.add_argument("experiment_dir", type=Path, help="Path to profiler/rsi/experiments/<id>.")
@@ -182,6 +190,31 @@ def _screen(args: argparse.Namespace) -> int:
 def _evaluate(args: argparse.Namespace) -> int:
     verdict = evaluate_experiment(args.experiment_dir)
     print(json.dumps({"experiment_dir": str(args.experiment_dir), "verdict": verdict["verdict"]}, sort_keys=True))
+    return 0
+
+
+def _dp_sweep(args: argparse.Namespace) -> int:
+    if args.control:
+        raise SystemExit("dp-sweep does not support --control")
+    path = run_dp_sweep(
+        DpSweepConfig(
+            experiment_id=args.experiment_id,
+            baseline_worktree=args.baseline,
+            candidate_worktree=args.candidate,
+            policy_path=args.policy,
+            epsilons=args.epsilons,
+            delta=args.delta,
+            datasets=args.datasets,
+            repo_root=args.repo_root,
+            cache_dir=args.cache_dir,
+            speed_tiers=args.speed_tiers,
+            suite=args.suite,
+            baseline_features=normalize_features(args.baseline_features),
+            candidate_features=normalize_features(args.candidate_features),
+            command_line=sys.argv,
+        )
+    )
+    print(json.dumps({"sweep_dir": str(path)}, sort_keys=True))
     return 0
 
 

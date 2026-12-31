@@ -303,6 +303,12 @@ for each profile string that holds it. The concatenation of all strings counts o
 holds, the sampled text scan counts only values the full scan missed, and a check's value counts hits, not the
 `<reason>:<path>` detail keys that locate them.
 
+For `privacy.mode: dp`, the guard validates the recorded `(epsilon, delta)` guarantee, fixed family budgets, and
+release sensitivities against the profiler mechanism table. It reports `profile.k_threshold` as unmeasured with
+`not_applicable_dp` (never as a pass): DP replaces k-thinning, k-supported literals, the pattern-language floor,
+and pair-cell grid checks. Structural literal suppression for identifiers, secrets, free text, keys, and privacy
+unit columns remains enforced. Every synthetic holdout check and simulated attack runs unchanged.
+
 One collision is excused: a sensitive value that lies wholly inside `top_values` literals of other columns, when each
 such column is not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs
 in at least `privacy.min_value_count` of its real rows, e.g. a last name equal to or inside a published category label.
@@ -616,6 +622,22 @@ profiler-bench-databricks tests --candidate-worktree .. --lane 2 --timeout 10800
 profiler-bench-databricks tests --candidate-worktree .. --lane 3 --fast-only --timeout 7200
 profiler-bench-databricks benchmark --experiment-id smoke --tier xs --seeds 0 --lane 3 --timeout 28800
 ```
+
+An epsilon sweep is a sequential wrapper around the same runner: one ordinary experiment per epsilon, with the same
+candidate wheel in DP mode against the non-DP control. Existing baseline caching is shared across cells, and every
+candidate profile invocation uses a fresh `os.urandom(32)` key. The combined `sweep.json` reports per-dataset AUC,
+gap, reconstruction, guard and attack results, speed, `accounting.omitted`, and candidate-versus-baseline published
+field counts:
+
+```bash
+python -m profiler_bench.rsi dp-sweep \
+  --baseline /path/to/baseline --candidate /path/to/candidate \
+  --policy profiler-bench/policies/default.json --experiment-id dp-budget \
+  --epsilons 0.5 1 2 4 8 --delta 1e-6
+```
+
+The sweep currently uses row-level privacy units. Per-dataset `unit_columns` are left for a later catalog schema
+change.
 
 Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather
 than queued. The launcher prints the Jobs run URL as soon as submission succeeds. Benchmark `run.json` records the

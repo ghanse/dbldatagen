@@ -16,6 +16,7 @@ from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.evaluate.gates import evaluate_gates, expected_sample_keys
 from profiler_bench.rsi import __main__ as rsi_cli
 from profiler_bench.runner import baseline_cache, experiment, fidelity_run, measure
+from profiler_bench.runner.dp_sweep import sweep_cells
 from profiler_bench.runner.experiment import ExperimentConfig, run_experiment
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
@@ -25,7 +26,7 @@ from profiler_bench.runner.scorer import FakeScorer
 DATASETS = ["numeric", "retail"]
 
 
-def test_default_policy_is_3_5_0_with_discriminator_and_screen_defaults() -> None:
+def test_default_policy_is_3_6_0_with_discriminator_and_screen_defaults() -> None:
     policy = load_policy(DEFAULT_POLICY)
     assert policy["version"] == "3.6.0"
     assert policy["accuracy_metric"] == "discriminator"
@@ -642,6 +643,13 @@ def test_cli_no_baseline_cache_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     rsi_cli.main(base)
     rsi_cli.main([*base, "--no-baseline-cache"])
     assert [config.baseline_cache for config in seen] == [True, False]
+
+
+def test_dp_sweep_builds_one_expected_cell_per_epsilon() -> None:
+    assert sweep_cells("dp-budget", [1.0, 4.0], 1e-6) == [
+        {"experiment_id": "dp-budget-eps-1", "epsilon": 1.0, "delta": 1e-6},
+        {"experiment_id": "dp-budget-eps-4", "epsilon": 4.0, "delta": 1e-6},
+    ]
 
 
 def test_cli_feature_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

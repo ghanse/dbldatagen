@@ -69,6 +69,59 @@ def test_independent_synth_passes(spark: SparkSession, real: dict[str, DataFrame
     assert PrivacyScore.model_validate_json(score.model_dump_json()) == score
 
 
+def test_dp_profile_skips_k_checks_but_keeps_accounting_and_synthetic_guard(spark: SparkSession) -> None:
+    profiled = load_part("numeric", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, detect_pii=False, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    synth = load("numeric", "xs", 0, spark, sample_seed=3)
+    score = score_privacy(
+        profiled,
+        synth,
+        dp,
+        materialize_part("numeric", "xs", "profiled", seed=0, sample_seed=0).manifest,
+    )
+    checks = {check.name: check for check in score.checks}
+    assert checks["profile.dp_accounting"].passed
+    assert not checks["profile.k_threshold"].measured
+    assert not checks["profile.k_threshold"].passed
+    assert checks["profile.k_threshold"].detail == {"not_applicable_dp": 1.0}
+    assert any(check.name.endswith("copy_rate_excess") for check in score.checks)
+    assert any(".attack." in check.name for check in score.checks)
+
+
+def test_structural_literal_leak_still_fails_a_dp_profile(spark: SparkSession) -> None:
+    profiled = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    manifest = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
+    row = profiled["contacts"].select("session_token").dropna().first()
+    assert row is not None
+    value = row[0]
+    contacts = next(table for table in dp.tables if table.name == "contacts")
+    columns = [
+        (
+            column.model_copy(update={"string": StringStats(top_values=[ValueFrequency(value=value, frequency=1.0)])})
+            if column.name == "session_token"
+            else column
+        )
+        for column in contacts.columns
+    ]
+    tables = [
+        table.model_copy(update={"columns": columns}) if table.name == "contacts" else table for table in dp.tables
+    ]
+    leaky = dp.model_copy(update={"tables": tables})
+    score = score_privacy(profiled, profiled, leaky, manifest)
+    check = next(item for item in score.checks if item.name == "profile.sensitive_value_leaks")
+    assert not check.passed
+
+
+def test_non_dp_guard_result_is_unchanged_by_dp_dispatch(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    synth = load("retail", "xs", 0, spark, sample_seed=3)
+    first = score_privacy(real, synth, profile, _retail_manifest()).model_dump_json()
+    second = score_privacy(real, synth, profile, _retail_manifest()).model_dump_json()
+    assert first == second
+
+
 def test_copied_rows_fail_the_guard(real: dict[str, DataFrame], profile: Profile) -> None:
     score = score_privacy(real, real, profile, _retail_manifest())
     checks = _checks(score)

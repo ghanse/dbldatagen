@@ -50,6 +50,7 @@ class ExperimentConfig:
         suite: `synthetic` (the catalog generators), `real` (the real datasets, a holdout check), or `all`.
         baseline_features: Profiler feature groups enabled for the baseline build.
         candidate_features: Profiler feature groups enabled for the candidate build.
+        candidate_privacy: Optional DP policy applied only to candidate profiling.
     """
 
     experiment_id: str
@@ -70,6 +71,7 @@ class ExperimentConfig:
     suite: str = "synthetic"
     baseline_features: frozenset[str] = frozenset()
     candidate_features: frozenset[str] = frozenset()
+    candidate_privacy: dict[str, Any] | None = None
 
 
 SUITES = ("synthetic", "real", "all")
@@ -255,6 +257,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
         "fidelity_model_source": "harness",
         "baseline_features": sorted(baseline_features),
         "candidate_features": sorted(candidate_features),
+        "candidate_privacy": config.candidate_privacy,
         "baseline_cache_enabled": cache_root is not None,
         "baseline_cache_parts": {
             "speed_cache_allowed": proposal_type == "accuracy",
@@ -291,6 +294,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
             cached_baseline={case: entry["records"] for case, entry in speed_hits.items()},
             baseline_features=baseline_features,
             candidate_features=candidate_features,
+            candidate_privacy=config.candidate_privacy,
         )
     ]
     determinism = check_profile_determinism(speed_records)

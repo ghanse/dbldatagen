@@ -11,8 +11,15 @@ from pyspark.sql import functions as F
 from pyspark.sql import types as T
 
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.model import ColumnProfile, EngineInfo, LogicalType, Profile, TableProfile, load_profile
-from profiler_bench.catalog import load
+from dbldatagen_profiler.model import (
+    ColumnProfile,
+    EngineInfo,
+    LogicalType,
+    Profile,
+    TableProfile,
+    load_profile,
+)
+from profiler_bench.catalog import DATASETS, load
 from profiler_bench.sampler import core, sample
 from profiler_bench.sampler.regex import generate_regex
 from profiler_bench.sampler.report import ReportBuilder
@@ -94,6 +101,28 @@ def test_profiler_to_sampler_catalog_smoke(spark: SparkSession) -> None:
     for name, source_frame in source.items():
         assert reconstructed.tables[name].schema == source_frame.schema
         assert reconstructed.tables[name].count() == source_frame.count()
+
+
+@pytest.mark.parametrize("epsilon", [1.0, 4.0])
+@pytest.mark.parametrize("name", sorted(DATASETS))
+def test_dp_profiles_sample_on_every_xs_dataset(name: str, epsilon: float, spark: SparkSession) -> None:
+    # Runner tests deliberately reload role-specific profiler modules. Resolve both symbols together so this test
+    # also proves the sampler gate is order-independent when it follows the runner gate.
+    from dbldatagen_profiler.engines.spark import profile_tables as current_profile_tables  # noqa: PLC0415
+    from dbldatagen_profiler.model import PrivacyPolicy as CurrentPrivacyPolicy  # noqa: PLC0415
+
+    source = load(name, "xs", seed=0, spark=spark)
+    profile = current_profile_tables(
+        source,
+        privacy=CurrentPrivacyPolicy(mode="dp", epsilon=epsilon, delta=1e-6),
+        dp_key=f"{name}:{epsilon}".encode().ljust(32, b"0"),
+    )
+    reconstructed = sample(profile, spark, seed=0)
+    assert reconstructed.tables.keys() == source.keys()
+    assert all(
+        reconstructed.tables[table].count() == profile_table.row_count
+        for table, profile_table in zip(source, profile.tables, strict=True)
+    )
 
 
 def test_every_logical_type_constructs(spark: SparkSession) -> None:

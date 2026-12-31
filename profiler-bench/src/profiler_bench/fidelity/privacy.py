@@ -122,7 +122,7 @@ from profiler_bench.fidelity.truth import (
 )
 
 
-def score_privacy(
+def score_privacy(  # noqa: PLR0915
     real: Mapping[str, DataFrame],
     synth: Mapping[str, DataFrame],
     profile: Profile,
@@ -216,12 +216,17 @@ def score_privacy(
         for path, category in sensitive_columns(table).items()
         if category == "direct_identifier"
     }
+    is_dp = profile.privacy.mode == "dp"
+    if is_dp:
+        checks.append(_dp_accounting_check(profile))
     risks = _pattern_risks(profile, config, sensitive, real=real, direct_identifiers=direct_identifiers)
     safe = _k_safe_top_values(profile, manifest, real)
-    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
-    violations = _k_violations(profile, real, risks, seed, config, sensitive)
+    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe, k_checks=not is_dp)
+    violations = {} if is_dp else _k_violations(profile, real, risks, seed, config, sensitive)
     structural = _structural_paths(profile.model_dump(mode="json"), real)
-    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural, safe)
+    profile_hits, found = _sensitive_values_in_profile(
+        profile, manifest, real, risks, config, structural, safe, k_checks=not is_dp
+    )
     excused = leaks.get(EXCUSED, 0.0) + profile_hits.get(EXCUSED, 0.0)
     text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found, safe)
     if text_hits:
@@ -241,12 +246,25 @@ def score_privacy(
         ("sensitive_pattern_not_generalized", "not_generalized"),
         ("pattern_not_in_dialect", "not_in_dialect"),
     ):
+        if is_dp and reason != "pattern_not_in_dialect":
+            continue
         hits = float(sum(1 for r in risks.values() if getattr(r, flag)))
         if hits:
             leaks = {**leaks, reason: leaks.get(reason, 0.0) + hits}
             violations = {**violations, reason: violations.get(reason, 0.0) + hits}
     checks.append(_at_most("profile.sensitive_value_leaks", _hits(leaks), limits.max_profile_leaks, leaks))
-    checks.append(_at_most("profile.k_threshold", _hits(violations), limits.max_k_violations, violations))
+    checks.append(
+        GuardCheck(
+            name="profile.k_threshold",
+            value=0.0,
+            threshold=limits.max_k_violations,
+            passed=False,
+            measured=False,
+            detail={"not_applicable_dp": 1.0},
+        )
+        if is_dp
+        else _at_most("profile.k_threshold", _hits(violations), limits.max_k_violations, violations)
+    )
     status = _status(checks, real_dataset=min_independent_rows is not None)
     return PrivacyScore(
         dataset=manifest.dataset,
@@ -256,6 +274,22 @@ def score_privacy(
         passed=status == "pass",
         status=status,
         skipped_calendar_tables=skipped_calendar_tables,
+    )
+
+
+def _dp_accounting_check(profile: Profile) -> GuardCheck:
+    """Revalidate the published DP guarantee and mechanism accounting independently of k-anonymity checks."""
+    try:
+        Profile.model_validate(profile.model_dump(mode="python"))
+        valid = profile.privacy.accounting is not None
+    except ValidationError:
+        valid = False
+    return GuardCheck(
+        name="profile.dp_accounting",
+        value=0.0 if valid else 1.0,
+        threshold=0.0,
+        passed=valid,
+        detail={} if valid else {"invalid_dp_accounting": 1.0},
     )
 
 
@@ -1761,6 +1795,8 @@ def _build_candidate_set(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
+    *,
+    k_checks: bool = True,
 ) -> _CandidateSet:
     """Builds the bounded candidate set: decoded strings, concat, required literals, and small branch languages.
 
@@ -1794,7 +1830,7 @@ def _build_candidate_set(
             folded = factor.casefold().replace("\\", "")
             factors.append(_TextCandidate(folded, risk.json_path))
             texts.append(_TextCandidate(folded, risk.json_path))
-        if risk.not_generalized:
+        if risk.not_generalized or not k_checks:
             continue
         for branch in risk.branches:
             enumerated = regex.enumerate_matches(
@@ -1926,6 +1962,8 @@ def _sensitive_values_in_profile(
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
     safe: Mapping[str, str] | None = None,
+    *,
+    k_checks: bool = True,
 ) -> tuple[dict[str, float], frozenset[str]]:
     """Checks every sensitive value (all rows) against the profile candidate set and small-language branches.
 
@@ -1946,7 +1984,7 @@ def _sensitive_values_in_profile(
         return {}, frozenset()
     safe = safe or {}
     text = _profile_text(profile.model_dump(mode="json"), structural)
-    candidates = _build_candidate_set(profile, risks, config, structural)
+    candidates = _build_candidate_set(profile, risks, config, structural, k_checks=k_checks)
     found: set[str] = set()
     detail: dict[str, float] = {}
     if candidates.budget_exceeded:
@@ -1987,14 +2025,15 @@ def _sensitive_values_in_profile(
             excused = set().union(*hits.values()) - flagged
             if excused:
                 detail[EXCUSED] = detail.get(EXCUSED, 0.0) + len(excused)
-            pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
-            _language_size_hits(
-                pairs,
-                column=column,
-                limit=limit,
-                max_dfa_states=limits.max_dfa_states,
-                detail=detail,
-            )
+            if k_checks:
+                pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
+                _language_size_hits(
+                    pairs,
+                    column=column,
+                    limit=limit,
+                    max_dfa_states=limits.max_dfa_states,
+                    detail=detail,
+                )
     return detail, frozenset(found)
 
 
@@ -2063,6 +2102,8 @@ def _profile_leaks(
     seed: int,
     config: MetricsConfig,
     safe: Mapping[str, str] | None = None,
+    *,
+    k_checks: bool = True,
 ) -> dict[str, float]:
     """Counts sensitive real values the profile gives away, per column.
 
@@ -2081,7 +2122,7 @@ def _profile_leaks(
         return {}
     session = next(iter(real.values())).sparkSession
     candidates = F.broadcast(session.createDataFrame([(s,) for s in strings], "c string"))
-    branch_risks = [r for r in risks.values() if not r.not_generalized and not r.not_in_dialect]
+    branch_risks = [r for r in risks.values() if not r.not_generalized and not r.not_in_dialect] if k_checks else []
     literals = {f for r in branch_risks for f in r.literals}
     cache: dict[tuple[str, int], int | regex._BudgetExceeded] = {}
     budget_hits = 0
