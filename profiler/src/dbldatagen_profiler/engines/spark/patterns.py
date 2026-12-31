@@ -556,6 +556,7 @@ def patterns_for(
     literal_free: bool,
     short_codes: bool = True,
     domains: bool = True,
+    language_floor: bool = True,
 ) -> list[Pattern] | None:
     """Returns up to `MAX_PATTERNS` privacy-safe patterns with coverage from the shapes of one column.
 
@@ -568,13 +569,15 @@ def patterns_for(
             strings in their language.
         domains: Whether per-domain shapes may carry their literal domain; otherwise they rejoin the class-only
             shapes, as do domain shapes whose pattern would cover fewer than `k` rows or have too small a language.
+        language_floor: Whether a pattern's language must reach `MIN_LANGUAGE` (or the short-code bound). dp mode
+            turns it off: its shapes already passed DP partition selection, which replaces the floor.
 
     Returns:
         Patterns ordered by coverage, or None when no shape qualifies.
     """
 
     def qualifies(count: int, atoms: Sequence[tuple[str, int, int, int]]) -> bool:
-        return count >= k and _large(atoms, k, short_codes=short_codes)
+        return count >= k and (not language_floor or _large(atoms, k, short_codes=short_codes))
 
     best: list[tuple[str, int]] = []
     for level in (FINE, COARSE):
