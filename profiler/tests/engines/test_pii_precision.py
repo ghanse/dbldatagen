@@ -187,6 +187,29 @@ def test_flag_on_publishes_only_safe_statistics_and_validates_strictly(spark: Sp
     assert formulation is not None and formulation.patterns
 
 
+@pytest.mark.parametrize(
+    ("values", "published", "hidden"),
+    [
+        (["N"] * 950 + ["123 Main St"] * 50, {"N"}, "Main"),
+        (["St"] * 500 + ["Ave"] * 470 + ["Rosewood"] * 30, {"St", "Ave"}, "Rosewood"),
+    ],
+    ids=["five-percent-addresses", "off-vocabulary-value-above-k"],
+)
+def test_relaxed_component_column_publishes_only_vocabulary_values(
+    spark: SparkSession, values: list[str], published: set[str], hidden: str
+) -> None:
+    frame = spark.createDataFrame(
+        [(index, value) for index, value in enumerate(values)], "ca_address_sk long, street_dir string"
+    )
+    profile = profile_tables({"customer_address": frame}, features=["pii_precision"])
+    text = dump_profile(profile)
+    column = _column(load_profile(text, strict=True), "customer_address", "street_dir")
+    assert column.semantic is None and column.string is not None
+    assert {item.value for item in column.string.top_values or []} == published
+    assert column.string.patterns is None
+    assert hidden not in text
+
+
 if __name__ == "__main__":
     session = SparkSession.builder.master("local[2]").config("spark.sql.session.timeZone", "UTC").getOrCreate()
     Path(sys.argv[1]).write_text(dump_profile(_profile(session, None)))

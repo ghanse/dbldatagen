@@ -157,7 +157,7 @@ def _sample(frame: DataFrame, sample_rows: int, seed: int) -> list[Row]:
 def _classify(field: T.StructField, values: list[object], *, precision: bool = False) -> Semantic | None:
     name = re.sub(r"[^a-z0-9]+", "_", field.name.lower()).strip("_")
     hint = next(((kind, sensitivity) for kind, sensitivity, pattern in _HINTS if pattern.search(name)), None)
-    if precision and hint and hint[0] == PiiClass.STREET_ADDRESS and _is_address_label(name, values):
+    if precision and _is_address_label(field.name, values):
         hint = None
     evidence: list[SemanticEvidence] = []
     if hint:
@@ -331,12 +331,25 @@ def _plausible_birth_date(value: object) -> bool:
     return 0 <= age <= 120
 
 
+def is_address_component_name(name: str) -> bool:
+    """Whether a column name has the street-address hint and names only a component, e.g. ``ca_street_type``."""
+    normalized = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    hint = next((kind for kind, _, pattern in _HINTS if pattern.search(normalized)), None)
+    return hint == PiiClass.STREET_ADDRESS and _ADDRESS_COMPONENT.search(normalized) is not None
+
+
+def is_address_component_word(value: object) -> bool:
+    """Whether a value is a street suffix or direction from the fixed vocabulary (case-insensitive)."""
+    return str(value).strip().rstrip(".").lower() in _ADDRESS_COMPONENT_WORDS
+
+
 def _is_address_label(name: str, values: list[object]) -> bool:
     """Whether an address-hinted column only names a component (e.g. ``street_type``) holding street suffixes or
-    directions: at least 95% of sampled values are in the fixed component vocabulary."""
-    if not values or not _ADDRESS_COMPONENT.search(name):
+    directions: at least 95% of sampled values are in the fixed component vocabulary. Such a column still publishes
+    only vocabulary values (enforced by the engine), never the rest."""
+    if not values or not is_address_component_name(name):
         return False
-    known = sum(str(value).strip().rstrip(".").lower() in _ADDRESS_COMPONENT_WORDS for value in values)
+    known = sum(is_address_component_word(value) for value in values)
     return known >= ADDRESS_COMPONENT_MATCH_THRESHOLD * len(values)
 
 
