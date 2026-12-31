@@ -215,3 +215,10 @@ def test_manifest_accepts_the_earlier_seed_field() -> None:
     restored = Manifest.model_validate(data)
     assert restored == truth
     assert restored.seed == restored.structure_seed == 4
+
+
+def test_free_text_requires_a_known_string_path() -> None:
+    with pytest.raises(ValueError, match="free_text must reference string columns"):
+        Table(name="bad", columns=(Column(name="id", type="bigint"),), free_text=("id",))
+    with pytest.raises(ValueError, match="free_text must reference string columns"):
+        Table(name="bad", columns=(Column(name="body", type="string"),), free_text=("missing",))

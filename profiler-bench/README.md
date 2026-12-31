@@ -797,3 +797,28 @@ token mass and k source-value support for every interval, and rejects strings an
 When composition is present, `_string_values` uses its histograms and ignores `distinct_count`
 and `string.patterns`. The guard treats outer bins as open tails, verifies k REAL source values
 in each raw outer grid cell, and rejects nested composition and composition under suppressed extremes.
+
+P1.8h (metrics 2.22.0, human decision): long free text is outside accuracy scope for now.
+The catalog declares `Table.free_text` explicitly; no length or privacy-class heuristic is used.
+Declared string paths and all their derived features (`#chars`/length, `#letters`, `#digits`,
+`#punctuation`, `#format`) leave table and both sides of join discriminators. They also leave
+reconstruction column metrics (marginal, null fraction, length, format, distinct, repetition)
+and dependence pairs. Schema, row counts, keys, constraints, and foreign keys remain scored.
+Privacy guards and attacks still inspect these values with their existing privacy declarations.
+Existing runs retain their recorded metrics configuration; this change does not rescore them.
+
+The catalog audit declares these prose fields:
+
+| Dataset | Column path | Reason |
+| --- | --- | --- |
+| strings | contacts.comment | Generated multiword comment sentences. |
+| tpcds_sf1 | item.i_item_desc | TPC-DS item description prose. |
+| wanderbricks | properties.description | Long property-listing descriptions. |
+| wanderbricks | reviews.comment | Guest review prose. |
+| wanderbricks | destinations.description | Destination description prose. |
+| wanderbricks | customer_support_logs.messages.element.message | Nested support-conversation message bodies; sender, sentiment, and timestamp remain scored. |
+
+All synthetic and real catalog schemas were audited. Numeric, temporal, retail, nested, edge,
+NYC taxi, and simulated retail have no additional long prose fields. Names (including property
+titles and product names), addresses, emails, phones, codes, short bounded strings, URLs, and
+serialized structured JSON remain in accuracy scope. Public-dataset registration is empty.

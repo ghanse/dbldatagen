@@ -473,6 +473,8 @@ class Table(_Model):
         entity_ids: Columns that identify or reference an entity but are no declared key or foreign key: a
             documented key or reference that does not hold in the data, or one whose parent table is not in the
             dataset (e.g. a CDC `customer_id`). The discriminator leaves them out like keys; privacy ignores them.
+        free_text: Long prose column paths excluded from accuracy scoring, including derived features.
+            Nested paths use dots (e.g. `messages.element.message`). Privacy and attacks ignore this declaration.
         columns: Every column of the table, in order.
         checks: Check constraints that hold for every row.
         functional_dependencies: Functional dependencies between columns.
@@ -497,6 +499,7 @@ class Table(_Model):
     primary_key: tuple[str, ...] = ()
     unique_keys: tuple[tuple[str, ...], ...] = ()
     entity_ids: tuple[str, ...] = ()
+    free_text: tuple[str, ...] = ()
     columns: tuple[Column, ...]
     checks: tuple[Check, ...] = ()
     functional_dependencies: tuple[FunctionalDependency, ...] = ()
@@ -512,6 +515,15 @@ class Table(_Model):
         names = [c.name for c in self.columns]
         if len(set(names)) != len(names):
             raise ValueError(f"table {self.name} has duplicate columns")
+
+        def paths(column: Column, prefix: str = "") -> dict[str, Column]:
+            path = f"{prefix}.{column.name}" if prefix else column.name
+            return {path: column} | {p: c for child in column.children() for p, c in paths(child, path).items()}
+
+        all_paths = {p: c for column in self.columns for p, c in paths(column).items()}
+        for path in self.free_text:
+            if path not in all_paths or all_paths[path].type != "string":
+                raise ValueError(f"table {self.name} free_text must reference string columns: {path}")
         referenced = [
             *self.primary_key,
             *(c for key in self.unique_keys for c in key),

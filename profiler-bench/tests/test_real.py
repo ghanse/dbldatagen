@@ -113,7 +113,9 @@ def test_entity_ids_are_declared_and_left_out_of_the_discriminator() -> None:
         for table in truth.tables:
             keys = declared_identifiers(table, truth.foreign_keys)
             assert not keys & set(table.entity_ids), table.name
-            assert discriminator_identifiers(table, truth.foreign_keys) == keys | set(table.entity_ids)
+            assert discriminator_identifiers(table, truth.foreign_keys) == keys | set(table.entity_ids) | set(
+                table.free_text
+            )
     assert not any(t.entity_ids for d in DATASETS.values() for t in generate(d, "xs", 0)[1].tables)
 
 
@@ -263,3 +265,22 @@ def test_export_one_table_end_to_end(tmp_path: Path) -> None:
         pytest.skip(f"no warehouse: {reason}")
     assert instance.table_hashes == dataset.hashes
     assert instance.read_table("amenities").num_rows == amenities.rows
+
+
+def test_free_text_declarations_are_explicit_and_preserved() -> None:
+    expected = {
+        "tpcds_sf1": {"item": ("i_item_desc",)},
+        "wanderbricks": {
+            "customer_support_logs": ("messages.element.message",),
+            "destinations": ("description",),
+            "properties": ("description",),
+            "reviews": ("comment",),
+        },
+    }
+    for dataset in REAL_DATASETS.values():
+        assert {t.name: t.free_text for t in dataset.manifest().tables if t.free_text} == expected.get(dataset.name, {})
+    for synthetic in DATASETS.values():
+        truth = generate(synthetic, "xs", 0)[1]
+        assert {t.name: t.free_text for t in truth.tables if t.free_text} == (
+            {"contacts": ("comment",)} if synthetic.name == "strings" else {}
+        )
