@@ -24,7 +24,7 @@ from dbldatagen_profiler.engines.spark.conditioning import condition_relationshi
 from dbldatagen_profiler.features import enabled, normalize_features
 from dbldatagen_profiler.model import (
     BASE_SPEC_VERSION,
-    SPEC_VERSION,
+    COMPOSITION_SPEC_VERSION,
     BooleanStats,
     ColumnProfile,
     DependenceMethod,
@@ -185,24 +185,30 @@ def profile_tables(
     pii_policy: PiiPolicy | None = None,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     features: Iterable[str] | None = None,
+    dp_key: bytes | None = None,
 ) -> Profile:
     """Profiles named Spark DataFrames.
 
     Args:
         tables: DataFrames keyed by their profile table name.
-        privacy: Optional privacy policy applied to emitted literals.
+        privacy: Optional privacy policy applied to emitted literals. With `mode="dp"` the profile is differentially
+            private instead; see `dbldatagen_profiler.engines.spark.dp`.
         detect_pii: Whether to detect sensitive semantics and quasi-identifiers (default true).
         pii_policy: Optional PII handling policy.
         max_top_values: Most `string.top_values` per column (default 100). Only columns with at most this many
             distinct values are eligible, every value needs `privacy.min_value_count` rows, and the values must cover
             at least 90% of the column.
         features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
+        dp_key: Optional secret key (at least 32 bytes) for dp-mode noise, to reproduce a dp profile; the default is
+            `os.urandom(32)`. Never written to the profile. Only valid with `privacy.mode="dp"`. Do not reuse a key
+            across different datasets: shared noise cancels between profiles and breaks the guarantee.
 
     Returns:
         A validated profile containing every input table.
 
     Raises:
-        ValueError: If no tables are supplied, `max_top_values` is below 1, or a feature name is unknown.
+        ValueError: If no tables are supplied, `max_top_values` is below 1, a feature name is unknown, or `dp_key` is
+            given without dp mode.
     """
     if not tables:
         raise ValueError("at least one table is required")
@@ -213,6 +219,20 @@ def profile_tables(
         references = {f"{table}.{path}" for table, frame in tables.items() for path in _schema_paths(frame.schema)}
         pii_policy.validate_columns(references)
     policy = privacy or PrivacyPolicy()
+    if policy.is_dp:
+        from dbldatagen_profiler.engines.spark.dp import profile_tables_dp  # noqa: PLC0415
+
+        return profile_tables_dp(
+            tables,
+            privacy=policy,
+            detect_pii=detect_pii,
+            pii_policy=pii_policy,
+            max_top_values=max_top_values,
+            features=features,
+            key=dp_key,
+        )
+    if dp_key is not None:
+        raise ValueError("dp_key requires privacy.mode='dp'")
     with _utc_session_time_zones(tables.values()):
         pii_precision = enabled(features, "pii_precision")
         analyses = (
@@ -249,7 +269,7 @@ def profile_tables(
             published = [with_composition(tables[table.name], table, policy, pii_policy) for table in published]
         result = Profile(
             spec_version=(
-                SPEC_VERSION
+                COMPOSITION_SPEC_VERSION
                 if any(column.string and column.string.composition for table in published for column in table.columns)
                 else BASE_SPEC_VERSION
             ),
@@ -301,6 +321,7 @@ def profile_dataframe(
     pii_policy: PiiPolicy | None = None,
     max_top_values: int = DEFAULT_MAX_TOP_VALUES,
     features: Iterable[str] | None = None,
+    dp_key: bytes | None = None,
 ) -> Profile:
     """Profiles one Spark DataFrame.
 
@@ -312,6 +333,7 @@ def profile_dataframe(
         pii_policy: Optional PII handling policy.
         max_top_values: Most `string.top_values` per column; see `profile_tables`.
         features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
+        dp_key: Optional secret dp-mode noise key; see `profile_tables`.
 
     Returns:
         A validated single-table profile.
@@ -323,6 +345,7 @@ def profile_dataframe(
         pii_policy=pii_policy,
         max_top_values=max_top_values,
         features=features,
+        dp_key=dp_key,
     )
 
 

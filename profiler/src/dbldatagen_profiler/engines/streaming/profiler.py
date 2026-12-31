@@ -15,6 +15,7 @@ from pyspark.sql.streaming import StreamingQuery
 
 from dbldatagen_profiler.engines.streaming.checkpoint import Checkpoint, add_batch, read_checkpoint, write_checkpoint
 from dbldatagen_profiler.engines.streaming.state import (
+    DP_UNSUPPORTED,
     analyze_sample,
     empty_state,
     merge_states,
@@ -63,6 +64,7 @@ class StreamingProfiler:
         RuntimeError: If PySpark is older than 3.5.
         ValueError: If no tables are supplied, or a checkpoint is invalid or belongs to a different schema.
         NotImplementedError: If a `pii_policy` is supplied.
+        ValueError: If `privacy.mode` is "dp"; differential privacy is batch-only.
     """
 
     def __init__(
@@ -77,6 +79,8 @@ class StreamingProfiler:
         pii_warmup_rows: int = PII_WARMUP_ROWS,
     ) -> None:
         require_streaming_support()
+        if privacy is not None and privacy.is_dp:
+            raise ValueError(DP_UNSUPPORTED)
         if not tables:
             raise ValueError("at least one table is required")
         if pii_policy is not None:

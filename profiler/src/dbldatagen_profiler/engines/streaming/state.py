@@ -63,6 +63,10 @@ HLL_LG_CONFIG_K = 12
 DISTINCT_RELATIVE_ERROR = 1.04 / math.sqrt(2**HLL_LG_CONFIG_K)
 PII_SAMPLE_ROWS = 10_000
 ENGINE_NAME = "pyspark-streaming"
+DP_UNSUPPORTED = (
+    "privacy.mode='dp' is not supported by the streaming engine: merged micro-batch states hold exact statistics, "
+    "and each snapshot would spend budget again; profile the data with the batch engine (profile_tables) instead"
+)
 
 PiiAnalysis = tuple[dict[str, Semantic], list[tuple[list[str], float, int]]]
 SampleKey = tuple[int | str, ...]
@@ -308,6 +312,8 @@ def profile_states(
     Raises:
         ValueError: If no states are supplied.
     """
+    if privacy is not None and privacy.is_dp:
+        raise ValueError(DP_UNSUPPORTED)
     if not states:
         raise ValueError("at least one table is required")
     policy = privacy or PrivacyPolicy()

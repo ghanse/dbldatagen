@@ -81,6 +81,38 @@ def detect(
     return {name: _detect_table(frame, sample_rows, seed) for name, frame in tables.items()}
 
 
+def classify_by_name(schema: T.StructType) -> dict[str, Semantic]:
+    """Classifies columns from their names alone, reading no data; used by dp mode.
+
+    Each top-level or nested scalar field whose normalized name matches a name hint gets that hint's class and
+    sensitivity at confidence 1 with no evidence: a declared classification, not a detection. Unlike `analyze_table`,
+    the result is a function of the schema only, so it cannot leak data.
+    """
+    result: dict[str, Semantic] = {}
+
+    def walk(field: T.StructField, path: str) -> None:
+        data_type = field.dataType
+        if isinstance(data_type, T.StructType):
+            for child in data_type.fields:
+                walk(child, f"{path}.{child.name}")
+            return
+        if isinstance(data_type, T.ArrayType):
+            walk(T.StructField("element", data_type.elementType), f"{path}.element")
+            return
+        if isinstance(data_type, T.MapType):
+            walk(T.StructField("key", data_type.keyType), f"{path}.key")
+            walk(T.StructField("value", data_type.valueType), f"{path}.value")
+            return
+        name = re.sub(r"[^a-z0-9]+", "_", field.name.lower()).strip("_")
+        hint = next(((kind, sensitivity) for kind, sensitivity, pattern in _HINTS if pattern.search(name)), None)
+        if hint is not None:
+            result[path] = Semantic(pii_class=hint[0], sensitivity=hint[1], confidence=1.0, evidence=[])
+
+    for field in schema.fields:
+        walk(field, field.name)
+    return result
+
+
 def _detect_table(frame: DataFrame, sample_rows: int, seed: int) -> dict[str, Semantic]:
     rows = _sample(frame, sample_rows, seed)
     return _detect_rows(frame, rows)

@@ -368,6 +368,12 @@ every candidate-measured seed. A backstop may be waived with partial baseline co
 every triggering seed; policy 3.5 applies the same paired CI rule to those triggering seeds. Without this aligned
 baseline coverage, the absolute pooled threshold or backstop applies alone.
 
+Policy 3.6 requires a seed to have at least 30 control failures (`attacks * (1 - control_rate) >= 30`) before it
+can trigger the single-seed risk backstop. The same rule applies to the aligned baseline seed used by the backstop's
+control waiver. Underpowered seeds still contribute to the pooled estimate and its absolute threshold. The pooled
+QI match-rate and partial-copy excess guard backstops are unchanged: they use direct excess rates and do not divide
+by a small count of control failures. Older runs retain the policy recorded in their `run.json`.
+
 The synthetic privacy guard pools per-seed quasi-identifier `match_rate_excess` and
 `partial_copy_rate_excess` checks the same way: the pooled point must exceed its threshold and its CI low must be
 above zero, while any seed above three times the threshold is a hard failure. Other privacy checks remain per-seed.
