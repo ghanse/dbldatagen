@@ -604,10 +604,15 @@ publish no literals.
 **Accounting.** One zCDP accountant per run converts `(epsilon, delta)` to a budget `rho` (Bun and Steinke 2016),
 splits it across statistic families, and gives every release discrete Gaussian noise with
 `sigma = sensitivity / sqrt(2 * rho_release)` (at least 2). Half of `delta` is reserved for partition selection and
-shared by the planned selection releases; the other half converts `rho` to epsilon. `privacy.accounting` records
-`rho`, `rho_spent`, the reported `(epsilon_spent, delta_spent)`, the family weights, the unit of every table, every
-release with its `rho`, sensitivity, `sigma`, and selection `delta`, and the statistic kinds dp mode omits. Strict
-validation recomputes all of it.
+shared by an upper bound on the selection releases, planned from the schema and policy; the other half converts
+`rho` to epsilon. Each family's budget is fixed before the family runs, and no statistic spends more than its share,
+so the guarantee is the requested `(epsilon, delta)` in the worst case. `privacy.accounting` records that guarantee
+(`epsilon`, `delta`), `rho`, each family's weight and `rho`, the unit of every table, every release with its table,
+mechanism, sensitivity, `sigma`, `rho`, and selection `delta`, and the statistic kinds dp mode omits.
+`privacy.accounting.realized` is a diagnostic of what one run happened to spend: later releases can depend on noisy
+outputs (a histogram stage is skipped when nothing survives the noise), so it is not a guarantee. Strict validation
+checks the record's internal consistency against the policy and the mechanism table (`DP_MECHANISMS` in
+`dbldatagen_profiler.model.profile`); it cannot check that the producer actually added the noise.
 
 Default family weights (renormalised over the families a run has; set `privacy.budget_weights`, a list of `{family, weight}`, to change them):
 
@@ -631,17 +636,25 @@ noisy histograms.
 distinct-count cap, the wide-level linkage guards, the pattern language floor and short-code check, and the pair-cell
 grid rules. DP replaces them; the model skips its `min_value_count` checks for dp profiles. **Still applied.** No
 literals for direct identifiers, secrets, free text, or PII-policy columns; no key, foreign-key, or unit-column
-literals; `extremes` and `enumerations` suppression.
+literals, and their patterns are literal-free without email domains; `extremes` and `enumerations` suppression.
+
+**Classification.** dp mode never reads data to decide what to publish. Columns are classified from their names
+(the detector's name hints, at confidence 1) and the explicit PII policy only; sample-based detection and the
+`pii_precision` heuristics are off. So an empty column and the same column with one email row get the same
+classification, eligibility, and budget split; only charged DP outputs (noisy counts, keys, ranges, selected values)
+shape later releases. A sensitive column whose name gives no hint is not protected unless the PII policy names it,
+so list such columns in `columns` rules.
 
 **Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values` (`numeric_fidelity`), text
 composition (`text_composition`), relationship conditioning, quasi-identifier sets, composite keys, nested child
-statistics (children carry their schema only), the coarse pattern level, and PII detection evidence. PII detection
-still classifies columns from a data sample; that classification is not covered by the accountant, and dp profiles
-publish only its class and sensitivity at confidence 1.
+statistics (children carry their schema only), the coarse pattern level, sample-based PII detection, and the
+`pii_precision` heuristics.
 
 **Noise key.** Noise comes from HMAC-SHA256 streams of a secret key, `os.urandom(32)` by default. Pass
-`profile_tables(..., dp_key=key)` (at least 32 bytes) to reproduce a profile; the key is never written to it. The
-streaming engine rejects dp mode.
+`profile_tables(..., dp_key=key)` (at least 32 bytes) to reproduce a profile of the same data; the key is never
+written to it. Never reuse a key across different datasets or different runs you publish: the same key draws the
+same noise, and comparing two profiles with shared noise cancels it, which breaks the guarantee. The streaming engine
+rejects dp mode.
 
 ### Versioning
 

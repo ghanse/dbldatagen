@@ -202,7 +202,8 @@ def profile_tables(
             at least 90% of the column.
         features: Optional set of feature-group names to enable (see ``dbldatagen_profiler.features``).
         dp_key: Optional secret key (at least 32 bytes) for dp-mode noise, to reproduce a dp profile; the default is
-            `os.urandom(32)`. Never written to the profile. Only valid with `privacy.mode="dp"`.
+            `os.urandom(32)`. Never written to the profile. Only valid with `privacy.mode="dp"`. Do not reuse a key
+            across different datasets: shared noise cancels between profiles and breaks the guarantee.
 
     Returns:
         A validated profile containing every input table.

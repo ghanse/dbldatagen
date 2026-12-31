@@ -42,9 +42,14 @@ column, else 1. Every count gets discrete Gaussian noise with `sigma = sensitivi
   `sqrt(2) * m_child`).
 
 Structural rules stay: no literals for direct identifiers, secrets, free text, or PII-policy columns, and no key
-literals. Statistics listed in `OMITTED` are not released in dp mode. PII detection still classifies columns from
-a data sample; the classification is not covered by the accountant (only its class and sensitivity are published,
-without evidence, at confidence 1).
+literals; unit, key, and foreign-key columns get literal-free patterns without email domains. Statistics listed in
+`OMITTED` are not released in dp mode.
+
+Nothing data-dependent decides which statistics are released or how the budget is split, except charged DP outputs:
+columns are classified from their names and the explicit PII policy only (`classify_by_name`), never from a data
+sample, and `pii_precision` heuristics are off. Keys, foreign keys, histogram grids, and the statistics a later
+family releases may depend on earlier noisy outputs (post-processing); family budgets are fixed before each family
+runs, so the guarantee is the requested `(epsilon, delta)` in the worst case.
 """
 
 from __future__ import annotations
@@ -63,7 +68,7 @@ from pyspark.sql import functions as F
 from pyspark.sql import types as T
 from pyspark.sql.window import Window
 
-from dbldatagen_profiler.dp import FAMILIES, Accountant, NoiseSource
+from dbldatagen_profiler.dp import FAMILIES, Accountant, NoiseSource, Selection
 from dbldatagen_profiler.engines.spark import engine, patterns
 from dbldatagen_profiler.features import enabled
 from dbldatagen_profiler.model import (
@@ -74,10 +79,11 @@ from dbldatagen_profiler.model import (
     Dependency,
     DistinctCount,
     DpAccounting,
+    DpRealized,
     DpRelease,
     DpUnit,
     EngineInfo,
-    FamilyWeight,
+    FamilyBudget,
     FanOutStats,
     Histogram,
     KeyCandidate,
@@ -100,7 +106,8 @@ from dbldatagen_profiler.model import (
     ValueFrequency,
     ValueTreatment,
 )
-from dbldatagen_profiler.pii.detect import analyze_table, is_address_component_word
+from dbldatagen_profiler.model.profile import DP_PEARSON_SCALE, dp_sensitivity
+from dbldatagen_profiler.pii.detect import classify_by_name
 from dbldatagen_profiler.pii.policy import PiiPolicy, profile_statistics_allowed
 
 
@@ -112,7 +119,8 @@ OMITTED = (
     "composite (two-column) keys",
     "nested child statistics: children carry their schema only, with null_fraction 0",
     "coarse alphanumeric pattern level and short-code value lists",
-    "PII detection evidence and confidence",
+    "sample-based PII detection: columns are classified by name and the PII policy only",
+    "pii_precision heuristics",
 )
 """Statistic kinds the dp path does not release yet; recorded in `privacy.accounting.omitted`."""
 
@@ -131,7 +139,7 @@ _FANOUT_LINEAR = 16
 _FANOUT_SPLIT = 2
 _LAG_SPLIT = 4
 _LAG_MAX_OCTAVE = 62
-_PEARSON_SCALE = 1024
+_PEARSON_SCALE = DP_PEARSON_SCALE
 _KEY_Z = 3.0
 _ROWS_WEIGHT = 10.0
 _MIN_COVERAGE = 0.95
@@ -231,8 +239,8 @@ def profile_tables_dp(
             published and patterns are literal-free, as in the default path.
         pii_policy: Optional PII handling policy.
         max_top_values: Most `string.top_values` per column.
-        features: Enabled feature groups. `identifier_statistics` adds repetition; `pii_precision` changes
-            detection; the others release nothing in dp mode.
+        features: Enabled feature groups. `identifier_statistics` adds repetition; the others (`pii_precision`
+            included) change nothing in dp mode.
         key: Optional secret noise key of at least 32 bytes (default `os.urandom(32)`); never written to the profile.
 
     Returns:
@@ -247,11 +255,8 @@ def profile_tables_dp(
         raise ValueError("privacy.accounting is written by the profiler; do not pass it in")
     units = _units(tables, privacy)
     noise = NoiseSource(key)
-    pii_precision = enabled(features, "pii_precision")
     with _bounded_frames(tables, units) as frames, _utc(frames):
-        state = [
-            _table_state(name, frames[name], units[name], detect_pii, pii_policy, pii_precision) for name in tables
-        ]
+        state = [_table_state(name, frames[name], units[name], detect_pii, pii_policy) for name in tables]
         plan = _Plan(state, privacy, detect_pii, enabled(features, "identifier_statistics"))
         accountant = Accountant(
             privacy.epsilon,
@@ -272,29 +277,28 @@ def profile_tables_dp(
             table.keys = _dp_keys(table)
         relationships = _release_relationships(state, accountant, noise)
         _release_distributions(state, accountant, noise)
-        _release_top_values(state, accountant, noise, privacy, detect_pii, max_top_values, pii_precision)
-        _release_patterns(state, accountant, noise, detect_pii, pii_policy, pii_precision)
+        _release_top_values(state, accountant, noise, privacy, detect_pii, max_top_values)
+        _release_patterns(state, accountant, noise, detect_pii, pii_policy)
         if plan.repetition and accountant.funded("counts"):
             _release_repetition(state, plan.repetition, accountant, noise, pii_policy)
         _release_dependencies(state, accountant, noise, pii_policy)
-    omitted = [*OMITTED]
-    tables_out = [_table_profile(table, privacy, pii_policy, pii_precision) for table in state]
+    tables_out = [_table_profile(table, privacy, pii_policy) for table in state]
     tables_out = engine._suppress_key_literals(tables_out, relationships, max_top_values=max_top_values)
     accounting = DpAccounting(
+        epsilon=privacy.epsilon,
+        delta=privacy.delta,
         rho=accountant.rho,
-        rho_spent=accountant.rho_spent,
         delta_conversion=accountant.delta_conversion,
         delta_selection=accountant.delta_selection,
-        epsilon_spent=accountant.epsilon_spent,
-        delta_spent=accountant.delta_spent,
-        family_weights=[
-            FamilyWeight(family=family, weight=accountant.weights[family])
+        families=[
+            FamilyBudget(family=family, weight=accountant.weights[family], rho=accountant.family_rho[family])
             for family in FAMILIES
             if family in accountant.family_rho
         ],
         units=list(units.values()),
         releases=[DpRelease(**vars(release)) for release in accountant.releases],
-        omitted=omitted,
+        omitted=[*OMITTED],
+        realized=DpRealized(rho=accountant.rho_spent, epsilon=accountant.epsilon_spent, delta=accountant.delta_spent),
     )
     result = Profile(
         spec_version=SPEC_VERSION,
@@ -380,16 +384,17 @@ def _table_state(
     unit: DpUnit,
     detect_pii: bool,
     pii_policy: PiiPolicy | None,
-    pii_precision: bool,
 ) -> _Table:
-    """Classifies a table's columns and decides, from the structural PII rules, which may carry statistics."""
-    semantics = analyze_table(frame, precision=pii_precision)[0] if detect_pii else {}
+    """Classifies a table's columns by name and decides, from the structural PII rules, which may carry statistics.
+
+    Classification reads the schema only (`classify_by_name`), never data, so which statistics a column gets, the
+    plan, and the budget split depend on the schema and the public policy alone.
+    """
+    semantics = classify_by_name(frame.schema) if detect_pii else {}
     columns: dict[str, _Column] = {}
     for item in frame.schema.fields:
         semantic = semantics.get(item.name)
-        numeric_allowed, literals_allowed = _structural_rules(
-            name, item, semantic, semantics, pii_policy, pii_precision
-        )
+        numeric_allowed, literals_allowed = _structural_rules(name, item, semantic, semantics, pii_policy)
         columns[item.name] = _Column(
             schema=item,
             semantic=semantic,
@@ -405,7 +410,6 @@ def _structural_rules(
     semantic: Semantic | None,
     semantics: Mapping[str, Semantic],
     pii_policy: PiiPolicy | None,
-    pii_precision: bool,
 ) -> tuple[bool, bool]:
     """Returns whether a column may publish numeric or temporal literals, and string values.
 
@@ -427,7 +431,7 @@ def _structural_rules(
         path=item.name,
         semantics=semantics,
         pii_policy=pii_policy,
-        pii_precision=pii_precision,
+        pii_precision=False,
     )
     numeric_allowed = protected.numeric is not None and protected.numeric.quantiles is not None
     literals_allowed = not (
@@ -515,6 +519,29 @@ def _dependency_candidates(table: _Table) -> bool:
     return ordered >= 2 or categorical >= 2
 
 
+def _sensitivity(table: _Table, mechanism: str, parent: _Table | None = None) -> float:
+    """Returns a mechanism's L2 sensitivity from the shared mechanism table (`DP_MECHANISMS`)."""
+    return dp_sensitivity(mechanism, table.unit, parent.unit if parent is not None else None)
+
+
+def _gaussian(accountant: Accountant, name: str, table: _Table, mechanism: str, parent: _Table | None = None) -> float:
+    """Releases a fixed-domain statistic through the accountant and returns its noise scale."""
+    return accountant.gaussian(
+        name,
+        _sensitivity(table, mechanism, parent),
+        table=table.name,
+        mechanism=mechanism,
+        parent_table=parent.name if parent is not None else None,
+    )
+
+
+def _select(accountant: Accountant, name: str, table: _Table, mechanism: str) -> Selection:
+    """Releases a partition-selection statistic; one unit touches at most `m` keys with at most `m` rows each."""
+    return accountant.select(
+        name, _sensitivity(table, mechanism), table=table.name, mechanism=mechanism, max_keys=table.m, max_count=table.m
+    )
+
+
 def _release(noise: NoiseSource, label: str, sigma: float, values: Sequence[int]) -> list[int]:
     """Adds one discrete Gaussian draw to each count."""
     return [value + draw for value, draw in zip(values, noise.gaussian(label, sigma, len(values)), strict=True)]
@@ -553,7 +580,7 @@ def _release_counts(table: _Table, accountant: Accountant, noise: NoiseSource) -
             engine._collect_aggregate(frame, expressions[start : start + engine._AGGREGATE_COLUMNS_PER_CHUNK])
         )
     for alias, release, name in names:
-        sigma = accountant.gaussian(release, table.m)
+        sigma = _gaussian(accountant, release, table, release.rsplit(":", 1)[1])
         noisy = _release(noise, release, sigma, [int(values[alias])])[0]
         if alias == "rows":
             table.rows, table.rows_sigma = max(0, noisy), sigma
@@ -626,13 +653,6 @@ def _shim(table: _Table) -> TableProfile:
     )
 
 
-def _pair_sensitivity(parent: _Table, child: _Table, child_weight: float) -> float:
-    """Returns the sensitivity of a statistic that one parent row moves by 1 and one child row by `child_weight`."""
-    parent_effect, child_effect = float(parent.m), child_weight * child.m
-    shared = parent.unit.column is not None and child.unit.column is not None
-    return parent_effect + child_effect if shared else max(parent_effect, child_effect)
-
-
 def _fanout_grid() -> _Grid:
     edges: list[float] = [float(value) for value in range(_FANOUT_LINEAR + 1)]
     edges += _octave_edges(_FANOUT_LINEAR, _FANOUT_MAX, _FANOUT_SPLIT)[1:]
@@ -661,12 +681,12 @@ def _release_relationships(tables: Sequence[_Table], accountant: Accountant, noi
             .count()
             .collect()
         )
-        sigma = accountant.gaussian(f"{label}:orphans", _pair_sensitivity(parent, child, 1.0))
+        sigma = _gaussian(accountant, f"{label}:orphans", child, "orphans", parent)
         noisy_orphans = max(0, _release(noise, f"{label}:orphans", sigma, [orphans])[0])
         counts = [0] * grid.bins
         for row in fanout:
             counts[int(row["b"])] += int(row["count"])
-        fan_sigma = accountant.gaussian(f"{label}:fan_out", _pair_sensitivity(parent, child, math.sqrt(2)))
+        fan_sigma = _gaussian(accountant, f"{label}:fan_out", child, "fan_out", parent)
         histogram = _clean(_release(noise, f"{label}:fan_out", fan_sigma, counts), fan_sigma)
         distinct = child.columns[column].distinct or 0
         coverage = 1.0 - min(1.0, noisy_orphans / distinct) if distinct else 0.0
@@ -928,7 +948,7 @@ def _release_ordered(table: _Table, quantities: list[_Ordered], accountant: Acco
     grids: dict[int, _Grid] = {}
     for index, item in enumerate(quantities):
         label = f"{item.label}:range"
-        sigma = accountant.gaussian(label, table.m)
+        sigma = _gaussian(accountant, label, table, "range")
         counts = coarse.get(index, {})
         noisy = _release(noise, label, sigma, [counts.get(bin_index, 0) for bin_index in _COARSE_BINS])
         surviving = [
@@ -936,7 +956,9 @@ def _release_ordered(table: _Table, quantities: list[_Ordered], accountant: Acco
         ]
         if surviving:
             low, high = _coarse_t_bounds(surviving[0])[0], _coarse_t_bounds(surviving[-1])[1]
-            bins = _bins_for(table, item.name, accountant.preview(f"{item.label}:support", table.m))
+            bins = _bins_for(
+                table, item.name, accountant.preview(f"{item.label}:support", _sensitivity(table, "support"))
+            )
             grids[index] = _grid_between(_t_inverse(low), _t_inverse(high), None, bins)
     for stage in ("support", "shape"):
         targets = sorted(grids)
@@ -950,7 +972,7 @@ def _release_ordered(table: _Table, quantities: list[_Ordered], accountant: Acco
         for position, index in enumerate(targets):
             item = quantities[index]
             label = f"{item.label}:{stage}"
-            sigma = accountant.gaussian(label, table.m)
+            sigma = _gaussian(accountant, label, table, stage)
             grid = grids.pop(index)
             counts = found.get(position, {})
             histogram = _clean(_release(noise, label, sigma, [counts.get(b, 0) for b in range(grid.bins)]), sigma)
@@ -963,7 +985,7 @@ def _release_ordered(table: _Table, quantities: list[_Ordered], accountant: Acco
             low, high = grid.edges[occupied[0]], grid.edges[occupied[-1] + 1]
             if grid.log:
                 low, high = _t_inverse(low), _t_inverse(high)
-            bins = _bins_for(table, item.name, accountant.preview(f"{item.label}:shape", table.m))
+            bins = _bins_for(table, item.name, accountant.preview(f"{item.label}:shape", _sensitivity(table, "shape")))
             grids[index] = _grid_between(low, high, item.data_type, bins)
 
 
@@ -1060,7 +1082,6 @@ def _release_top_values(
     privacy: PrivacyPolicy,
     detect_pii: bool,
     max_top_values: int,
-    pii_precision: bool,
 ) -> None:
     """Selects frequent values by DP partition selection and publishes their noisy counts."""
     if not detect_pii or privacy.enumerations == ValueTreatment.SUPPRESSED or not accountant.funded("top_values"):
@@ -1078,8 +1099,7 @@ def _release_top_values(
         if not names:
             continue
         selections = {
-            name: accountant.select(f"{table.name}.{name}:top_values", table.m, max_keys=table.m, max_count=table.m)
-            for name in names
+            name: _select(accountant, f"{table.name}.{name}:top_values", table, "top_values") for name in names
         }
         found = _key_counts(
             table.frame,
@@ -1097,8 +1117,6 @@ def _release_top_values(
                 ),
                 key=lambda item: (-item[1], item[0]),
             )[:max_top_values]
-            if pii_precision and engine._vocabulary_only(name, table.columns[name].semantic):
-                chosen = [item for item in chosen if is_address_component_word(item[0])]
             table.columns[name].top_values = chosen
 
 
@@ -1168,7 +1186,6 @@ def _release_patterns(
     noise: NoiseSource,
     detect_pii: bool,
     pii_policy: PiiPolicy | None,
-    pii_precision: bool,
 ) -> None:
     """Selects shape keys by DP partition selection over rows outside the selected top values, then builds regexes."""
     targets = [
@@ -1177,7 +1194,6 @@ def _release_patterns(
         for name, column in table.columns.items()
         if _kind(column.schema.dataType) == "string"
         and not engine._is_free_text(column.semantic)
-        and not (pii_precision and engine._vocabulary_only(name, column.semantic))
         and accountant.funded("patterns")
     ]
     accountant.split("patterns", [(f"{table.name}.{name}:patterns", 1.0) for table, name in targets])
@@ -1190,14 +1206,17 @@ def _release_patterns(
         for name in names:
             column = table.columns[name]
             reference = f"{table.name}.{name}"
-            protected = engine._literal_free(reference, column.semantic, pii_policy)
-            domains = detect_pii and not engine._policy_covered(reference, column.semantic, pii_policy)
+            # Unit, key, and foreign-key columns are identifiers: their patterns carry no literal characters and no
+            # literal email domain, whatever their name or PII classification.
+            withheld = table.withheld(name)
+            protected = withheld or engine._literal_free(reference, column.semantic, pii_policy)
+            domains = detect_pii and not withheld and not engine._policy_covered(reference, column.semantic, pii_policy)
             settings[name] = (not detect_pii or "." in name or protected, domains)
             value = table.frame[_quoted(name)].cast("string")
             excluded = [item for item, _ in column.top_values]
             if excluded:
                 value = F.when(~value.isin(excluded), value)
-            selection = accountant.select(f"{table.name}.{name}:patterns", table.m, max_keys=table.m, max_count=table.m)
+            selection = _select(accountant, f"{table.name}.{name}:patterns", table, "patterns")
             expressions.append((name, _shape_key(value, domains), selection))
         found = _key_counts(table.frame, [(key, selection.min_count) for _, key, selection in expressions])
         for index, (name, _, selection) in enumerate(expressions):
@@ -1284,7 +1303,7 @@ def _release_repetition(
             found.setdefault(int(row["p"]), {})[int(row["b"])] = int(row["distinct"])
         for index, name in enumerate(names):
             label = f"{table.name}.{name}:repetition"
-            sigma = accountant.gaussian(label, math.sqrt(2) * table.m)
+            sigma = _gaussian(accountant, label, table, "repetition")
             counts = found.get(index, {})
             noisy = _clean(
                 _release(noise, label, sigma, [counts.get(item, 0) for item in range(_REPETITION_OCTAVES + 1)]), sigma
@@ -1386,7 +1405,7 @@ def _release_pearson(
     found = []
     for index, (left, right) in enumerate(pairs):
         label = f"{table.name}:pearson({left},{right})"
-        sigma = accountant.gaussian(label, scale * math.sqrt(6) * table.m)
+        sigma = _gaussian(accountant, label, table, "pearson")
         raw = [int(values[f"{part}{index}"] or 0) for part in ("n", "u", "v", "uu", "vv", "uv")]
         n, su, sv, suu, svv, suv = (item / scale for item in _release(noise, label, sigma, raw))
         denominator = (n * suu - su * su) * (n * svv - sv * sv)
@@ -1462,7 +1481,7 @@ def _release_cramers(
     tables_by_pair = {}
     for index, (left, right) in enumerate(pairs):
         label = f"{table.name}:cramers_v({left},{right})"
-        sigma = accountant.gaussian(label, table.m)
+        sigma = _gaussian(accountant, label, table, "cramers_v")
         domain = [
             (a, b)
             for a in [*(_categories(table.columns[left]) or []), _OTHER, _NULL]
@@ -1565,7 +1584,7 @@ def _release_temporal_pairs(
     found = []
     for index, (left_name, right_name) in enumerate(pairs):
         label = f"{table.name}:temporal_pair({left_name},{right_name})"
-        sigma = accountant.gaussian(label, math.sqrt(3) * table.m)
+        sigma = _gaussian(accountant, label, table, "temporal_pair")
         counts = lags.get(index, {})
         noisy = _release(
             noise,
@@ -1637,9 +1656,7 @@ def _published_semantic(semantic: Semantic | None) -> Semantic | None:
     return Semantic(pii_class=semantic.pii_class, sensitivity=semantic.sensitivity, confidence=1.0, evidence=[])
 
 
-def _table_profile(
-    table: _Table, privacy: PrivacyPolicy, pii_policy: PiiPolicy | None, pii_precision: bool
-) -> TableProfile:
+def _table_profile(table: _Table, privacy: PrivacyPolicy, pii_policy: PiiPolicy | None) -> TableProfile:
     suppress_extremes = privacy.extremes == ValueTreatment.SUPPRESSED
     columns = []
     for name, column in table.columns.items():
@@ -1673,7 +1690,7 @@ def _table_profile(
             path=name,
             semantics={name: column.semantic} if column.semantic is not None else {},
             pii_policy=pii_policy,
-            pii_precision=pii_precision,
+            pii_precision=False,
         )
         columns.append(profile.model_copy(update={"semantic": _published_semantic(column.semantic)}))
     primary = KeyCandidate(columns=[table.keys[0]], confidence=1.0) if table.keys else None

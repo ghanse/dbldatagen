@@ -1,8 +1,9 @@
 """Discrete Gaussian noise drawn from a secret key.
 
 Every noise draw comes from a keyed stream: HMAC-SHA256 of the key, a label naming the draw, and a block counter.
-The key is `os.urandom(32)` by default; a caller may pass its own key to reproduce a profile, and the key is never
-written to the profile. Seeds derived from public data are never used, so an observer who knows the data and the
+The key is `os.urandom(32)` by default; a caller may pass its own key to reproduce a profile of the same data, and
+the key is never written to the profile. A key must not be reused across different datasets: the same key draws the
+same noise, and comparing two profiles with shared noise cancels it. Seeds derived from public data are never used, so an observer who knows the data and the
 code still cannot predict the noise.
 
 Noise is exact discrete Gaussian, sampled with the rejection sampler of Canonne, Kamath and Steinke 2020
@@ -16,11 +17,10 @@ import hashlib
 import hmac
 import os
 from fractions import Fraction
-from math import ceil, floor, isqrt
+from math import floor, isqrt
 
 
 KEY_BYTES = 32
-_SIGMA2_DENOMINATOR = 1 << 32
 
 
 class KeyedRandom:
@@ -104,10 +104,13 @@ class NoiseSource:
 
 
 def _sigma2(sigma: float) -> Fraction:
-    """Returns `sigma ** 2` rounded up to a rational with a 2**32 denominator, so the noise is never smaller."""
+    """Returns the exact rational variance `Fraction.from_float(sigma) ** 2` that the sampler uses.
+
+    The accountant charges `rho` for this same variance (see `dbldatagen_profiler.dp.accounting._cost`).
+    """
     if not sigma > 0:
         raise ValueError("sigma must be positive")
-    return Fraction(ceil(sigma * sigma * _SIGMA2_DENOMINATOR), _SIGMA2_DENOMINATOR)
+    return Fraction.from_float(sigma) ** 2
 
 
 def discrete_gaussian(rng: KeyedRandom, sigma2: Fraction) -> int:

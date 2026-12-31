@@ -35,6 +35,37 @@ STRICT_CONTEXT_KEY = "strict"
 DEFAULT_MIN_VALUE_COUNT = 10
 QUANTILE_INTERVALS = 6
 DP_FAMILIES = ("counts", "distributions", "top_values", "patterns", "dependencies", "relationships")
+DP_DEFAULT_WEIGHTS = {
+    "counts": 0.2,
+    "distributions": 0.35,
+    "top_values": 0.2,
+    "patterns": 0.1,
+    "dependencies": 0.1,
+    "relationships": 0.05,
+}
+DP_MIN_SIGMA = 2.0
+DP_PEARSON_SCALE = 1024
+# dp-mode mechanism table: mechanism -> (family, sensitivity factor). A table statistic has L2 sensitivity
+# `factor * m`, where `m` is the table's rows per unit. A relationship statistic moves by 1 per parent row and by
+# `factor` per child row: `m_parent + factor * m_child` when both tables share the unit, else the larger of the two.
+DP_MECHANISMS: dict[str, tuple[str, float]] = {
+    "rows": ("counts", 1.0),
+    "nulls": ("counts", 1.0),
+    "true": ("counts", 1.0),
+    "distinct": ("counts", 1.0),
+    "repetition": ("counts", math.sqrt(2)),
+    "range": ("distributions", 1.0),
+    "support": ("distributions", 1.0),
+    "shape": ("distributions", 1.0),
+    "top_values": ("top_values", 1.0),
+    "patterns": ("patterns", 1.0),
+    "pearson": ("dependencies", DP_PEARSON_SCALE * math.sqrt(6)),
+    "cramers_v": ("dependencies", 1.0),
+    "temporal_pair": ("dependencies", math.sqrt(3)),
+    "orphans": ("relationships", 1.0),
+    "fan_out": ("relationships", math.sqrt(2)),
+}
+DP_SELECTION_MECHANISMS = frozenset({"top_values", "patterns"})
 _ROW_TOLERANCE = 1e-9
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
@@ -1241,19 +1272,43 @@ class DpUnit(_SpecModel):
     max_rows: Annotated[int, Field(ge=1)] = 1
 
 
+def dp_sensitivity(mechanism: str, unit: DpUnit, parent: DpUnit | None = None) -> float:
+    """Returns the L2 sensitivity of a dp-mode mechanism from `DP_MECHANISMS` and the tables' privacy units.
+
+    Args:
+        mechanism: Mechanism name.
+        unit: Unit of the statistic's table (the child table for relationship mechanisms).
+        parent: Unit of the parent table; required for relationship mechanisms and forbidden otherwise.
+    """
+    family, factor = DP_MECHANISMS[mechanism]
+    if (family == "relationships") != (parent is not None):
+        raise ValueError(f"mechanism {mechanism!r} {'needs' if family == 'relationships' else 'takes no'} parent unit")
+    if parent is None:
+        return factor * unit.max_rows
+    child = factor * unit.max_rows
+    shared = unit.column is not None and parent.column is not None
+    return parent.max_rows + child if shared else max(float(parent.max_rows), child)
+
+
 class DpRelease(_SpecModel):
     """Budget one released statistic used, from the profile run's zCDP accountant.
 
     Attributes:
-        name: Statistic name, such as `orders.amount:histogram`.
-        family: Statistic family; see `dbldatagen_profiler.dp.FAMILIES`.
-        rho: zCDP cost, `sensitivity ** 2 / (2 * sigma ** 2)`.
-        sensitivity: L2 sensitivity of the released counts for one privacy unit.
+        name: Statistic name, such as `orders.amount:shape`.
+        table: Table the statistic describes (the child table for relationship mechanisms).
+        mechanism: Mechanism name, a key of `DP_MECHANISMS`; it fixes the family and the sensitivity.
+        parent_table: Parent table of a relationship mechanism, else None.
+        family: Statistic family of the mechanism.
+        rho: zCDP cost, at least `sensitivity ** 2 / (2 * sigma ** 2)`.
+        sensitivity: L2 sensitivity of the released counts for one privacy unit, from `dp_sensitivity`.
         sigma: Standard deviation of the discrete Gaussian noise added to each count.
         delta: Partition-selection failure probability; 0 for statistics over a fixed domain.
     """
 
     name: str = Field(min_length=1)
+    table: str = Field(min_length=1)
+    mechanism: str = Field(min_length=1)
+    parent_table: str | None = None
     family: str = Field(min_length=1)
     rho: Annotated[float, Field(ge=0.0)]
     sensitivity: Annotated[float, Field(gt=0.0)]
@@ -1261,35 +1316,72 @@ class DpRelease(_SpecModel):
     delta: Annotated[float, Field(ge=0.0, lt=1.0)] = 0.0
 
 
+class FamilyBudget(_SpecModel):
+    """zCDP budget of one statistic family, fixed before any of its statistics is released.
+
+    Attributes:
+        family: Statistic family.
+        weight: Budget weight from the policy (or `DP_DEFAULT_WEIGHTS`).
+        rho: The family's share of `rho`: its weight over the sum of the listed families' weights.
+    """
+
+    family: str = Field(min_length=1)
+    weight: Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+    rho: Annotated[float, Field(gt=0.0)]
+
+
+class DpRealized(_SpecModel):
+    """Diagnostic only: what this run happened to spend. Not a privacy guarantee.
+
+    Which statistics a run releases can depend on earlier noisy outputs (a histogram stage is skipped when nothing
+    survives the noise), so the realized spend is itself a random outcome. The guarantee is the worst case,
+    `DpAccounting.epsilon` and `DpAccounting.delta`.
+
+    Attributes:
+        rho: Sum of the releases' `rho`.
+        epsilon: Epsilon of `rho` at the accounting's `delta_conversion`.
+        delta: `delta_conversion` plus the releases' `delta`.
+    """
+
+    rho: Annotated[float, Field(ge=0.0)]
+    epsilon: Annotated[float, Field(ge=0.0)]
+    delta: Annotated[float, Field(gt=0.0, lt=1.0)]
+
+
 class DpAccounting(_SpecModel):
     """zCDP accounting of a dp-mode profile run, written by the producer.
 
-    The published guarantee is `(epsilon_spent, delta_spent)`-differential privacy for one privacy unit, with
-    `epsilon_spent <= privacy.epsilon` and `delta_spent <= privacy.delta`. See `dbldatagen_profiler.dp.accounting`.
+    The guarantee is `(epsilon, delta)`-differential privacy for one privacy unit, equal to the requested
+    `privacy.epsilon` and `privacy.delta`. It holds in the worst case over every adaptive choice the run makes: each
+    family's `rho` is fixed before the family runs, a statistic spends at most its share, and the selection delta is
+    split over an upper bound on the selection releases. See `dbldatagen_profiler.dp.accounting`.
+
+    Strict validation checks that this record is internally consistent and matches the policy and the mechanism
+    table (`DP_MECHANISMS`); it cannot check that the producer actually added the recorded noise.
 
     Attributes:
-        rho: zCDP budget derived from `privacy.epsilon` and `delta_conversion`.
-        rho_spent: Sum of the releases' `rho`; at most `rho`.
+        epsilon: Guaranteed epsilon; equals `privacy.epsilon`.
+        delta: Guaranteed delta; equals `privacy.delta`.
+        rho: zCDP budget derived from `epsilon` and `delta_conversion`.
         delta_conversion: Delta used to convert `rho` to epsilon.
-        delta_selection: Delta reserved for partition selection; `delta_conversion + delta_selection = privacy.delta`.
-        epsilon_spent: Epsilon of `rho_spent` at `delta_conversion`.
-        delta_spent: `delta_conversion` plus the releases' `delta`.
-        family_weights: Budget weight per statistic family that the run used.
-        units: Privacy unit per table.
+        delta_selection: Delta reserved for partition selection; `delta_conversion + delta_selection = delta`.
+        families: Budget of each statistic family the run may release.
+        units: Privacy unit of every table.
         releases: Every released statistic and its budget.
-        omitted: Statistic kinds that dp mode does not release yet.
+        omitted: Statistic kinds that dp mode does not release.
+        realized: Diagnostic spend of this run; not a guarantee.
     """
 
+    epsilon: Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+    delta: Annotated[float, Field(gt=0.0, lt=1.0)]
     rho: Annotated[float, Field(gt=0.0)]
-    rho_spent: Annotated[float, Field(ge=0.0)]
     delta_conversion: Annotated[float, Field(gt=0.0, lt=1.0)]
     delta_selection: Annotated[float, Field(ge=0.0, lt=1.0)]
-    epsilon_spent: Annotated[float, Field(ge=0.0)]
-    delta_spent: Annotated[float, Field(gt=0.0, lt=1.0)]
-    family_weights: list[FamilyWeight]
+    families: list[FamilyBudget]
     units: list[DpUnit]
     releases: list[DpRelease]
     omitted: list[str] = Field(default_factory=list)
+    realized: DpRealized
 
 
 class PrivacyPolicy(_SpecModel):
@@ -1373,41 +1465,96 @@ def _check_family_weights(weights: list[FamilyWeight], where: str) -> None:
         raise ValueError(f"{where} needs at least one positive weight")
 
 
+def _close(left: float, right: float, tolerance: float = 1e-9) -> bool:
+    return abs(left - right) <= tolerance * max(abs(left), abs(right), 1e-300)
+
+
 def _check_accounting(policy: PrivacyPolicy, accounting: DpAccounting) -> None:
-    """Checks that recorded zCDP accounting is internally consistent and within the declared budget."""
+    """Checks recorded zCDP accounting against the policy and the mechanism table, and for internal consistency."""
     assert policy.epsilon is not None and policy.delta is not None
-    tolerance = 1e-9
-    if abs(accounting.delta_conversion + accounting.delta_selection - policy.delta) > tolerance * policy.delta:
+    if accounting.epsilon != policy.epsilon or accounting.delta != policy.delta:
+        raise ValueError("privacy.accounting epsilon and delta must equal privacy.epsilon and privacy.delta")
+    if not _close(accounting.delta_conversion + accounting.delta_selection, policy.delta):
         raise ValueError("privacy.accounting deltas must add up to privacy.delta")
     log_term = math.log(1 / accounting.delta_conversion)
     budget = (math.sqrt(policy.epsilon + log_term) - math.sqrt(log_term)) ** 2
-    if abs(accounting.rho - budget) > tolerance * budget:
+    if not _close(accounting.rho, budget):
         raise ValueError("privacy.accounting.rho does not match privacy.epsilon at delta_conversion")
-    spent = sum(release.rho for release in accounting.releases)
-    if abs(spent - accounting.rho_spent) > tolerance * max(spent, 1e-300) or spent > accounting.rho * (1 + tolerance):
-        raise ValueError("privacy.accounting releases must sum to rho_spent, at most rho")
-    selection = sum(release.delta for release in accounting.releases)
-    if selection > accounting.delta_selection * (1 + tolerance) + 1e-300:
-        raise ValueError("privacy.accounting selection deltas exceed delta_selection")
-    if abs(accounting.delta_spent - accounting.delta_conversion - selection) > tolerance * policy.delta:
-        raise ValueError("privacy.accounting.delta_spent must be delta_conversion plus the selection deltas")
-    epsilon = spent + 2 * math.sqrt(spent * log_term)
-    if abs(accounting.epsilon_spent - epsilon) > tolerance * max(epsilon, 1.0) or epsilon > policy.epsilon * (
-        1 + tolerance
-    ):
-        raise ValueError("privacy.accounting.epsilon_spent must match rho_spent and stay within privacy.epsilon")
-    for release in accounting.releases:
-        if release.family not in DP_FAMILIES:
-            raise ValueError(f"privacy.accounting release {release.name!r} has unknown family {release.family!r}")
-        expected = release.sensitivity**2 / (2 * release.sigma**2)
-        if abs(release.rho - expected) > tolerance * expected:
-            raise ValueError(
-                f"privacy.accounting release {release.name!r} rho does not match its sensitivity and sigma"
-            )
+    weights = (
+        DP_DEFAULT_WEIGHTS if policy.budget_weights is None else {i.family: i.weight for i in policy.budget_weights}
+    )
+    families = {item.family: item for item in accounting.families}
+    if len(families) != len(accounting.families) or not set(families) <= set(DP_FAMILIES):
+        raise ValueError("privacy.accounting.families must name known families once each")
+    total_weight = sum(item.weight for item in accounting.families)
+    for item in accounting.families:
+        if item.weight != weights.get(item.family, 0.0):
+            raise ValueError(f"privacy.accounting family {item.family!r} weight does not match the policy")
+        if not _close(item.rho, accounting.rho * item.weight / total_weight):
+            raise ValueError(f"privacy.accounting family {item.family!r} rho is not its weighted share of rho")
+    units = {unit.table: unit for unit in accounting.units}
+    if len(units) != len(accounting.units):
+        raise ValueError("privacy.accounting.units names a table more than once")
+    declared = {item.table: item.column for item in policy.unit_columns or []}
+    for unit in accounting.units:
+        if unit.column != declared.get(unit.table):
+            raise ValueError(f"privacy.accounting unit of {unit.table!r} does not match privacy.unit_columns")
+        if unit.max_rows != (policy.max_rows_per_unit if unit.column is not None else 1):
+            raise ValueError(f"privacy.accounting unit of {unit.table!r} does not match privacy.max_rows_per_unit")
+    _check_releases(accounting, families, units, log_term)
+
+
+def _check_release(release: DpRelease, families: dict[str, FamilyBudget], units: dict[str, DpUnit]) -> str:
+    """Checks one release against the mechanism table and returns its family."""
+    tolerance = 1e-9
+    if release.mechanism not in DP_MECHANISMS:
+        raise ValueError(f"privacy.accounting release {release.name!r} has unknown mechanism {release.mechanism!r}")
+    family = DP_MECHANISMS[release.mechanism][0]
+    if release.family != family or family not in families:
+        raise ValueError(f"privacy.accounting release {release.name!r} has the wrong or an unbudgeted family")
+    if release.table not in units or (release.parent_table is not None and release.parent_table not in units):
+        raise ValueError(f"privacy.accounting release {release.name!r} names a table without a unit")
+    parent = units[release.parent_table] if release.parent_table is not None else None
+    if (family == "relationships") != (parent is not None):
+        raise ValueError(f"privacy.accounting release {release.name!r} parent_table does not fit its mechanism")
+    if not _close(release.sensitivity, dp_sensitivity(release.mechanism, units[release.table], parent)):
+        raise ValueError(f"privacy.accounting release {release.name!r} sensitivity does not match its mechanism")
+    if release.sigma < DP_MIN_SIGMA * (1 - tolerance):
+        raise ValueError(f"privacy.accounting release {release.name!r} sigma is below {DP_MIN_SIGMA}")
+    expected = release.sensitivity**2 / (2 * release.sigma**2)
+    if release.rho < expected * (1 - tolerance) or not _close(release.rho, expected, 1e-6):
+        raise ValueError(f"privacy.accounting release {release.name!r} rho does not match its sensitivity and sigma")
+    if (release.delta > 0) != (release.mechanism in DP_SELECTION_MECHANISMS):
+        raise ValueError(f"privacy.accounting release {release.name!r} delta does not fit its mechanism")
+    return family
+
+
+def _check_releases(
+    accounting: DpAccounting, families: dict[str, FamilyBudget], units: dict[str, DpUnit], log_term: float
+) -> None:
+    """Checks each release against the mechanism table, the family budgets, and the realized diagnostic."""
+    tolerance = 1e-9
+    spent: dict[str, float] = {}
     names = [release.name for release in accounting.releases]
     if len(set(names)) != len(names):
         raise ValueError("privacy.accounting repeats a release")
-    _check_family_weights(accounting.family_weights, "privacy.accounting.family_weights")
+    for release in accounting.releases:
+        family = _check_release(release, families, units)
+        spent[family] = spent.get(family, 0.0) + release.rho
+    for family, rho in spent.items():
+        if rho > families[family].rho * (1 + tolerance):
+            raise ValueError(f"privacy.accounting releases exceed the {family!r} family budget")
+    selection = sum(release.delta for release in accounting.releases)
+    if selection > accounting.delta_selection * (1 + tolerance) + 1e-300:
+        raise ValueError("privacy.accounting selection deltas exceed delta_selection")
+    realized = accounting.realized
+    rho_spent = sum(spent.values())
+    if not _close(realized.rho, rho_spent) or rho_spent > accounting.rho * (1 + tolerance):
+        raise ValueError("privacy.accounting.realized.rho must be the releases' sum, at most rho")
+    if not _close(realized.epsilon, rho_spent + 2 * math.sqrt(rho_spent * log_term)):
+        raise ValueError("privacy.accounting.realized.epsilon must match realized.rho at delta_conversion")
+    if not _close(realized.delta, accounting.delta_conversion + selection):
+        raise ValueError("privacy.accounting.realized.delta must be delta_conversion plus the selection deltas")
 
 
 class EngineInfo(_SpecModel):
@@ -1614,15 +1761,14 @@ class Profile(_SpecModel):
         if accounting is None:
             raise ValueError("a profile with privacy.mode='dp' must record privacy.accounting")
         columns = {table.name: {column.name for column in table.columns} for table in self.tables}
-        units = {unit.table: unit for unit in accounting.units}
-        if len(units) != len(accounting.units) or set(units) != set(columns):
+        if {unit.table for unit in accounting.units} != set(columns):
             raise ValueError("privacy.accounting.units must name every table exactly once")
         for unit in accounting.units:
             if unit.column is not None and unit.column not in columns[unit.table]:
                 raise ValueError(f"privacy.accounting unit column {unit.column!r} is not a column of {unit.table!r}")
-        declared = {item.table: item.column for item in self.privacy.unit_columns or []}
-        if {table: unit.column for table, unit in units.items() if unit.column is not None} != declared:
-            raise ValueError("privacy.unit_columns does not match privacy.accounting.units")
+        unknown = sorted({item.table for item in self.privacy.unit_columns or []} - set(columns))
+        if unknown:
+            raise ValueError(f"privacy.unit_columns names unknown tables {unknown}")
 
 
 def _pair_cell_marginal_leftovers(

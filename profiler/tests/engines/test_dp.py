@@ -108,15 +108,17 @@ def test_dp_profile_records_accounting_and_validates_strictly(spark: SparkSessio
     accounting = privacy.accounting
     assert loaded.spec_version == SPEC_VERSION
     assert privacy.mode == "dp" and accounting is not None
-    assert accounting.rho_spent <= accounting.rho * (1 + 1e-9)
-    assert accounting.epsilon_spent <= 4.0 * (1 + 1e-9) and accounting.delta_spent <= 1e-6
+    assert (accounting.epsilon, accounting.delta) == (4.0, 1e-6)
+    assert accounting.realized.rho <= accounting.rho * (1 + 1e-9)
+    assert accounting.realized.epsilon <= 4.0 * (1 + 1e-9) and accounting.realized.delta <= 1e-6
     assert [unit.table for unit in accounting.units] == ["customers", "orders"]
     assert all(unit.column is None and unit.max_rows == 1 for unit in accounting.units)
     assert accounting.omitted == list(OMITTED)
     names = {release.name for release in accounting.releases}
     assert {"customers:rows", "orders.amount:shape", "customers.segment:top_values"} <= names
     families = {release.family for release in accounting.releases}
-    assert families <= {item.family for item in accounting.family_weights}
+    assert families <= {item.family for item in accounting.families}
+    assert sum(item.rho for item in accounting.families) == pytest.approx(accounting.rho)
     for release in accounting.releases:
         assert release.sigma == pytest.approx(max(2.0, release.sensitivity / math.sqrt(2 * release.rho)), rel=1e-9)
     # Exact extremes and exact counts are not published: every count carries noise.
@@ -252,6 +254,61 @@ def test_contribution_bounding_across_fk_tables(spark: SparkSession) -> None:
     for table in ("customers", "orders"):
         column = _column(loaded, table, "customer_id")
         assert "numeric" not in column or not {"min", "max", "quantiles", "histogram"} & set(column["numeric"])
+
+
+def test_classification_and_plan_do_not_depend_on_data(spark: SparkSession) -> None:
+    """Two datasets with the same schema, differing in one row, get the same classification, plan, and budget split.
+
+    The extra row puts one email into a column that is otherwise null; sample-based detection would classify that
+    column as a direct identifier. dp mode classifies by name and policy only.
+    """
+    from dbldatagen_profiler.engines.spark.dp import _Plan, _table_state, _units  # noqa: PLC0415
+
+    schema = "id long, contact string, customer_email string, notes string, amount double"
+    rows = [(index, None, f"c{index}@example.com", "text", float(index)) for index in range(300)]
+    first = spark.createDataFrame(rows, schema)
+    second = spark.createDataFrame([*rows, (300, "someone@example.org", "c300@example.com", "text", 1.0)], schema)
+    privacy = _dp(4.0)
+
+    def plan(frame: DataFrame) -> tuple[Any, ...]:
+        units = _units({"t": frame}, privacy)
+        state = [_table_state("t", frame, units["t"], True, None)]
+        planned = _Plan(state, privacy, True, False)
+        semantics = {name: column.semantic for name, column in state[0].columns.items()}
+        flags = {name: (column.numeric_allowed, column.literals_allowed) for name, column in state[0].columns.items()}
+        return semantics, flags, planned.counts, sorted(planned.families), planned.selections
+
+    assert plan(first) == plan(second)
+    assert plan(first)[0]["contact"] is None
+    profiles = [profile_tables({"t": frame}, privacy=privacy, dp_key=_KEY) for frame in (first, second)]
+    semantics = [[(column.name, column.semantic) for column in profile.tables[0].columns] for profile in profiles]
+    assert semantics[0] == semantics[1]
+    accountings = [profile.privacy.accounting for profile in profiles]
+    assert accountings[0] is not None and accountings[1] is not None
+    assert accountings[0].families == accountings[1].families
+    assert accountings[0].delta_selection == accountings[1].delta_selection
+
+    def counts(accounting: object) -> list[tuple[str, float, float]]:
+        releases = accounting.releases  # type: ignore[attr-defined]
+        return [(item.name, item.rho, item.sensitivity) for item in releases if item.family == "counts"]
+
+    assert counts(accountings[0]) == counts(accountings[1])
+
+
+def test_unit_identifier_patterns_are_literal_free_without_domains(spark: SparkSession) -> None:
+    """An email-shaped unit identifier with no PII name hint still publishes no literal domain or characters."""
+    rows = [(f"user{index % 400}@example.com", index % 7) for index in range(2000)]
+    frame = spark.createDataFrame(rows, "user_ref string, score long")
+    privacy = _dp(1e4, unit_columns=[UnitColumn(table="t", column="user_ref")], max_rows_per_unit=5)
+    profile = load_profile(dump_profile(profile_tables({"t": frame}, privacy=privacy, dp_key=_KEY)), strict=True)
+    column = _column(profile, "t", "user_ref")
+    assert "semantic" not in column
+    string = column["string"]
+    assert "top_values" not in string
+    regexes = [pattern["regex"] for pattern in string.get("patterns", [])]
+    assert regexes, "the unit identifier should still publish class-only patterns"
+    assert all(_is_generalized_pattern(regex) and "example" not in regex for regex in regexes)
+    assert "example" not in dump_profile(profile)
 
 
 def test_unit_configuration_is_validated(spark: SparkSession) -> None:

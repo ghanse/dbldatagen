@@ -23,19 +23,24 @@ Formulas, all from the literature:
   probability at most `delta`. The release is then delta-approximate rho-zCDP (Bun and Steinke 2016, Section 8),
   and approximate zCDP composes by adding both `rho` and `delta`.
 
-The run's `delta` is split in two: `SELECTION_DELTA_SHARE` of it is shared equally by the partition-selection
-releases, and the rest is the conversion `delta` used to compute `rho`. The reported guarantee is
-`(epsilon_from_rho(rho_spent, delta_conversion), delta_conversion + selection delta spent)`, which never exceeds
-the requested `(epsilon, delta)`.
+The run's `delta` is split in two: `SELECTION_DELTA_SHARE` of it is shared equally by an upper bound on the
+partition-selection releases (planned from the schema and the policy), and the rest is the conversion `delta` used
+to compute `rho`.
+
+The guarantee is the requested `(epsilon, delta)`, in the worst case: every family's budget is fixed before it
+runs, and no statistic can spend more than its share, whatever earlier noisy outputs decide. `rho_spent`,
+`epsilon_spent`, and `delta_spent` describe what one run happened to spend; they depend on noisy outcomes and are a
+diagnostic, not a guarantee.
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from math import ceil, isfinite, log, sqrt
+from fractions import Fraction
+from math import ceil, inf, isfinite, log, nextafter, sqrt
 
-from dbldatagen_profiler.model.profile import DP_FAMILIES
+from dbldatagen_profiler.model.profile import DP_DEFAULT_WEIGHTS, DP_FAMILIES, DP_MECHANISMS, DP_MIN_SIGMA
 
 
 FAMILIES = DP_FAMILIES
@@ -49,18 +54,11 @@ FAMILIES = DP_FAMILIES
 - `relationships`: foreign-key orphan counts and fan-out histograms.
 """
 
-DEFAULT_WEIGHTS: Mapping[str, float] = {
-    "counts": 0.2,
-    "distributions": 0.35,
-    "top_values": 0.2,
-    "patterns": 0.1,
-    "dependencies": 0.1,
-    "relationships": 0.05,
-}
+DEFAULT_WEIGHTS: Mapping[str, float] = DP_DEFAULT_WEIGHTS
 """Default share of `rho` per family, renormalised over the families a run actually has."""
 
 SELECTION_DELTA_SHARE = 0.5
-MIN_SIGMA = 2.0
+MIN_SIGMA = DP_MIN_SIGMA
 _TOLERANCE = 1e-9
 
 
@@ -84,6 +82,17 @@ def gaussian_sigma(rho: float, sensitivity: float) -> float:
     if rho <= 0 or sensitivity <= 0:
         raise ValueError("gaussian_sigma requires rho > 0 and sensitivity > 0")
     return max(MIN_SIGMA, sensitivity / sqrt(2 * rho))
+
+
+def _cost(sensitivity: float, sigma: float) -> float:
+    """Returns `sensitivity ** 2 / (2 * sigma ** 2)` computed exactly and rounded up to the next float.
+
+    The noise sampler uses exactly `Fraction.from_float(sigma) ** 2` as its variance, and the sensitivity is rounded
+    up by one unit in the last place first, so float rounding never undercounts the cost.
+    """
+    exact = Fraction.from_float(nextafter(sensitivity, inf)) ** 2 / (2 * Fraction.from_float(sigma) ** 2)
+    value = float(exact)
+    return value if Fraction.from_float(value) >= exact else nextafter(value, inf)
 
 
 def selection_threshold(sigma: float, delta: float, max_keys: int, max_count: float, min_count: int = 1) -> float:
@@ -111,15 +120,21 @@ class Release:
     """One released statistic and the budget it used.
 
     Attributes:
-        name: Statistic name, such as `orders.amount:histogram`.
+        name: Statistic name, such as `orders.amount:shape`.
+        table: Table the statistic describes (the child table for relationships).
+        mechanism: Mechanism name from `dbldatagen_profiler.model.profile.DP_MECHANISMS`.
+        parent_table: Parent table of a relationship statistic, else None.
         family: Statistic family, one of `FAMILIES`.
-        rho: zCDP cost, `sensitivity ** 2 / (2 * sigma ** 2)`.
+        rho: zCDP cost, `sensitivity ** 2 / (2 * sigma ** 2)` in exact arithmetic, rounded up.
         sensitivity: L2 sensitivity of the released counts for one privacy unit.
         sigma: Standard deviation of the noise added to each count.
         delta: Partition-selection failure probability (0 for releases over a fixed domain).
     """
 
     name: str
+    table: str
+    mechanism: str
+    parent_table: str | None
     family: str
     rho: float
     sensitivity: float
@@ -222,14 +237,20 @@ class Accountant:
             raise ValueError(f"statistic {name!r} has no budget share or was already released")
         return gaussian_sigma(self._shares[name][1], sensitivity)
 
-    def gaussian(self, name: str, sensitivity: float) -> float:
+    def gaussian(
+        self, name: str, sensitivity: float, *, table: str, mechanism: str, parent_table: str | None = None
+    ) -> float:
         """Releases a statistic over a fixed domain and returns its noise scale."""
-        family, share = self._take(name)
+        family, share = self._take(name, mechanism)
         sigma = gaussian_sigma(share, sensitivity)
-        self._record(Release(name, family, sensitivity**2 / (2 * sigma**2), sensitivity, sigma))
+        self._record(
+            Release(name, table, mechanism, parent_table, family, _cost(sensitivity, sigma), sensitivity, sigma)
+        )
         return sigma
 
-    def select(self, name: str, sensitivity: float, *, max_keys: int, max_count: float) -> Selection:
+    def select(
+        self, name: str, sensitivity: float, *, table: str, mechanism: str, max_keys: int, max_count: float
+    ) -> Selection:
         """Releases a partition-selection statistic and returns its noise scale and thresholds.
 
         Keys with fewer than `ceil(sigma)` true rows are dropped before noise (see `selection_threshold`).
@@ -239,34 +260,35 @@ class Accountant:
         """
         if self._selections_left < 1:
             raise ValueError("no partition-selection release is left in this run's plan")
-        family, share = self._take(name)
+        family, share = self._take(name, mechanism)
         self._selections_left -= 1
         sigma = gaussian_sigma(share, sensitivity)
         min_count = ceil(sigma)
         threshold = selection_threshold(sigma, self._selection_delta, max_keys, max_count, min_count)
-        self._record(
-            Release(name, family, sensitivity**2 / (2 * sigma**2), sensitivity, sigma, delta=self._selection_delta)
-        )
+        cost = _cost(sensitivity, sigma)
+        self._record(Release(name, table, mechanism, None, family, cost, sensitivity, sigma, self._selection_delta))
         return Selection(sigma=sigma, threshold=threshold, min_count=min_count)
 
     @property
     def rho_spent(self) -> float:
-        """zCDP budget spent by the releases so far."""
+        """Diagnostic: zCDP budget the releases so far happened to spend (not a guarantee)."""
         return sum(release.rho for release in self.releases)
 
     @property
     def delta_spent(self) -> float:
-        """Total delta of the reported guarantee: the conversion delta plus the selection delta spent."""
+        """Diagnostic: the conversion delta plus the selection delta spent so far (not a guarantee)."""
         return self.delta_conversion + sum(release.delta for release in self.releases)
 
     @property
     def epsilon_spent(self) -> float:
-        """Epsilon of the reported guarantee at `delta_conversion`."""
+        """Diagnostic: epsilon of `rho_spent` at `delta_conversion` (the guarantee is `epsilon`)."""
         return epsilon_from_rho(self.rho_spent, self.delta_conversion)
 
-    def _take(self, name: str) -> tuple[str, float]:
+    def _take(self, name: str, mechanism: str) -> tuple[str, float]:
         if name not in self._shares:
             raise ValueError(f"statistic {name!r} has no budget share or was already released")
+        if DP_MECHANISMS[mechanism][0] != self._shares[name][0]:
+            raise ValueError(f"mechanism {mechanism!r} does not belong to the family of {name!r}")
         return self._shares.pop(name)
 
     def _record(self, release: Release) -> None:

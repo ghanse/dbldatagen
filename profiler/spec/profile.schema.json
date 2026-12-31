@@ -613,16 +613,22 @@
       "type": "object"
     },
     "DpAccounting": {
-      "description": "zCDP accounting of a dp-mode profile run, written by the producer.\n\nThe published guarantee is `(epsilon_spent, delta_spent)`-differential privacy for one privacy unit, with\n`epsilon_spent <= privacy.epsilon` and `delta_spent <= privacy.delta`. See `dbldatagen_profiler.dp.accounting`.\n\nAttributes:\n    rho: zCDP budget derived from `privacy.epsilon` and `delta_conversion`.\n    rho_spent: Sum of the releases' `rho`; at most `rho`.\n    delta_conversion: Delta used to convert `rho` to epsilon.\n    delta_selection: Delta reserved for partition selection; `delta_conversion + delta_selection = privacy.delta`.\n    epsilon_spent: Epsilon of `rho_spent` at `delta_conversion`.\n    delta_spent: `delta_conversion` plus the releases' `delta`.\n    family_weights: Budget weight per statistic family that the run used.\n    units: Privacy unit per table.\n    releases: Every released statistic and its budget.\n    omitted: Statistic kinds that dp mode does not release yet.",
+      "description": "zCDP accounting of a dp-mode profile run, written by the producer.\n\nThe guarantee is `(epsilon, delta)`-differential privacy for one privacy unit, equal to the requested\n`privacy.epsilon` and `privacy.delta`. It holds in the worst case over every adaptive choice the run makes: each\nfamily's `rho` is fixed before the family runs, a statistic spends at most its share, and the selection delta is\nsplit over an upper bound on the selection releases. See `dbldatagen_profiler.dp.accounting`.\n\nStrict validation checks that this record is internally consistent and matches the policy and the mechanism\ntable (`DP_MECHANISMS`); it cannot check that the producer actually added the recorded noise.\n\nAttributes:\n    epsilon: Guaranteed epsilon; equals `privacy.epsilon`.\n    delta: Guaranteed delta; equals `privacy.delta`.\n    rho: zCDP budget derived from `epsilon` and `delta_conversion`.\n    delta_conversion: Delta used to convert `rho` to epsilon.\n    delta_selection: Delta reserved for partition selection; `delta_conversion + delta_selection = delta`.\n    families: Budget of each statistic family the run may release.\n    units: Privacy unit of every table.\n    releases: Every released statistic and its budget.\n    omitted: Statistic kinds that dp mode does not release.\n    realized: Diagnostic spend of this run; not a guarantee.",
       "properties": {
+        "epsilon": {
+          "exclusiveMinimum": 0.0,
+          "title": "Epsilon",
+          "type": "number"
+        },
+        "delta": {
+          "exclusiveMaximum": 1.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Delta",
+          "type": "number"
+        },
         "rho": {
           "exclusiveMinimum": 0.0,
           "title": "Rho",
-          "type": "number"
-        },
-        "rho_spent": {
-          "minimum": 0.0,
-          "title": "Rho Spent",
           "type": "number"
         },
         "delta_conversion": {
@@ -637,22 +643,11 @@
           "title": "Delta Selection",
           "type": "number"
         },
-        "epsilon_spent": {
-          "minimum": 0.0,
-          "title": "Epsilon Spent",
-          "type": "number"
-        },
-        "delta_spent": {
-          "exclusiveMaximum": 1.0,
-          "exclusiveMinimum": 0.0,
-          "title": "Delta Spent",
-          "type": "number"
-        },
-        "family_weights": {
+        "families": {
           "items": {
-            "$ref": "#/$defs/FamilyWeight"
+            "$ref": "#/$defs/FamilyBudget"
           },
-          "title": "Family Weights",
+          "title": "Families",
           "type": "array"
         },
         "units": {
@@ -675,29 +670,82 @@
           },
           "title": "Omitted",
           "type": "array"
+        },
+        "realized": {
+          "$ref": "#/$defs/DpRealized"
         }
       },
       "required": [
+        "epsilon",
+        "delta",
         "rho",
-        "rho_spent",
         "delta_conversion",
         "delta_selection",
-        "epsilon_spent",
-        "delta_spent",
-        "family_weights",
+        "families",
         "units",
-        "releases"
+        "releases",
+        "realized"
       ],
       "title": "DpAccounting",
       "type": "object"
     },
+    "DpRealized": {
+      "description": "Diagnostic only: what this run happened to spend. Not a privacy guarantee.\n\nWhich statistics a run releases can depend on earlier noisy outputs (a histogram stage is skipped when nothing\nsurvives the noise), so the realized spend is itself a random outcome. The guarantee is the worst case,\n`DpAccounting.epsilon` and `DpAccounting.delta`.\n\nAttributes:\n    rho: Sum of the releases' `rho`.\n    epsilon: Epsilon of `rho` at the accounting's `delta_conversion`.\n    delta: `delta_conversion` plus the releases' `delta`.",
+      "properties": {
+        "rho": {
+          "minimum": 0.0,
+          "title": "Rho",
+          "type": "number"
+        },
+        "epsilon": {
+          "minimum": 0.0,
+          "title": "Epsilon",
+          "type": "number"
+        },
+        "delta": {
+          "exclusiveMaximum": 1.0,
+          "exclusiveMinimum": 0.0,
+          "title": "Delta",
+          "type": "number"
+        }
+      },
+      "required": [
+        "rho",
+        "epsilon",
+        "delta"
+      ],
+      "title": "DpRealized",
+      "type": "object"
+    },
     "DpRelease": {
-      "description": "Budget one released statistic used, from the profile run's zCDP accountant.\n\nAttributes:\n    name: Statistic name, such as `orders.amount:histogram`.\n    family: Statistic family; see `dbldatagen_profiler.dp.FAMILIES`.\n    rho: zCDP cost, `sensitivity ** 2 / (2 * sigma ** 2)`.\n    sensitivity: L2 sensitivity of the released counts for one privacy unit.\n    sigma: Standard deviation of the discrete Gaussian noise added to each count.\n    delta: Partition-selection failure probability; 0 for statistics over a fixed domain.",
+      "description": "Budget one released statistic used, from the profile run's zCDP accountant.\n\nAttributes:\n    name: Statistic name, such as `orders.amount:shape`.\n    table: Table the statistic describes (the child table for relationship mechanisms).\n    mechanism: Mechanism name, a key of `DP_MECHANISMS`; it fixes the family and the sensitivity.\n    parent_table: Parent table of a relationship mechanism, else None.\n    family: Statistic family of the mechanism.\n    rho: zCDP cost, at least `sensitivity ** 2 / (2 * sigma ** 2)`.\n    sensitivity: L2 sensitivity of the released counts for one privacy unit, from `dp_sensitivity`.\n    sigma: Standard deviation of the discrete Gaussian noise added to each count.\n    delta: Partition-selection failure probability; 0 for statistics over a fixed domain.",
       "properties": {
         "name": {
           "minLength": 1,
           "title": "Name",
           "type": "string"
+        },
+        "table": {
+          "minLength": 1,
+          "title": "Table",
+          "type": "string"
+        },
+        "mechanism": {
+          "minLength": 1,
+          "title": "Mechanism",
+          "type": "string"
+        },
+        "parent_table": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Table"
         },
         "family": {
           "minLength": 1,
@@ -729,6 +777,8 @@
       },
       "required": [
         "name",
+        "table",
+        "mechanism",
         "family",
         "rho",
         "sensitivity",
@@ -898,6 +948,33 @@
         "expression"
       ],
       "title": "ExpressionConstraint",
+      "type": "object"
+    },
+    "FamilyBudget": {
+      "description": "zCDP budget of one statistic family, fixed before any of its statistics is released.\n\nAttributes:\n    family: Statistic family.\n    weight: Budget weight from the policy (or `DP_DEFAULT_WEIGHTS`).\n    rho: The family's share of `rho`: its weight over the sum of the listed families' weights.",
+      "properties": {
+        "family": {
+          "minLength": 1,
+          "title": "Family",
+          "type": "string"
+        },
+        "weight": {
+          "exclusiveMinimum": 0.0,
+          "title": "Weight",
+          "type": "number"
+        },
+        "rho": {
+          "exclusiveMinimum": 0.0,
+          "title": "Rho",
+          "type": "number"
+        }
+      },
+      "required": [
+        "family",
+        "weight",
+        "rho"
+      ],
+      "title": "FamilyBudget",
       "type": "object"
     },
     "FamilyWeight": {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 import statistics
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -17,15 +18,37 @@ from dbldatagen_profiler.dp import (
     MIN_SIGMA,
     Accountant,
     NoiseSource,
+    Selection,
     epsilon_from_rho,
     gaussian_sigma,
     rho_from_epsilon,
     selection_threshold,
 )
+from dbldatagen_profiler.dp.noise import _sigma2
 from dbldatagen_profiler.model import FamilyWeight, PrivacyPolicy, UnitColumn, load_profile
 
 
 _KEY = b"dp-unit-test-key".ljust(32, b"#")
+# One fixed-domain mechanism per family, for driving the accountant directly.
+_MECHANISM = {
+    "counts": "rows",
+    "distributions": "shape",
+    "top_values": "top_values",
+    "patterns": "patterns",
+    "dependencies": "cramers_v",
+    "relationships": "orphans",
+}
+
+
+def _gaussian(accountant: Accountant, name: str, sensitivity: float) -> float:
+    family = accountant._shares[name][0] if name in accountant._shares else "counts"
+    parent = "p" if family == "relationships" else None
+    return accountant.gaussian(name, sensitivity, table="t", mechanism=_MECHANISM[family], parent_table=parent)
+
+
+def _select(accountant: Accountant, name: str, sensitivity: float, keys: int, count: float) -> Selection:
+    family = accountant._shares[name][0]
+    return accountant.select(name, sensitivity, table="t", mechanism=_MECHANISM[family], max_keys=keys, max_count=count)
 
 
 def test_rho_and_epsilon_follow_bun_steinke() -> None:
@@ -67,13 +90,13 @@ def test_accountant_never_exceeds_rho(seed: int) -> None:
         for name, _ in items:
             if rng.random() < 0.2:
                 continue  # an unreleased share stays unspent
-            if left and rng.random() < 0.5:
-                accountant.select(name, rng.uniform(0.5, 4), max_keys=rng.randint(1, 4), max_count=rng.randint(1, 4))
+            if left and family in {"top_values", "patterns"} and rng.random() < 0.5:
+                _select(accountant, name, rng.uniform(0.5, 4), rng.randint(1, 4), rng.randint(1, 4))
                 left -= 1
             else:
-                accountant.gaussian(name, rng.uniform(0.5, 2000))
+                _gaussian(accountant, name, rng.uniform(0.5, 2000))
             with pytest.raises(ValueError, match="already released"):
-                accountant.gaussian(name, 1.0)
+                accountant.gaussian(name, 1.0, table="t", mechanism=_MECHANISM[family])
     assert accountant.rho_spent <= accountant.rho * (1 + 1e-9)
     assert accountant.epsilon_spent <= accountant.epsilon * (1 + 1e-9)
     assert accountant.delta_spent <= accountant.delta * (1 + 1e-9)
@@ -85,7 +108,7 @@ def test_full_release_spends_the_whole_budget() -> None:
     for family in FAMILIES:
         accountant.split(family, [(f"{family}:a", 1.0), (f"{family}:b", 3.0)])
         for name in (f"{family}:a", f"{family}:b"):
-            accountant.gaussian(name, 1.0)
+            _gaussian(accountant, name, 1.0)
     assert accountant.rho_spent == pytest.approx(accountant.rho)
     assert accountant.epsilon_spent == pytest.approx(1.0)
     assert accountant.delta_spent == pytest.approx(1e-6)
@@ -101,9 +124,11 @@ def test_accountant_rejects_misuse() -> None:
     accountant.split("counts", [("a", 1.0), ("b", 1.0)])
     with pytest.raises(ValueError, match="already split"):
         accountant.split("counts", [("c", 1.0)])
-    accountant.select("a", 1.0, max_keys=1, max_count=1)
+    accountant.select("a", 1.0, table="t", mechanism="rows", max_keys=1, max_count=1)
     with pytest.raises(ValueError, match="no partition-selection release is left"):
-        accountant.select("b", 1.0, max_keys=1, max_count=1)
+        accountant.select("b", 1.0, table="t", mechanism="rows", max_keys=1, max_count=1)
+    with pytest.raises(ValueError, match="does not belong to the family"):
+        accountant.gaussian("b", 1.0, table="t", mechanism="shape")
     with pytest.raises(ValueError, match="unknown statistic families"):
         Accountant(1.0, 1e-6, families={"nope"}, selections=0)
     with pytest.raises(ValueError, match="positive budget weight"):
@@ -115,8 +140,12 @@ def test_noise_scale_matches_sensitivity_and_budget(sensitivity: float) -> None:
     """Over many runs with a test key, the empirical noise matches `sensitivity / sqrt(2 * rho)`."""
     accountant = Accountant(2.0, 1e-6, families={"counts"}, selections=0)
     accountant.split("counts", [("x", 1.0)])
-    sigma = accountant.gaussian("x", sensitivity)
+    sigma = _gaussian(accountant, "x", sensitivity)
     assert sigma == pytest.approx(sensitivity / math.sqrt(2 * accountant.rho))
+    release = accountant.releases[0]
+    exact = Fraction.from_float(sensitivity) ** 2 / (2 * Fraction.from_float(sigma) ** 2)
+    assert Fraction.from_float(release.rho) >= exact and release.rho == pytest.approx(float(exact), rel=1e-12)
+    assert _sigma2(sigma) == Fraction.from_float(sigma) ** 2
     draws = NoiseSource(_KEY).gaussian("x", sigma, 20_000)
     assert abs(statistics.fmean(draws)) < 4 * sigma / math.sqrt(len(draws))
     assert statistics.pstdev(draws) == pytest.approx(sigma, rel=0.03)
@@ -152,7 +181,7 @@ def test_partition_selection_publishes_single_unit_keys_with_probability_at_most
     for trial in range(trials):
         accountant = Accountant(1.0, 2 * delta, families={"top_values"}, selections=1)
         accountant.split("top_values", [("t", 1.0)])
-        selection = accountant.select("t", max_rows, max_keys=max_rows, max_count=max_rows)
+        selection = _select(accountant, "t", max_rows, max_rows, max_rows)
         assert accountant.releases[0].delta == pytest.approx(delta)
         worst = selection.min_count - 1 + max_rows
         noise = NoiseSource(trial.to_bytes(4, "big").ljust(32, b"\0")).keyed("t", selection.sigma, keys)
@@ -179,31 +208,26 @@ def test_dp_policy_fields_are_validated() -> None:
 def _dp_profile(minimal_profile: dict[str, Any]) -> dict[str, Any]:
     accountant = Accountant(1.0, 1e-6, families={"counts"}, selections=0)
     accountant.split("counts", [("t:rows", 1.0)])
-    accountant.gaussian("t:rows", 1.0)
+    accountant.gaussian("t:rows", 1.0, table="t", mechanism="rows")
     minimal_profile["spec_version"] = "0.11.0"
     minimal_profile["privacy"] = {
         "mode": "dp",
         "epsilon": 1.0,
         "delta": 1e-6,
         "accounting": {
+            "epsilon": 1.0,
+            "delta": 1e-6,
             "rho": accountant.rho,
-            "rho_spent": accountant.rho_spent,
             "delta_conversion": accountant.delta_conversion,
             "delta_selection": accountant.delta_selection,
-            "epsilon_spent": accountant.epsilon_spent,
-            "delta_spent": accountant.delta_spent,
-            "family_weights": [{"family": "counts", "weight": 0.2}],
+            "families": [{"family": "counts", "weight": 0.2, "rho": accountant.family_rho["counts"]}],
             "units": [{"table": table["name"], "max_rows": 1} for table in minimal_profile["tables"]],
-            "releases": [
-                {
-                    "name": release.name,
-                    "family": release.family,
-                    "rho": release.rho,
-                    "sensitivity": release.sensitivity,
-                    "sigma": release.sigma,
-                }
-                for release in accountant.releases
-            ],
+            "releases": [dict(vars(release)) for release in accountant.releases],
+            "realized": {
+                "rho": accountant.rho_spent,
+                "epsilon": accountant.epsilon_spent,
+                "delta": accountant.delta_spent,
+            },
         },
     }
     return minimal_profile
@@ -213,12 +237,25 @@ def test_dp_profile_accounting_is_checked(minimal_profile: dict[str, Any]) -> No
     profile = _dp_profile(minimal_profile)
     load_profile(profile, strict=True)
     tampered = [
-        ("rho_spent", lambda acc: acc.update(rho_spent=acc["rho_spent"] * 2), "sum to rho_spent"),
-        ("epsilon", lambda acc: acc.update(epsilon_spent=5.0), "epsilon_spent"),
+        ("realized", lambda acc: acc["realized"].update(rho=acc["realized"]["rho"] * 2), "releases' sum"),
+        ("realized eps", lambda acc: acc["realized"].update(epsilon=5.0), r"realized\.epsilon"),
+        ("guarantee", lambda acc: acc.update(epsilon=2.0), "must equal privacy.epsilon"),
+        ("weight", lambda acc: acc["families"][0].update(weight=0.5), "weight does not match the policy"),
+        ("family rho", lambda acc: acc["families"][0].update(rho=1.0), "weighted share"),
+        ("sensitivity", lambda acc: acc["releases"][0].update(sensitivity=0.5), "sensitivity does not match"),
+        ("mechanism", lambda acc: acc["releases"][0].update(mechanism="shape"), "wrong or an unbudgeted family"),
+        ("max_rows", lambda acc: acc["units"][0].update(max_rows=3), "max_rows_per_unit"),
+        ("unit column", lambda acc: acc["units"][0].update(column="id"), "unit_columns"),
+        ("selection", lambda acc: acc["releases"][0].update(delta=1e-7), "delta does not fit"),
         ("rho", lambda acc: acc.update(rho=acc["rho"] * 3), r"does not match privacy\.epsilon"),
         ("delta", lambda acc: acc.update(delta_conversion=1e-7), "add up to privacy.delta"),
-        ("sigma", lambda acc: acc["releases"][0].update(sigma=1.0), "sensitivity and sigma"),
-        ("units", lambda acc: acc.update(units=[]), "every table"),
+        (
+            "sigma",
+            lambda acc: acc["releases"][0].update(sigma=acc["releases"][0]["sigma"] * 2),
+            "sensitivity and sigma",
+        ),
+        ("sigma floor", lambda acc: acc["releases"][0].update(sigma=1.0), "sigma is below"),
+        ("units", lambda acc: acc.update(units=[]), "names a table without a unit"),
     ]
     for _, change, message in tampered:
         broken = _dp_profile({**minimal_profile, "tables": [dict(table) for table in minimal_profile["tables"]]})
