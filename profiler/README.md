@@ -87,7 +87,8 @@ extra Spark job per table with an eligible column.
 `pii_precision` (rsi-0029) narrows two detection rules. An address name hint (`street`, `address`) is dropped only when
 the column name also contains a component word (`type`, `suffix`, `prefix`, `dir`, `direction`) and at least 95% of the
 sampled values are USPS-style street suffixes or directions (`St`, `Ave`, `Blvd`, `Ct.`, `N`, `West`, ...;
-case-insensitive, trailing period ignored), as in `ca_street_type`. A column whose values all share one length, contain
+case-insensitive, trailing period ignored), as in `ca_street_type`. Such a column still publishes only top values in that vocabulary and no
+patterns; every other value stays unpublished, however often it occurs. A column whose values all share one length, contain
 no whitespace, and embed PII spans (email, phone, SSN, card) in at least 20% of sampled values is classified as an
 `other` direct identifier instead of free text: it publishes no values and no literal characters, only patterns of
 character classes, as in `i_formulation`. Detection uses the deterministic 10,000-row sample, so a value outside the
