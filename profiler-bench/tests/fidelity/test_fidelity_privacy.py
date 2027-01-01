@@ -21,11 +21,13 @@ from dbldatagen_profiler.model import (
     ConditioningCell,
     DependenceMethod,
     Dependency,
+    DpRealized,
     EngineInfo,
     LogicalType,
     NumericStats,
     NumericValueFrequency,
     PairCell,
+    Pattern,
     PrivacyPolicy,
     Profile,
     Relationship,
@@ -67,6 +69,120 @@ def test_independent_synth_passes(spark: SparkSession, real: dict[str, DataFrame
     score = score_privacy(real, load("retail", "xs", 0, spark, sample_seed=3), profile, _retail_manifest())
     assert score.passed, [c for c in score.checks if not c.passed]
     assert PrivacyScore.model_validate_json(score.model_dump_json()) == score
+
+
+def test_dp_profile_skips_k_checks_but_keeps_accounting_and_synthetic_guard(spark: SparkSession) -> None:
+    profiled = load_part("numeric", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, detect_pii=False, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    synth = load("numeric", "xs", 0, spark, sample_seed=3)
+    score = score_privacy(
+        profiled,
+        synth,
+        dp,
+        materialize_part("numeric", "xs", "profiled", seed=0, sample_seed=0).manifest,
+    )
+    checks = {check.name: check for check in score.checks}
+    assert checks["profile.dp_accounting"].passed
+    assert not checks["profile.k_threshold"].measured
+    assert not checks["profile.k_threshold"].passed
+    assert checks["profile.k_threshold"].detail == {"not_applicable_dp": 1.0, "unmeasured": 1.0}
+    assert any(check.name.endswith("copy_rate_excess") for check in score.checks)
+    assert any(".attack." in check.name for check in score.checks)
+
+
+def test_structural_literal_leak_still_fails_a_dp_profile(spark: SparkSession) -> None:
+    profiled = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    manifest = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
+    row = profiled["contacts"].select("session_token").dropna().first()
+    assert row is not None
+    value = row[0]
+    contacts = next(table for table in dp.tables if table.name == "contacts")
+    columns = [
+        (
+            column.model_copy(update={"string": StringStats(top_values=[ValueFrequency(value=value, frequency=1.0)])})
+            if column.name == "session_token"
+            else column
+        )
+        for column in contacts.columns
+    ]
+    tables = [
+        table.model_copy(update={"columns": columns}) if table.name == "contacts" else table for table in dp.tables
+    ]
+    leaky = dp.model_copy(update={"tables": tables})
+    score = score_privacy(profiled, profiled, leaky, manifest)
+    check = next(item for item in score.checks if item.name == "profile.sensitive_value_leaks")
+    assert not check.passed
+
+
+def test_dp_alternation_of_real_identifiers_still_fails_structural_guard(spark: SparkSession) -> None:
+    profiled = load_part("strings", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    manifest = materialize_part("strings", "xs", "profiled", seed=0, sample_seed=0).manifest
+    values = [row[0] for row in profiled["contacts"].select("session_token").dropna().limit(2).collect()]
+    contacts = next(table for table in dp.tables if table.name == "contacts")
+    columns = [
+        (
+            column.model_copy(
+                update={"string": StringStats(patterns=[Pattern(regex="|".join(map(re.escape, values)), coverage=1.0)])}
+            )
+            if column.name == "session_token"
+            else column
+        )
+        for column in contacts.columns
+    ]
+    leaky = dp.model_copy(
+        update={
+            "tables": [
+                table.model_copy(update={"columns": columns}) if table.name == "contacts" else table
+                for table in dp.tables
+            ]
+        }
+    )
+    score = score_privacy(profiled, profiled, leaky, manifest)
+    check = next(item for item in score.checks if item.name == "profile.sensitive_value_leaks")
+    assert not check.passed
+    assert check.detail["sensitive_pattern_not_generalized"] >= 1.0
+
+
+def test_dp_accounting_with_no_releases_fails_coverage(spark: SparkSession) -> None:
+    profiled = load_part("numeric", "xs", "profiled", spark, seed=0, sample_seed=0)
+    dp = profile_tables(profiled, detect_pii=False, privacy=PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6))
+    accounting = dp.privacy.accounting
+    assert accounting is not None
+    empty = accounting.model_copy(
+        update={
+            "releases": [],
+            "realized": DpRealized(
+                rho=0.0,
+                epsilon=0.0,
+                delta=accounting.delta_conversion,
+            ),
+        }
+    )
+    forged = dp.model_copy(update={"privacy": dp.privacy.model_copy(update={"accounting": empty})})
+    check = privacy._dp_accounting_check(forged)
+    assert not check.passed
+    assert check.detail["missing_dp_releases"] > 0
+
+    mismatched = accounting.model_copy(update={"epsilon": 4.0})
+    forged = dp.model_copy(update={"privacy": dp.privacy.model_copy(update={"accounting": mismatched})})
+    check = privacy._dp_accounting_check(forged)
+    assert not check.passed
+    assert check.detail["invalid_dp_accounting"] == 1.0
+
+
+def test_non_dp_guard_result_is_unchanged_by_dp_dispatch(
+    spark: SparkSession, real: dict[str, DataFrame], profile: Profile
+) -> None:
+    synth = load("retail", "xs", 0, spark, sample_seed=3)
+    actual = [
+        check.model_dump(mode="json")
+        for check in score_privacy(real, synth, profile, _retail_manifest()).checks
+        if check.name.startswith("profile.")
+    ]
+    expected = json.loads((Path(__file__).parent / "fixtures/non_dp_profile_guard.json").read_text())
+    assert actual == expected
 
 
 def test_copied_rows_fail_the_guard(real: dict[str, DataFrame], profile: Profile) -> None:

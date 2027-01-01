@@ -122,7 +122,7 @@ from profiler_bench.fidelity.truth import (
 )
 
 
-def score_privacy(
+def score_privacy(  # noqa: PLR0915
     real: Mapping[str, DataFrame],
     synth: Mapping[str, DataFrame],
     profile: Profile,
@@ -216,12 +216,17 @@ def score_privacy(
         for path, category in sensitive_columns(table).items()
         if category == "direct_identifier"
     }
+    is_dp = profile.privacy.mode == "dp"
+    if is_dp:
+        checks.append(_dp_accounting_check(profile))
     risks = _pattern_risks(profile, config, sensitive, real=real, direct_identifiers=direct_identifiers)
     safe = _k_safe_top_values(profile, manifest, real)
-    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe)
-    violations = _k_violations(profile, real, risks, seed, config, sensitive)
+    leaks = _profile_leaks(profile, manifest, real, risks, seed, config, safe, k_checks=not is_dp)
+    violations = {} if is_dp else _k_violations(profile, real, risks, seed, config, sensitive)
     structural = _structural_paths(profile.model_dump(mode="json"), real)
-    profile_hits, found = _sensitive_values_in_profile(profile, manifest, real, risks, config, structural, safe)
+    profile_hits, found = _sensitive_values_in_profile(
+        profile, manifest, real, risks, config, structural, safe, k_checks=not is_dp
+    )
     excused = leaks.get(EXCUSED, 0.0) + profile_hits.get(EXCUSED, 0.0)
     text_hits = _sensitive_values_in_profile_text(profile, manifest, real, seed, config, structural, found, safe)
     if text_hits:
@@ -246,7 +251,18 @@ def score_privacy(
             leaks = {**leaks, reason: leaks.get(reason, 0.0) + hits}
             violations = {**violations, reason: violations.get(reason, 0.0) + hits}
     checks.append(_at_most("profile.sensitive_value_leaks", _hits(leaks), limits.max_profile_leaks, leaks))
-    checks.append(_at_most("profile.k_threshold", _hits(violations), limits.max_k_violations, violations))
+    checks.append(
+        GuardCheck(
+            name="profile.k_threshold",
+            value=0.0,
+            threshold=limits.max_k_violations,
+            passed=False,
+            measured=False,
+            detail={"not_applicable_dp": 1.0, "unmeasured": 1.0},
+        )
+        if is_dp
+        else _at_most("profile.k_threshold", _hits(violations), limits.max_k_violations, violations)
+    )
     status = _status(checks, real_dataset=min_independent_rows is not None)
     return PrivacyScore(
         dataset=manifest.dataset,
@@ -257,6 +273,72 @@ def score_privacy(
         status=status,
         skipped_calendar_tables=skipped_calendar_tables,
     )
+
+
+def _dp_accounting_check(profile: Profile) -> GuardCheck:
+    """Revalidate the published DP guarantee and mechanism accounting independently of k-anonymity checks."""
+    missing: set[str] = set()
+    try:
+        Profile.model_validate(profile.model_dump(mode="python"))
+        accounting = profile.privacy.accounting
+        valid = accounting is not None
+        if accounting is not None:
+            missing = _dp_required_releases(profile) - {release.name for release in accounting.releases}
+            valid = valid and not missing
+    except ValidationError:
+        valid = False
+    detail = {} if valid else {"invalid_dp_accounting": 1.0}
+    if missing:
+        detail = {
+            **detail,
+            "missing_dp_releases": float(len(missing)),
+            **{f"missing_dp_release:{name}": 1.0 for name in sorted(missing)},
+        }
+    return GuardCheck(
+        name="profile.dp_accounting",
+        value=0.0 if valid else 1.0,
+        threshold=0.0,
+        passed=valid,
+        detail=detail,
+    )
+
+
+def _dp_required_releases(profile: Profile) -> set[str]:  # noqa: PLR0912
+    """Return accountant release names needed to justify every published DP statistic."""
+    required: set[str] = set()
+    for table in profile.tables:
+        required.add(f"{table.name}:rows")
+        for path, column in _profile_paths(table.columns, ""):
+            reference = f"{table.name}.{path}"
+            if "." not in path and column.nullable and column.logical_type != LogicalType.NULL:
+                required.add(f"{reference}:nulls")
+            if column.distinct_count is not None:
+                required.add(f"{reference}:distinct")
+            if column.boolean is not None:
+                required.add(f"{reference}:true")
+            if column.repetition:
+                required.add(f"{reference}:repetition")
+            if column.numeric is not None or column.temporal is not None:
+                required.update(f"{reference}:{stage}" for stage in ("range", "support", "shape"))
+            length = column.string.length if column.string is not None else column.collection_length
+            if length is not None:
+                required.update(f"{reference}:length:{stage}" for stage in ("range", "support", "shape"))
+            if column.string is not None and column.string.top_values:
+                required.add(f"{reference}:top_values")
+            if column.string is not None and column.string.patterns:
+                required.add(f"{reference}:patterns")
+        for dependency in table.dependencies or []:
+            mechanism = "pearson" if dependency.method == DependenceMethod.PEARSON else "cramers_v"
+            required.add(f"{table.name}:{mechanism}({','.join(dependency.columns)})")
+        for pair in table.temporal_pairs or []:
+            required.add(f"{table.name}:temporal_pair({','.join(pair.columns)})")
+    for relationship in profile.relationships or []:
+        label = (
+            f"{relationship.child_table}.{relationship.child_columns[0]}->"
+            f"{relationship.parent_table}.{relationship.parent_columns[0]}"
+        )
+        required.update((f"{label}:orphans", f"{label}:fan_out"))
+    return required
 
 
 COPY_CHECKS = ("copy_rate_excess", "partial_copy_rate_excess", "dcr_ratio")
@@ -1569,9 +1651,14 @@ def _pattern_risks(
                     allowed = (
                         domain is not None
                         and (table.name, path) in direct_identifiers
-                        and real is not None
-                        and table.name in real
-                        and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                        and (
+                            profile.privacy.mode == "dp"
+                            or (
+                                real is not None
+                                and table.name in real
+                                and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                            )
+                        )
                     )
                     not_generalized = not allowed
                     if allowed:
@@ -1926,6 +2013,8 @@ def _sensitive_values_in_profile(
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
     safe: Mapping[str, str] | None = None,
+    *,
+    k_checks: bool = True,
 ) -> tuple[dict[str, float], frozenset[str]]:
     """Checks every sensitive value (all rows) against the profile candidate set and small-language branches.
 
@@ -1987,14 +2076,15 @@ def _sensitive_values_in_profile(
             excused = set().union(*hits.values()) - flagged
             if excused:
                 detail[EXCUSED] = detail.get(EXCUSED, 0.0) + len(excused)
-            pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
-            _language_size_hits(
-                pairs,
-                column=column,
-                limit=limit,
-                max_dfa_states=limits.max_dfa_states,
-                detail=detail,
-            )
+            if k_checks:
+                pairs = _branch_length_pairs(values, risks, limits.max_regex_length)
+                _language_size_hits(
+                    pairs,
+                    column=column,
+                    limit=limit,
+                    max_dfa_states=limits.max_dfa_states,
+                    detail=detail,
+                )
     return detail, frozenset(found)
 
 
@@ -2063,6 +2153,8 @@ def _profile_leaks(
     seed: int,
     config: MetricsConfig,
     safe: Mapping[str, str] | None = None,
+    *,
+    k_checks: bool = True,
 ) -> dict[str, float]:
     """Counts sensitive real values the profile gives away, per column.
 
@@ -2073,7 +2165,7 @@ def _profile_leaks(
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
-    limit = max(float(k), limits.min_regex_language)
+    limit = max(float(k), limits.min_regex_language) if k_checks else limits.min_regex_language
     cap = config.sampling.privacy_rows
     strings = sorted(_profile_strings(profile))
     outside = _profile_strings(profile, frozenset(safe or {}))
@@ -2119,7 +2211,7 @@ def _profile_leaks(
                         elif verdict == "small":
                             matched.add(value)
             present = {f for f in literals if any(f.lower() in v.lower() for v in sample)}
-            rare = _rare_literals(rows, present, k)
+            rare = _rare_literals(rows, present, k) if k_checks else set()
             contained = {v for v in sample if any(f.lower() in v.lower() for f in rare)}
             leaks[f"{table.name}.{path}"] = float(len(exact | matched | contained))
     if budget_hits:

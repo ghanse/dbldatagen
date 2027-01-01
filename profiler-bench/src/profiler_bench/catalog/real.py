@@ -197,6 +197,8 @@ class RealDataset:
         hashes: Pinned logical hash of each table of the full export (see `profiler_bench.catalog.hashing`).
         split_roots: Root entity tables of the benchmark split (see `split`); empty means every table that
             references no other table.
+        dp_unit_columns: Per-table columns sharing one privacy-unit domain.
+        max_rows_per_unit: Public contribution cap for those tables.
     """
 
     name: str
@@ -207,6 +209,8 @@ class RealDataset:
     foreign_keys: tuple[ForeignKey, ...] = ()
     hashes: Mapping[str, str] = field(default_factory=dict)
     split_roots: tuple[str, ...] = ()
+    dp_unit_columns: Mapping[str, str] = field(default_factory=dict)
+    max_rows_per_unit: int | None = None
 
     def manifest(self, tier: str = "full", tables: Mapping[str, pa.Table] | None = None) -> Manifest:
         """Returns the manifest of a tier; row counts and file counts come from `tables` when given."""
@@ -245,6 +249,8 @@ class RealDataset:
             description=f"{self.description} Licence: {self.license}.",
             tables=tuple(specs),
             foreign_keys=self.foreign_keys,
+            dp_unit_columns=dict(self.dp_unit_columns),
+            max_rows_per_unit=self.max_rows_per_unit,
         )
 
 

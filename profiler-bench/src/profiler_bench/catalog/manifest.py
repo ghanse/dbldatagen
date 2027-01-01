@@ -39,7 +39,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from dbldatagen_profiler.model import LogicalType, parse_temporal
 
 
-MANIFEST_VERSION = "0.3.0"
+MANIFEST_VERSION = "0.4.0"
 
 Fraction = Annotated[float, Field(ge=0.0, le=1.0)]
 Bound = int | float | str
@@ -591,6 +591,8 @@ class Manifest(_Model):
         description: What the dataset exercises.
         tables: Planted structure of every table.
         foreign_keys: Foreign keys between tables.
+        dp_unit_columns: Per-table columns that identify the same privacy unit in DP benchmark runs.
+        max_rows_per_unit: Public contribution cap applied to each table named by `dp_unit_columns`.
     """
 
     manifest_version: str = MANIFEST_VERSION
@@ -602,6 +604,8 @@ class Manifest(_Model):
     description: str
     tables: tuple[Table, ...]
     foreign_keys: tuple[ForeignKey, ...] = ()
+    dp_unit_columns: dict[str, str] = {}
+    max_rows_per_unit: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="before")
     @classmethod
@@ -620,6 +624,11 @@ class Manifest(_Model):
             parent = tables[fk.parent_table]
             if fk.parent_columns not in (parent.primary_key, *parent.unique_keys):
                 raise ValueError(f"foreign key target {fk.parent_table}{list(fk.parent_columns)} is not a key")
+        if bool(self.dp_unit_columns) != (self.max_rows_per_unit is not None):
+            raise ValueError("dp_unit_columns and max_rows_per_unit must be declared together")
+        for table, column in self.dp_unit_columns.items():
+            if table not in tables or column not in {item.name for item in tables[table].columns}:
+                raise ValueError(f"DP unit references unknown {table}.{column}")
         return self
 
     @property

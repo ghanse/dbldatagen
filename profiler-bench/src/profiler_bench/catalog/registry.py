@@ -50,12 +50,16 @@ class Dataset:
             or constants, so the manifest depends only on the structure seed and the tier.
         sizes: Expected row count of each table for a base row count, without generating data.
             Counts are exact for deterministic tables and expectations for random ones.
+        dp_unit_columns: Per-table columns sharing one privacy-unit domain.
+        max_rows_per_unit: Public contribution cap for those tables.
     """
 
     name: str
     description: str
     build: Callable[[int, Rng, Rng], Build]
     sizes: Callable[[int], dict[str, float]] | None = None
+    dp_unit_columns: dict[str, str] | None = None
+    max_rows_per_unit: int | None = None
 
     def fingerprint(self, tier: str = DEFAULT_TIER) -> str:
         """Returns a hash of the generator source, the shared catalog code, and the library versions.
@@ -123,6 +127,8 @@ def generate(
         description=dataset.description,
         tables=truth,
         foreign_keys=tuple(build.foreign_keys),
+        dp_unit_columns=dict(dataset.dp_unit_columns or {}),
+        max_rows_per_unit=dataset.max_rows_per_unit,
     )
     return build.tables, result
 

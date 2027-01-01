@@ -139,10 +139,10 @@ def _installed_version(package: str) -> str:
         return str(pyspark.__version__)
 
 
-def test_xs_s_m_fingerprints_match_base_commit() -> None:
-    """Adding tier `r` must not invalidate existing xs/s/m catalog and baseline caches."""
+def test_xs_s_m_fingerprints_match_dp_unit_manifest() -> None:
+    """The DP-unit manifest schema intentionally invalidates catalog and baseline caches once."""
     base = registry._registry_fingerprint_bytes()
-    assert hashlib.sha256(base).hexdigest() == "3fd15d99c754ef8198a015f4a2842408f12a6fb34d5eea943d6e3249bf56791c"
+    assert hashlib.sha256(base).hexdigest() == "a4361e308d50a1d8e55909f4a220394ebb17e6de269cc0cc2849ce6975fd4000"
 
     def expected(dataset: registry.Dataset) -> str:
         digest = hashlib.sha256()

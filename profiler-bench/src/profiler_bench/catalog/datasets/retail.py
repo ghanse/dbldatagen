@@ -345,4 +345,6 @@ DATASET = Dataset(
     description="Relational retail model with PK/FKs, Zipf fan-out, date ordering, a status enum, and line totals.",
     build=build,
     sizes=sizes,
+    dp_unit_columns={"customers": "customer_id", "orders": "customer_id"},
+    max_rows_per_unit=100,
 )

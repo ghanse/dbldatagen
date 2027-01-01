@@ -75,6 +75,34 @@ def test_manifest_rejects_foreign_key_to_non_key() -> None:
         )
 
 
+def test_manifest_validates_dp_units_and_contribution_bound() -> None:
+    table = Table(name="people", columns=(Column(name="person_id"),))
+    manifest = Manifest(
+        dataset="people",
+        tier="xs",
+        structure_seed=0,
+        description="",
+        tables=(table,),
+        dp_unit_columns={"people": "person_id"},
+        max_rows_per_unit=10,
+    )
+    assert manifest.dp_unit_columns == {"people": "person_id"}
+    with pytest.raises(ValidationError, match="declared together"):
+        manifest.model_copy(update={"max_rows_per_unit": None}).model_validate(
+            manifest.model_copy(update={"max_rows_per_unit": None}).model_dump()
+        )
+    with pytest.raises(ValidationError, match=r"unknown people\.missing"):
+        Manifest(
+            dataset="people",
+            tier="xs",
+            structure_seed=0,
+            description="",
+            tables=(table,),
+            dp_unit_columns={"people": "missing"},
+            max_rows_per_unit=10,
+        )
+
+
 def test_manifest_rejects_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         Column.model_validate({"name": "c", "nul_rate": 0.1})

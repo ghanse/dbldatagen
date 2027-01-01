@@ -88,6 +88,24 @@ def test_real_manifests_validate() -> None:
     assert REAL_DATASETS["tpcds_sf1"].manifest().table("date_dim").privacy_role == "calendar"
 
 
+def test_person_level_dp_units_are_declared_from_schema_relationships() -> None:
+    assert REAL_DATASETS["tpcds_sf1"].manifest().dp_unit_columns == {
+        "customer": "c_customer_sk",
+        "store_sales": "ss_customer_sk",
+        "web_sales": "ws_bill_customer_sk",
+    }
+    assert REAL_DATASETS["wanderbricks"].manifest().dp_unit_columns["users"] == "user_id"
+    assert REAL_DATASETS["simulated_retail"].manifest().dp_unit_columns == {
+        "customers": "customer_id",
+        "sales": "customer_id",
+        "sales_orders": "customer_id",
+    }
+    assert all(
+        REAL_DATASETS[name].manifest().max_rows_per_unit == 100
+        for name in ("tpcds_sf1", "wanderbricks", "simulated_retail")
+    )
+
+
 ENTITY_IDS = {
     "tpcds_sf1": {
         "customer": ("c_customer_id", "c_current_cdemo_sk"),
