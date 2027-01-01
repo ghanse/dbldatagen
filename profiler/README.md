@@ -57,8 +57,6 @@ names fail loudly. Allowed groups:
 | Group | Scope |
 |---|---|
 | `text_composition` | K-supported numeric character shares and value/token lengths for free text |
-| `numeric_fidelity` | k-safe numeric atoms; exact quantiles for decimals wider than 15 digits |
-| `identifier_statistics` | Identifier repetition and same-row conditioning |
 | `pii_precision` | Street-suffix/direction columns are not addresses; fixed-width PII codes get literal-free patterns |
 
 Ordered temporal pairs (`temporal_pairs`, rsi-0026) became default on 2026-12-10 after the accepted
@@ -66,7 +64,7 @@ benchmark `group-temporal-structure-s-c0eeb13`. The `temporal_structure` flag wa
 `--feature temporal_structure` or `features={"temporal_structure"}` now raises an unknown-feature error.
 
 With a group off, profile output is byte-identical to a build without that group's code. Use
-`dbldatagen_profiler.features.enabled(features, "numeric_fidelity")` (and the other names) to gate proposal code.
+`dbldatagen_profiler.features.enabled(features, "text_composition")` (and the other names) to gate proposal code.
 A group's code is removed after at most two benchmark rounds: either the behaviour becomes default (flag deleted,
 behaviour kept) or the group is discarded (code deleted).
 
@@ -77,12 +75,6 @@ real-holdout gap and the retail partial-copy increase; see entries 343–347 in 
 The `categorical_structure` flag was deleted; passing `--feature categorical_structure` or
 `features={"categorical_structure"}` now raises an unknown-feature error.
 See [Categorical structure](#categorical-structure) for the default behavior.
-
-`identifier_statistics` adds `repetition` to top-level string, `int`, and `bigint` columns that are not keys or foreign keys,
-have no `top_values` or histogram, and are not dropped or suppressed by a PII policy. Each bucket counts the distinct
-values that occur 1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges
-into the next one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one
-extra Spark job per table with an eligible column.
 
 `pii_precision` (rsi-0029) narrows two detection rules. An address name hint (`street`, `address`) is dropped only when
 the column name also contains a component word (`type`, `suffix`, `prefix`, `dir`, `direction`) and at least 95% of the
@@ -101,11 +93,21 @@ see entries 352 and 354 in [the decision log](rsi/log.jsonl). The `string_fideli
 `--feature string_fidelity` or `features={"string_fidelity"}` now raises an unknown-feature error.
 See [String patterns](#string-patterns) for the default behavior.
 
+Numeric fidelity (rsi-0023, P1.4h) and identifier statistics (rsi-0021) became default on 2026-12-31 after the combined
+benchmark `group-num-ident-s-4d79a87` (run 920737971802283). Accuracy mean improved +0.0169 [0.0127, 0.0217], mostly on
+edge (gap -0.100), with tpcds gap -0.017 (`ss_store_sk` marginal 0.66 -> 0.99) and nyctaxi zip repetition 0.31 -> 0.99.
+The run was rejected only by the single-seed privacy backstop on an underpowered tpcds `customer_address` linkability
+attack (pooled -0.016 [-0.811, 0.599]); a human accepted that as noise, and graduated `numeric_fidelity` despite the
+numeric dataset staying inconclusive over two rounds (gap +0.0035, CI high 0.021); see entries 367 and 369–371 in
+[the decision log](rsi/log.jsonl). The `numeric_fidelity` and `identifier_statistics` flags were deleted; passing either
+name to `--feature` or `features=` now raises an unknown-feature error. See [Value encoding](#value-encoding) (exact
+decimal quantiles and numeric `top_values`) and [Identifier repetition](#identifier-repetition) for the default behavior.
+
 ```bash
 uv run --package dbldatagen-profiler --all-extras dbldatagen-profile profile \
   --table customers=data/customers.parquet \
-  --feature numeric_fidelity \
-  --feature identifier_statistics \
+  --feature text_composition \
+  --feature pii_precision \
   -o profile.json
 ```
 
@@ -226,6 +228,14 @@ most one literal email domain that ends the pattern right after `@` (letters, di
 profile validation accepts that suffix and still requires the pattern itself to cover `min_value_count` rows; it
 cannot see the rows behind the domain, so the producer's count is what makes it k-safe.
 
+### Identifier repetition
+
+Top-level string, `int`, and `bigint` columns that are not keys or foreign keys, have no `top_values` or histogram,
+and are not dropped or suppressed by a PII policy get `repetition`. Each bucket counts the distinct values that occur
+1, 2, 3-4, 5-8, ... times; a range covering fewer than `privacy.min_value_count` distinct values merges into the next
+one, and a sparse tail merges into the last bucket. Only counts are published, never values. It costs one extra Spark
+job per table with an eligible column.
+
 ### Streaming
 
 `dbldatagen_profiler.engines.streaming` profiles data as it arrives. Each micro-batch is reduced to a mergeable
@@ -257,7 +267,7 @@ The streaming engine requires pyspark 3.5 or later (for Spark's `hll_sketch_agg`
 `dbldatagen-profile stream` fail with a clear error on older versions. The batch engine still supports pyspark 3.4.1.
 Quantiles, string `top_values` and `patterns`, and cross-column dependencies are batch-only because streaming
 checkpoints do not retain mergeable percentile sketches, exact value or shape counts, or cross-column moments.
-String `length.stddev` is also batch-only for now. Discovered primary and unique
+String `length.stddev`, numeric `top_values`, and `repetition` are also batch-only for now. Discovered primary and unique
 keys, relationships (with fan-out and
 `conditioning`), and the literal suppression on key and foreign-key columns are also batch-only: the streaming engine
 does no key or foreign-key discovery, so its key columns keep min/max literals. Streaming parity for these fields is
@@ -408,12 +418,12 @@ distributed aggregate; their moments and quantiles may vary slightly from run to
 and histograms are exact and stay in the distributed aggregates.
 
 `percentile_approx` computes through double, which loses digits beyond 15 and overflows at the `decimal(38, s)`
-extremes, so such columns publish no quantiles by default. With `numeric_fidelity`, decimals with precision above 15
-and at most 1,000,000 non-null values take exact quantiles in the same single-task aggregate instead: the value at the
+extremes, so a sketch can lose or drop their quantiles. Decimals with precision above 15 and at most 1,000,000
+non-null values take exact quantiles in the same single-task aggregate instead: the value at the
 nearest rank `max(1, ceil(q * non_null))` of their sorted values for every grid point, then the same k thinning and
 extremes suppression. The sort holds the column's non-null values in memory in that one task.
 
-With the `numeric_fidelity` feature enabled on Spark 4.1+, numeric columns with 2 to 1,024 exact distinct values also
+On Spark 4.1+, numeric columns, top-level and nested, with 2 to 1,024 exact distinct values also
 use folded `approx_top_k` counts from the existing aggregate. The profiler emits typed `numeric.top_values` only when
 values occurring at least k times cover at least 90% of the non-null rows; remaining mass continues to use the
 column's histogram or quantiles. Under suppressed extremes, exact min and max values are removed before the coverage
@@ -651,7 +661,7 @@ classification, eligibility, and budget split; only charged DP outputs (noisy co
 shape later releases. A sensitive column whose name gives no hint is not protected unless the PII policy names it,
 so list such columns in `columns` rules.
 
-**Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values` (`numeric_fidelity`), text
+**Omitted in dp mode** (listed in `privacy.accounting.omitted`): numeric `top_values`, text
 composition (`text_composition`), relationship conditioning, quasi-identifier sets, composite keys, nested child
 statistics (children carry their schema only), the coarse pattern level, sample-based PII detection, and the
 `pii_precision` heuristics.

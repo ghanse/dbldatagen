@@ -8,7 +8,7 @@ import pytest
 from pyspark.sql import DataFrame, SparkSession
 
 from dbldatagen_profiler.engines.spark import profile_tables
-from dbldatagen_profiler.model import DependenceMethod, Relationship, TableProfile
+from dbldatagen_profiler.model import ColumnProfile, DependenceMethod, Profile, Relationship, TableProfile
 from profiler_bench.catalog import DATASETS, load
 from profiler_bench.sampler import core
 from profiler_bench.sampler.report import ReportBuilder
@@ -18,8 +18,9 @@ from profiler_bench.sampler.report import ReportBuilder
 def test_unconditioned_sampler_is_byte_identical_to_frozen_p14(
     name: str, spark: SparkSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    profile = profile_tables(load(name, "xs", 0, spark), detect_pii=False)
+    profile = _without_post_p14_fields(profile_tables(load(name, "xs", 0, spark), detect_pii=False))
     assert all(column.repetition is None for table in profile.tables for column in table.columns)
+    assert all(column.numeric is None or column.numeric.top_values is None for column in _columns(profile))
     assert all(relationship.conditioning is None for relationship in profile.relationships or [])
     current = core.sample(profile, spark, seed=41)
 
@@ -47,6 +48,34 @@ def test_sampler_without_pair_cells_is_byte_identical_on_every_xs_dataset(
     assert {table: _bytes(frame) for table, frame in current.tables.items()} == {
         table: _bytes(frame) for table, frame in frozen.tables.items()
     }
+
+
+def _without_post_p14_fields(profile: Profile) -> Profile:
+    """Removes default fields the frozen P1.4 sampler predates: repetition and numeric top values."""
+    return profile.model_copy(
+        update={
+            "tables": [
+                table.model_copy(update={"columns": [_without_post_p14_column(column) for column in table.columns]})
+                for table in profile.tables
+            ]
+        }
+    )
+
+
+def _without_post_p14_column(column: ColumnProfile) -> ColumnProfile:
+    numeric = column.numeric and column.numeric.model_copy(update={"top_values": None})
+    children = column.children and [_without_post_p14_column(child) for child in column.children]
+    return column.model_copy(update={"repetition": None, "numeric": numeric, "children": children})
+
+
+def _columns(profile: Profile) -> list[ColumnProfile]:
+    pending = [column for table in profile.tables for column in table.columns]
+    columns = []
+    while pending:
+        column = pending.pop()
+        columns.append(column)
+        pending.extend(column.children or [])
+    return columns
 
 
 def _bytes(frame: DataFrame) -> bytes:

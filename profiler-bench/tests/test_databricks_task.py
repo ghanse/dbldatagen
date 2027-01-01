@@ -229,12 +229,12 @@ def test_ship_task_wheels_rejects_executor_hash_mismatch(monkeypatch: pytest.Mon
 def test_shared_profiles_are_keyed_by_build_hash(tmp_path: Path) -> None:
     first = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64)
     second = _shared_profile_root(tmp_path, "baseline", "numeric", "b" * 64)
-    flagged = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64, {"numeric_fidelity"})
+    flagged = _shared_profile_root(tmp_path, "baseline", "numeric", "a" * 64, {"text_composition"})
 
     assert first != second
     assert first != flagged
     assert first.parts[-3:] == ("a" * 64, "_", "numeric")
-    assert flagged.parts[-3:] == ("a" * 64, "numeric_fidelity", "numeric")
+    assert flagged.parts[-3:] == ("a" * 64, "text_composition", "numeric")
 
 
 def test_identical_builds_require_matching_features() -> None:
@@ -242,12 +242,12 @@ def test_identical_builds_require_matching_features() -> None:
     same_features = {
         "baseline": {"wheel_sha256": digest},
         "candidate": {"wheel_sha256": digest},
-        "baseline_features": ["numeric_fidelity"],
-        "candidate_features": ["numeric_fidelity"],
+        "baseline_features": ["text_composition"],
+        "candidate_features": ["text_composition"],
     }
     different_features = {
         **same_features,
-        "candidate_features": ["identifier_statistics"],
+        "candidate_features": ["pii_precision"],
     }
     assert identical_profiler_builds(same_features) is True
     assert identical_profiler_builds(different_features) is False

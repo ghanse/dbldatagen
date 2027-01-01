@@ -19,7 +19,7 @@ else 1. Every count gets discrete Gaussian noise with `sigma = sensitivity / sqr
 (see `dbldatagen_profiler.dp.accounting`); everything after the noise is post-processing.
 
 - counts: table row count, column null count, boolean true count, and distinct count, each with sensitivity `m`;
-  repetition buckets (`identifier_statistics`) count distinct values per occurrence range on a fixed 1, 2, 3-4,
+  repetition buckets count distinct values per occurrence range on a fixed 1, 2, 3-4,
   5-8, ... grid, sensitivity `sqrt(2) * m` (a unit moves at most `m` values out of a bucket and `m` into one).
   Null and true fractions divide the noisy counts; keys are single key-named columns whose noisy null count is
   near 0 and noisy distinct count near the noisy row count.
@@ -74,7 +74,6 @@ from pyspark.sql.window import Window
 
 from dbldatagen_profiler.dp import FAMILIES, Accountant, NoiseSource, Selection
 from dbldatagen_profiler.engines.spark import engine, patterns
-from dbldatagen_profiler.features import enabled
 from dbldatagen_profiler.model import (
     SPEC_VERSION,
     BooleanStats,
@@ -116,7 +115,7 @@ from dbldatagen_profiler.pii.policy import PiiPolicy, profile_statistics_allowed
 
 
 OMITTED = (
-    "numeric top_values (numeric_fidelity)",
+    "numeric top_values",
     "text composition (text_composition)",
     "relationship conditioning",
     "quasi-identifier sets",
@@ -243,8 +242,7 @@ def profile_tables_dp(
             published and patterns are literal-free, as in the default path.
         pii_policy: Optional PII handling policy.
         max_top_values: Most `string.top_values` per column.
-        features: Enabled feature groups. `identifier_statistics` adds repetition; the others (`pii_precision`
-            included) change nothing in dp mode.
+        features: Enabled feature groups; none (`pii_precision` included) changes anything in dp mode.
         key: Optional secret noise key of at least 32 bytes (default `os.urandom(32)`); never written to the profile.
 
     Returns:
@@ -261,7 +259,7 @@ def profile_tables_dp(
     noise = NoiseSource(key)
     with _bounded_frames(tables, units) as frames, _utc(frames):
         state = [_table_state(name, frames[name], units[name], detect_pii, pii_policy) for name in tables]
-        plan = _Plan(state, privacy, detect_pii, enabled(features, "identifier_statistics"))
+        plan = _Plan(state, privacy, detect_pii)
         accountant = Accountant(
             privacy.epsilon,
             privacy.delta,
@@ -466,7 +464,7 @@ class _Plan:
     `selections` is an upper bound on the partition-selection releases, so the selection delta is never overspent.
     """
 
-    def __init__(self, tables: Sequence[_Table], privacy: PrivacyPolicy, detect_pii: bool, repetition: bool) -> None:
+    def __init__(self, tables: Sequence[_Table], privacy: PrivacyPolicy, detect_pii: bool) -> None:
         self.counts: list[tuple[str, float]] = []
         self.repetition: list[tuple[_Table, str]] = []
         families = {"counts"}
@@ -491,10 +489,8 @@ class _Plan:
                     if not engine._is_free_text(column.semantic):
                         families.add("patterns")
                         selections += 1
-                if (
-                    repetition
-                    and name != table.unit.column
-                    and isinstance(column.schema.dataType, (*engine._string_types(), T.IntegerType, T.LongType))
+                if name != table.unit.column and isinstance(
+                    column.schema.dataType, (*engine._string_types(), T.IntegerType, T.LongType)
                 ):
                     self.repetition.append((table, name))
                     self.counts.append((f"{table.name}.{name}:repetition", 1.0))

@@ -31,33 +31,19 @@ from dbldatagen_profiler.pii import PiiAction, PiiPolicy, PiiRule
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
 
-IDENTIFIERS = "identifier_statistics"
-
 
 def _json(profile: Profile) -> str:
     return profile.model_copy(update={"created_at": datetime(2000, 1, 1, tzinfo=timezone.utc)}).model_dump_json()
 
 
-def _without_repetition(profile: Profile) -> str:
-    data = profile.model_dump(mode="json")
-    for table in data["tables"]:
-        for column in table["columns"]:
-            column["repetition"] = None
-    return _json(Profile.model_validate(data))
-
-
-def test_categorical_structure_and_identifier_statistics_are_independent(spark: SparkSession) -> None:
+def test_categorical_structure_and_repetition_are_both_default(spark: SparkSession) -> None:
     rows = [(*row, f"t{position % 150}") for position, row in enumerate(_dependent_frame(spark).collect())]
     frame = spark.createDataFrame(rows, "tier string, channel string, flavor string, shade string, token string")
 
-    baseline = profile_dataframe("t", frame)
-    identifiers = profile_dataframe("t", frame, features=[IDENTIFIERS])
+    profile = profile_dataframe("t", frame)
 
-    assert baseline.tables[0].dependencies
-    assert _without_repetition(identifiers) == _json(baseline)
-    assert identifiers.tables[0].dependencies == baseline.tables[0].dependencies
-    assert _json(identifiers) != _json(baseline)
-    assert identifiers.tables[0].columns[-1].repetition is not None
+    assert profile.tables[0].dependencies
+    assert profile.tables[0].columns[-1].repetition is not None
 
 
 def _emitted(columns: Sequence[ColumnProfile]) -> list[str]:

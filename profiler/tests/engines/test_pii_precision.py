@@ -19,7 +19,8 @@ from dbldatagen_profiler.pii.detect import analyze_table
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
 
-# Flag-off profile of `_tables` written by the base revision 4d79a87 (before `pii_precision` existed):
+# Flag-off profile of `_tables` written by the base revision 4d79a87 (before `pii_precision` existed), with the since
+# graduated `numeric_fidelity` and `identifier_statistics` groups on, as they now are by default:
 #   PYTHONPATH=<4d79a87 checkout>/profiler/src python profiler/tests/engines/test_pii_precision.py <output path>
 BASE_PROFILE = Path(__file__).parent / "fixtures" / "pii_precision_base_4d79a87.json"
 
@@ -224,4 +225,4 @@ def test_relaxed_component_column_publishes_only_vocabulary_values(
 
 if __name__ == "__main__":
     session = SparkSession.builder.master("local[2]").config("spark.sql.session.timeZone", "UTC").getOrCreate()
-    Path(sys.argv[1]).write_text(dump_profile(_profile(session, None)))
+    Path(sys.argv[1]).write_text(dump_profile(_profile(session, ["numeric_fidelity", "identifier_statistics"])))

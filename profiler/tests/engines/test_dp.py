@@ -31,7 +31,8 @@ from dbldatagen_profiler.model.profile import _is_generalized_pattern
 
 pytestmark = [pytest.mark.spark, pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")]
 
-# Profile of `_tables` written by the base revision 90f7162 (before dp mode existed):
+# Profile of `_tables` written by the base revision 90f7162 (before dp mode existed), with the since-graduated
+# `numeric_fidelity` and `identifier_statistics` groups on, as they now are by default:
 #   PYTHONPATH=<90f7162 checkout>/profiler/src python profiler/tests/engines/test_dp.py <output path>
 BASE_PROFILE = Path(__file__).parent / "fixtures" / "dp_mode_off_base_90f7162.json"
 _FIXED = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -331,6 +332,35 @@ def test_single_cap_policies_keep_their_accounting(spark: SparkSession) -> None:
             assert (release.sensitivity != base[release.name]) == reads_customers, release.name
 
 
+def test_dp_mode_plans_and_releases_repetition_by_default(spark: SparkSession) -> None:
+    """Repetition is on by default in both modes, so dp mode always plans and releases it for eligible columns."""
+    # 400 codes, each on 2 or 3 of 1,000 rows: too rare for DP top values, so the column is eligible for repetition.
+    frame = spark.createDataFrame([(f"c{index % 400:04d}",) for index in range(1000)], "code string")
+    profile = profile_tables({"t": frame}, privacy=_dp(4.0), dp_key=_KEY)
+    accounting = profile.privacy.accounting
+    assert accounting is not None
+    assert "t.code:repetition" in {release.name for release in accounting.releases}
+    assert profile.tables[0].columns[0].repetition
+
+
+def test_repetition_uses_each_tables_cap(spark: SparkSession) -> None:
+    """Repetition counts have sensitivity `sqrt(2) * m` with the cap of the table they describe."""
+    rows = [(index, f"c{index % 400:04d}") for index in range(1000)]
+    frames = {name: spark.createDataFrame(rows, "person long, code string") for name in ("people", "visits")}
+    privacy = _dp(
+        4.0,
+        unit_columns=[
+            UnitColumn(table="people", column="person", max_rows_per_unit=1),
+            UnitColumn(table="visits", column="person", max_rows_per_unit=7),
+        ],
+    )
+    profile = profile_tables(frames, privacy=privacy, dp_key=_KEY)
+    assert profile.privacy.accounting is not None
+    by_name = {release.name: release for release in profile.privacy.accounting.releases}
+    assert by_name["people.code:repetition"].sensitivity == pytest.approx(math.sqrt(2))
+    assert by_name["visits.code:repetition"].sensitivity == pytest.approx(7 * math.sqrt(2))
+
+
 def test_classification_and_plan_do_not_depend_on_data(spark: SparkSession) -> None:
     """Two datasets with the same schema, differing in one row, get the same classification, plan, and budget split.
 
@@ -348,7 +378,7 @@ def test_classification_and_plan_do_not_depend_on_data(spark: SparkSession) -> N
     def plan(frame: DataFrame) -> tuple[Any, ...]:
         units = _units({"t": frame}, privacy)
         state = [_table_state("t", frame, units["t"], True, None)]
-        planned = _Plan(state, privacy, True, False)
+        planned = _Plan(state, privacy, True)
         semantics = {name: column.semantic for name, column in state[0].columns.items()}
         flags = {name: (column.numeric_allowed, column.literals_allowed) for name, column in state[0].columns.items()}
         return semantics, flags, planned.counts, sorted(planned.families), planned.selections
@@ -404,4 +434,6 @@ def test_unit_configuration_is_validated(spark: SparkSession) -> None:
 
 if __name__ == "__main__":
     session = SparkSession.builder.master("local[2]").config("spark.sql.session.timeZone", "UTC").getOrCreate()
-    Path(sys.argv[1]).write_text(dump_profile(profile_tables(_tables(session))))
+    Path(sys.argv[1]).write_text(
+        dump_profile(profile_tables(_tables(session), features=["numeric_fidelity", "identifier_statistics"]))
+    )

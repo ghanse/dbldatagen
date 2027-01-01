@@ -74,9 +74,9 @@ def test_profile_feature_flag_accepts_known_and_rejects_unknown(
                 "--table",
                 f"items={source}",
                 "--feature",
-                "numeric_fidelity",
+                "text_composition",
                 "--feature",
-                "identifier_statistics",
+                "pii_precision",
                 "-o",
                 str(output),
             ]
@@ -85,7 +85,14 @@ def test_profile_feature_flag_accepts_known_and_rejects_unknown(
     )
     assert load_profile(json.loads(output.read_text(encoding="utf-8")), strict=True).tables[0].row_count == 10
     bad = tmp_path / "bad.json"
-    for unknown in ("not_a_group", "temporal_structure", "categorical_structure", "string_fidelity"):
+    retired = (
+        "temporal_structure",
+        "categorical_structure",
+        "string_fidelity",
+        "numeric_fidelity",
+        "identifier_statistics",
+    )
+    for unknown in ("not_a_group", *retired):
         result = main(["profile", "--table", f"items={source}", "--feature", unknown, "-o", str(bad)])
         assert result == 1
         assert "unknown feature group" in capsys.readouterr().err
