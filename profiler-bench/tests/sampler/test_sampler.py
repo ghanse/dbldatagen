@@ -110,6 +110,7 @@ def test_dp_profiles_sample_on_every_xs_dataset(name: str, epsilon: float, spark
     # also proves the sampler gate is order-independent when it follows the runner gate.
     from dbldatagen_profiler.engines.spark import profile_tables as current_profile_tables  # noqa: PLC0415
     from dbldatagen_profiler.model import PrivacyPolicy as CurrentPrivacyPolicy  # noqa: PLC0415
+    from profiler_bench.fidelity import privacy as privacy_guard  # noqa: PLC0415
 
     source = load(name, "xs", seed=0, spark=spark)
     profile = current_profile_tables(
@@ -118,6 +119,7 @@ def test_dp_profiles_sample_on_every_xs_dataset(name: str, epsilon: float, spark
         dp_key=f"{name}:{epsilon}".encode().ljust(32, b"0"),
     )
     reconstructed = sample(profile, spark, seed=0)
+    assert privacy_guard._dp_accounting_check(profile).passed
     assert reconstructed.tables.keys() == source.keys()
     assert all(
         reconstructed.tables[table].count() == profile_table.row_count

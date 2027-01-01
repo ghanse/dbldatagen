@@ -15,8 +15,8 @@ from profiler_bench.catalog.real import REAL_SUBSET_CAP, REAL_SUBSET_METHOD, SPL
 from profiler_bench.evaluate.evaluate import evaluate_experiment
 from profiler_bench.evaluate.gates import evaluate_gates, expected_sample_keys
 from profiler_bench.rsi import __main__ as rsi_cli
-from profiler_bench.runner import baseline_cache, experiment, fidelity_run, measure
-from profiler_bench.runner.dp_sweep import sweep_cells
+from profiler_bench.runner import baseline_cache, dp_sweep, experiment, fidelity_run, measure
+from profiler_bench.runner.dp_sweep import DpSweepConfig, sweep_cells
 from profiler_bench.runner.experiment import ExperimentConfig, run_experiment
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.policy import DEFAULT_POLICY, effective_speed_samples, load_policy
@@ -650,6 +650,77 @@ def test_dp_sweep_builds_one_expected_cell_per_epsilon() -> None:
         {"experiment_id": "dp-budget-eps-1", "epsilon": 1.0, "delta": 1e-6},
         {"experiment_id": "dp-budget-eps-4", "epsilon": 4.0, "delta": 1e-6},
     ]
+
+
+def test_dp_sweep_runs_cells_and_reports_every_profile_sample(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: list[ExperimentConfig] = []
+
+    def fake_run(config: ExperimentConfig) -> Path:
+        seen.append(config)
+        root = tmp_path / "profiler/rsi/experiments" / config.experiment_id
+        samples = root / "samples"
+        samples.mkdir(parents=True)
+        epsilon = config.candidate_privacy["epsilon"] if config.candidate_privacy else None
+        for sample_index in range(2):
+            for role in ("baseline", "candidate"):
+                profile: dict[str, Any] = {"tables": [{"name": "t"}]}
+                if role == "candidate":
+                    profile["privacy"] = {
+                        "mode": "dp",
+                        "accounting": {"epsilon": epsilon, "delta": 1e-6, "omitted": ["constraints"]},
+                    }
+                record = {
+                    "kind": "speed",
+                    "role": role,
+                    "dataset": "numeric",
+                    "tier": "xs",
+                    "sample_index": sample_index,
+                    "ok": True,
+                    "wall_s": 1.0,
+                    "cpu_s": 0.5,
+                    "profile": profile,
+                }
+                (samples / f"speed-{role}-{sample_index}.json").write_text(json.dumps(record))
+        (root / "verdict.json").write_text(json.dumps({"verdict": "inconclusive"}))
+        return root
+
+    monkeypatch.setattr(dp_sweep, "run_experiment", fake_run)
+    output = dp_sweep.run_dp_sweep(
+        DpSweepConfig(
+            experiment_id="budget",
+            baseline_worktree=tmp_path,
+            candidate_worktree=tmp_path,
+            policy_path=tmp_path / "policy.json",
+            epsilons=[1.0, 4.0],
+            delta=1e-6,
+            repo_root=tmp_path,
+        )
+    )
+    report = json.loads((output / "sweep.json").read_text())
+    assert [config.candidate_privacy["epsilon"] for config in seen if config.candidate_privacy] == [1.0, 4.0]
+    assert [len(cell["omissions"]) for cell in report["cells"]] == [2, 2]
+    assert all(item["accounting_omitted"] == ["constraints"] for cell in report["cells"] for item in cell["omissions"])
+    with pytest.raises(FileExistsError, match="sweep output already exists"):
+        dp_sweep.run_dp_sweep(
+            DpSweepConfig(
+                experiment_id="budget",
+                baseline_worktree=tmp_path,
+                candidate_worktree=tmp_path,
+                policy_path=tmp_path / "policy.json",
+                epsilons=[8.0],
+                delta=1e-6,
+                repo_root=tmp_path,
+            )
+        )
+    assert len(seen) == 2
+
+
+def test_dp_sweep_rejects_missing_or_mismatched_accounting() -> None:
+    cell = {"experiment_id": "budget-eps-1", "epsilon": 1.0, "delta": 1e-6}
+    with pytest.raises(ValueError, match="no DP accounting"):
+        dp_sweep._assert_cell_profile({"privacy": {"mode": "dp"}}, cell)
+    with pytest.raises(ValueError, match="does not match"):
+        dp_sweep._assert_cell_profile({"privacy": {"mode": "dp", "accounting": {"epsilon": 4.0, "delta": 1e-6}}}, cell)
 
 
 def test_cli_feature_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

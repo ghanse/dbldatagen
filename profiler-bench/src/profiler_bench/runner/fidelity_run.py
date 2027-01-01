@@ -30,6 +30,7 @@ def run_fidelity_samples(
     cached_baseline: Mapping[str, Sequence[dict[str, Any]]] | None = None,
     baseline_features: Sequence[str] | None = None,
     candidate_features: Sequence[str] | None = None,
+    candidate_privacy: Mapping[str, Any] | None = None,
     **_unused: Any,
 ) -> list[dict[str, Any]]:
     """Scores every role/dataset/seed in process using the active Spark session."""
@@ -73,6 +74,7 @@ def run_fidelity_samples(
                         scorer=scorers[role],
                         dataset_seed=dataset_seed,
                         features=features[role],
+                        expected_privacy=candidate_privacy if role == "candidate" else None,
                     )
                     for seed in seeds
                 ]
@@ -92,9 +94,11 @@ def score_one_seed(
     scorer: Scorer,
     dataset_seed: int,
     features: Sequence[str] | frozenset[str] | None = None,
+    expected_privacy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     feature_list = sorted(features or ())
     try:
+        _validate_profile_privacy(profile, expected_privacy)
         scores: FidelityScores = scorer.score(
             profile, dataset=dataset, tier=tier, seed=seed, structure_seed=dataset_seed, sample_seed=dataset_seed
         )
@@ -144,6 +148,21 @@ def score_one_seed(
             "error_class": type(error).__name__,
             "error": str(error),
         }
+
+
+def _validate_profile_privacy(profile: Mapping[str, Any], expected: Mapping[str, Any] | None) -> None:
+    """Reject unrequested or mismatched DP claims before sampling or scoring the profile."""
+    privacy = profile.get("privacy")
+    actual = privacy if isinstance(privacy, Mapping) else {}
+    actual_dp = actual.get("mode") == "dp"
+    expected_dp = expected is not None and expected.get("mode") == "dp"
+    if actual_dp != expected_dp:
+        raise ValueError("profile privacy.mode does not match the benchmark candidate_privacy request")
+    if expected_dp:
+        assert expected is not None
+        mismatch = any(actual.get(field) != expected.get(field) for field in ("epsilon", "delta"))
+        if mismatch:
+            raise ValueError("profile epsilon/delta do not match the benchmark candidate_privacy request")
 
 
 def _interrupted(error: BaseException) -> bool:

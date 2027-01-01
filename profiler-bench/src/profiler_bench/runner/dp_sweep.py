@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from profiler_bench.runner.experiment import ExperimentConfig, run_experiment
+from profiler_bench.runner.experiment import ExperimentConfig, experiment_dir, run_experiment
 
 
 @dataclass(frozen=True)
@@ -48,6 +48,14 @@ def sweep_cells(experiment_id: str, epsilons: Sequence[float], delta: float) -> 
 def run_dp_sweep(config: DpSweepConfig) -> Path:
     """Run one ordinary baseline-vs-DP-candidate experiment per epsilon and write a combined report."""
     cells = sweep_cells(config.experiment_id, config.epsilons, config.delta)
+    output = experiment_dir(config.experiment_id, config.repo_root)
+    occupied = [
+        path
+        for path in [output, *(experiment_dir(c["experiment_id"], config.repo_root) for c in cells)]
+        if path.exists()
+    ]
+    if occupied:
+        raise FileExistsError(f"sweep output already exists: {occupied[0]}")
     roots = []
     for cell in cells:
         roots.append(
@@ -69,7 +77,6 @@ def run_dp_sweep(config: DpSweepConfig) -> Path:
                 )
             )
         )
-    output = roots[0].parent / config.experiment_id
     output.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
         "sweep": {"epsilons": list(config.epsilons), "delta": config.delta},
@@ -79,8 +86,14 @@ def run_dp_sweep(config: DpSweepConfig) -> Path:
         samples = [json.loads(path.read_text()) for path in sorted((root / "samples").glob("*.json"))]
         speed = [r for r in samples if r.get("kind") == "speed"]
         fidelity = [r for r in samples if r.get("kind") == "fidelity" and r.get("role") == "candidate"]
-        profiles = {r["dataset"]: r["profile"] for r in speed if r.get("role") == "candidate" and r.get("ok")}
-        baseline_profiles = {r["dataset"]: r["profile"] for r in speed if r.get("role") == "baseline" and r.get("ok")}
+        profiles = [r for r in speed if r.get("role") == "candidate" and r.get("ok")]
+        baseline_profiles = {
+            (r["dataset"], r["tier"], r["sample_index"]): r["profile"]
+            for r in speed
+            if r.get("role") == "baseline" and r.get("ok")
+        }
+        for record in profiles:
+            _assert_cell_profile(record["profile"], cell)
         report["cells"].append(
             {
                 **cell,
@@ -108,14 +121,19 @@ def run_dp_sweep(config: DpSweepConfig) -> Path:
                     {key: record.get(key) for key in ("role", "dataset", "tier", "sample_index", "wall_s", "cpu_s")}
                     for record in speed
                 ],
-                "omissions": {
-                    dataset: {
-                        "accounting_omitted": profile["privacy"]["accounting"].get("omitted", []),
-                        "published_fields": _leaf_count(profile),
-                        "baseline_published_fields": _leaf_count(baseline_profiles.get(dataset, {})),
+                "omissions": [
+                    {
+                        "dataset": record["dataset"],
+                        "tier": record["tier"],
+                        "sample_index": record["sample_index"],
+                        "accounting_omitted": record["profile"]["privacy"]["accounting"].get("omitted", []),
+                        "published_fields": _leaf_count(record["profile"]),
+                        "baseline_published_fields": _leaf_count(
+                            baseline_profiles.get((record["dataset"], record["tier"], record["sample_index"]), {})
+                        ),
                     }
-                    for dataset, profile in profiles.items()
-                },
+                    for record in profiles
+                ],
             }
         )
     (output / "sweep.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
@@ -129,6 +147,15 @@ def _leaf_count(value: Any) -> int:  # noqa: ANN401
     if isinstance(value, list):
         return sum(_leaf_count(item) for item in value)
     return int(value is not None)
+
+
+def _assert_cell_profile(profile: dict[str, Any], cell: dict[str, Any]) -> None:
+    privacy = profile.get("privacy")
+    accounting = privacy.get("accounting") if isinstance(privacy, dict) else None
+    if not isinstance(accounting, dict):
+        raise ValueError(f"{cell['experiment_id']} candidate profile has no DP accounting")
+    if accounting.get("epsilon") != cell["epsilon"] or accounting.get("delta") != cell["delta"]:
+        raise ValueError(f"{cell['experiment_id']} candidate profile accounting does not match its sweep cell")
 
 
 def _markdown(report: dict[str, Any]) -> str:

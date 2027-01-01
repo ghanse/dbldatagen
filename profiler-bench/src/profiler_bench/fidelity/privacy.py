@@ -246,8 +246,6 @@ def score_privacy(  # noqa: PLR0915
         ("sensitive_pattern_not_generalized", "not_generalized"),
         ("pattern_not_in_dialect", "not_in_dialect"),
     ):
-        if is_dp and reason != "pattern_not_in_dialect":
-            continue
         hits = float(sum(1 for r in risks.values() if getattr(r, flag)))
         if hits:
             leaks = {**leaks, reason: leaks.get(reason, 0.0) + hits}
@@ -260,7 +258,7 @@ def score_privacy(  # noqa: PLR0915
             threshold=limits.max_k_violations,
             passed=False,
             measured=False,
-            detail={"not_applicable_dp": 1.0},
+            detail={"not_applicable_dp": 1.0, "unmeasured": 1.0},
         )
         if is_dp
         else _at_most("profile.k_threshold", _hits(violations), limits.max_k_violations, violations)
@@ -279,18 +277,68 @@ def score_privacy(  # noqa: PLR0915
 
 def _dp_accounting_check(profile: Profile) -> GuardCheck:
     """Revalidate the published DP guarantee and mechanism accounting independently of k-anonymity checks."""
+    missing: set[str] = set()
     try:
         Profile.model_validate(profile.model_dump(mode="python"))
-        valid = profile.privacy.accounting is not None
+        accounting = profile.privacy.accounting
+        valid = accounting is not None
+        if accounting is not None:
+            missing = _dp_required_releases(profile) - {release.name for release in accounting.releases}
+            valid = valid and not missing
     except ValidationError:
         valid = False
+    detail = {} if valid else {"invalid_dp_accounting": 1.0}
+    if missing:
+        detail = {
+            **detail,
+            "missing_dp_releases": float(len(missing)),
+            **{f"missing_dp_release:{name}": 1.0 for name in sorted(missing)},
+        }
     return GuardCheck(
         name="profile.dp_accounting",
         value=0.0 if valid else 1.0,
         threshold=0.0,
         passed=valid,
-        detail={} if valid else {"invalid_dp_accounting": 1.0},
+        detail=detail,
     )
+
+
+def _dp_required_releases(profile: Profile) -> set[str]:  # noqa: PLR0912
+    """Return accountant release names needed to justify every published DP statistic."""
+    required: set[str] = set()
+    for table in profile.tables:
+        required.add(f"{table.name}:rows")
+        for path, column in _profile_paths(table.columns, ""):
+            reference = f"{table.name}.{path}"
+            if "." not in path and column.nullable and column.logical_type != LogicalType.NULL:
+                required.add(f"{reference}:nulls")
+            if column.distinct_count is not None:
+                required.add(f"{reference}:distinct")
+            if column.boolean is not None:
+                required.add(f"{reference}:true")
+            if column.repetition:
+                required.add(f"{reference}:repetition")
+            if column.numeric is not None or column.temporal is not None:
+                required.update(f"{reference}:{stage}" for stage in ("range", "support", "shape"))
+            length = column.string.length if column.string is not None else column.collection_length
+            if length is not None:
+                required.update(f"{reference}:length:{stage}" for stage in ("range", "support", "shape"))
+            if column.string is not None and column.string.top_values:
+                required.add(f"{reference}:top_values")
+            if column.string is not None and column.string.patterns:
+                required.add(f"{reference}:patterns")
+        for dependency in table.dependencies or []:
+            mechanism = "pearson" if dependency.method == DependenceMethod.PEARSON else "cramers_v"
+            required.add(f"{table.name}:{mechanism}({','.join(dependency.columns)})")
+        for pair in table.temporal_pairs or []:
+            required.add(f"{table.name}:temporal_pair({','.join(pair.columns)})")
+    for relationship in profile.relationships or []:
+        label = (
+            f"{relationship.child_table}.{relationship.child_columns[0]}->"
+            f"{relationship.parent_table}.{relationship.parent_columns[0]}"
+        )
+        required.update((f"{label}:orphans", f"{label}:fan_out"))
+    return required
 
 
 COPY_CHECKS = ("copy_rate_excess", "partial_copy_rate_excess", "dcr_ratio")
@@ -1603,9 +1651,14 @@ def _pattern_risks(
                     allowed = (
                         domain is not None
                         and (table.name, path) in direct_identifiers
-                        and real is not None
-                        and table.name in real
-                        and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                        and (
+                            profile.privacy.mode == "dp"
+                            or (
+                                real is not None
+                                and table.name in real
+                                and _domain_row_count(real[table.name], table.name, path, domain, domain_counts) >= k
+                            )
+                        )
                     )
                     not_generalized = not allowed
                     if allowed:
@@ -1795,8 +1848,6 @@ def _build_candidate_set(
     risks: Mapping[tuple[str, str, int], _PatternRisk],
     config: MetricsConfig,
     structural: frozenset[str] = frozenset(),
-    *,
-    k_checks: bool = True,
 ) -> _CandidateSet:
     """Builds the bounded candidate set: decoded strings, concat, required literals, and small branch languages.
 
@@ -1830,7 +1881,7 @@ def _build_candidate_set(
             folded = factor.casefold().replace("\\", "")
             factors.append(_TextCandidate(folded, risk.json_path))
             texts.append(_TextCandidate(folded, risk.json_path))
-        if risk.not_generalized or not k_checks:
+        if risk.not_generalized:
             continue
         for branch in risk.branches:
             enumerated = regex.enumerate_matches(
@@ -1984,7 +2035,7 @@ def _sensitive_values_in_profile(
         return {}, frozenset()
     safe = safe or {}
     text = _profile_text(profile.model_dump(mode="json"), structural)
-    candidates = _build_candidate_set(profile, risks, config, structural, k_checks=k_checks)
+    candidates = _build_candidate_set(profile, risks, config, structural)
     found: set[str] = set()
     detail: dict[str, float] = {}
     if candidates.budget_exceeded:
@@ -2114,7 +2165,7 @@ def _profile_leaks(
     """
     k = profile.privacy.min_value_count
     limits = config.privacy
-    limit = max(float(k), limits.min_regex_language)
+    limit = max(float(k), limits.min_regex_language) if k_checks else limits.min_regex_language
     cap = config.sampling.privacy_rows
     strings = sorted(_profile_strings(profile))
     outside = _profile_strings(profile, frozenset(safe or {}))
@@ -2122,7 +2173,7 @@ def _profile_leaks(
         return {}
     session = next(iter(real.values())).sparkSession
     candidates = F.broadcast(session.createDataFrame([(s,) for s in strings], "c string"))
-    branch_risks = [r for r in risks.values() if not r.not_generalized and not r.not_in_dialect] if k_checks else []
+    branch_risks = [r for r in risks.values() if not r.not_generalized and not r.not_in_dialect]
     literals = {f for r in branch_risks for f in r.literals}
     cache: dict[tuple[str, int], int | regex._BudgetExceeded] = {}
     budget_hits = 0
@@ -2160,7 +2211,7 @@ def _profile_leaks(
                         elif verdict == "small":
                             matched.add(value)
             present = {f for f in literals if any(f.lower() in v.lower() for v in sample)}
-            rare = _rare_literals(rows, present, k)
+            rare = _rare_literals(rows, present, k) if k_checks else set()
             contained = {v for v in sample if any(f.lower() in v.lower() for f in rare)}
             leaks[f"{table.name}.{path}"] = float(len(exact | matched | contained))
     if budget_hits:

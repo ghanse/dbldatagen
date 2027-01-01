@@ -1,0 +1,20 @@
+[
+  {
+    "name": "profile.sensitive_value_leaks",
+    "value": 0.0,
+    "threshold": 0.0,
+    "passed": true,
+    "detail": {
+      "customers.email": 0.0
+    },
+    "measured": true
+  },
+  {
+    "name": "profile.k_threshold",
+    "value": 0.0,
+    "threshold": 0.0,
+    "passed": true,
+    "detail": {},
+    "measured": true
+  }
+]

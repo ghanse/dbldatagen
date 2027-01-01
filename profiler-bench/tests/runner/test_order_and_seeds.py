@@ -8,8 +8,9 @@ from typing import Any
 
 import pytest
 
+from profiler_bench.catalog import DATASETS, generate
 from profiler_bench.runner import measure
-from profiler_bench.runner.fidelity_run import _one_seed, paired_seeds, run_fidelity_samples
+from profiler_bench.runner.fidelity_run import _one_seed, paired_seeds, run_fidelity_samples, score_one_seed
 from profiler_bench.runner.identity import BuildIdentity
 from profiler_bench.runner.measure import rotate_order
 from profiler_bench.runner.scorer import FidelityScores
@@ -155,6 +156,70 @@ def test_speed_samples_record_features(monkeypatch: pytest.MonkeyPatch, tmp_path
         features=frozenset({"numeric_fidelity", "identifier_statistics"}),
     )
     assert record["features"] == ["identifier_statistics", "numeric_fidelity"]
+
+
+def test_non_dp_baseline_uses_legacy_profiler_signature() -> None:
+    calls: list[tuple[dict[str, object], object]] = []
+
+    def legacy(tables: dict[str, object], *, features: object = None) -> str:
+        calls.append((tables, features))
+        return "profile"
+
+    assert measure._run_profiler(legacy, {"t": object()}, frozenset(), None) == "profile"
+    assert len(calls) == 1
+
+
+def test_catalog_dp_units_are_added_to_candidate_policy() -> None:
+    manifest = generate(DATASETS["retail"], "xs", 0)[1]
+    config = measure._privacy_config({"mode": "dp", "epsilon": 1.0, "delta": 1e-6}, manifest)
+    assert config == {
+        "mode": "dp",
+        "epsilon": 1.0,
+        "delta": 1e-6,
+        "unit_columns": [
+            {"table": "customers", "column": "customer_id"},
+            {"table": "orders", "column": "customer_id"},
+        ],
+        "max_rows_per_unit": 100,
+    }
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected", "message"),
+    [
+        (
+            {"privacy": {"mode": "dp", "epsilon": 1.0, "delta": 1e-6}},
+            None,
+            "privacy.mode",
+        ),
+        (
+            {"privacy": {"mode": "dp", "epsilon": 4.0, "delta": 1e-6}},
+            {"mode": "dp", "epsilon": 1.0, "delta": 1e-6},
+            "epsilon/delta",
+        ),
+        (
+            {"privacy": {}},
+            {"mode": "dp", "epsilon": 1.0, "delta": 1e-6},
+            "privacy.mode",
+        ),
+    ],
+)
+def test_forged_or_mismatched_dp_claim_is_a_failed_sample(
+    profile: dict[str, Any], expected: dict[str, Any] | None, message: str
+) -> None:
+    record = score_one_seed(
+        role="candidate",
+        dataset="numeric",
+        tier="xs",
+        seed=0,
+        profile=profile,
+        scorer=_BrokenScorer(),
+        dataset_seed=0,
+        expected_privacy=expected,
+    )
+    assert record["ok"] is False
+    assert record["error_class"] == "ValueError"
+    assert message in record["error"]
 
 
 def test_missing_profile_has_error_class_per_seed(tmp_path: Path) -> None:

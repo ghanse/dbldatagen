@@ -309,6 +309,9 @@ release sensitivities against the profiler mechanism table. It reports `profile.
 and pair-cell grid checks. Structural literal suppression for identifiers, secrets, free text, keys, and privacy
 unit columns remains enforced. Every synthetic holdout check and simulated attack runs unchanged.
 
+Metrics config 2.23 changes `config_version` and the config hash on non-DP scores as well as DP scores. The metric
+definitions and non-DP guard behavior are otherwise unchanged; old runs continue to use their recorded config.
+
 One collision is excused: a sensitive value that lies wholly inside `top_values` literals of other columns, when each
 such column is not sensitive (no privacy class, in no quasi-identifier set, no profile semantic) and the literal occurs
 in at least `privacy.min_value_count` of its real rows, e.g. a last name equal to or inside a published category label.
@@ -636,8 +639,20 @@ python -m profiler_bench.rsi dp-sweep \
   --epsilons 0.5 1 2 4 8 --delta 1e-6
 ```
 
-The sweep currently uses row-level privacy units. Per-dataset `unit_columns` are left for a later catalog schema
-change.
+Fresh keys make DP candidate profile hashes intentionally non-deterministic; the determinism section records this
+instead of treating equal hashes as an expectation. The guarantee is per row unless the catalog declares
+`dp_unit_columns`. The person-level declarations are:
+
+- synthetic `retail`: `customers.customer_id` and `orders.customer_id`, because both identify the customer;
+- `tpcds_sf1`: `customer.c_customer_sk`, `store_sales.ss_customer_sk`, and
+  `web_sales.ws_bill_customer_sk`, following the customer foreign keys (the billed customer owns a web purchase);
+- `wanderbricks`: `users.user_id` and the `user_id` columns in bookings, booking updates, clickstream, support logs,
+  page views, and reviews, following their user foreign keys;
+- `simulated_retail`: `customer_id` in customers, sales, and sales orders.
+
+All use `max_rows_per_unit=100`. This is a data-independent product-policy cap: one person may contribute at most
+one hundred records of each declared activity kind to a published profile, regardless of the observed fan-out.
+Tables without a declared person column retain the one-row unit.
 
 Omit `--lane` to select the first lane with no active benchmark or test run. An explicit busy lane is refused rather
 than queued. The launcher prints the Jobs run URL as soon as submission succeeds. Benchmark `run.json` records the

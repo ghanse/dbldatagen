@@ -137,6 +137,7 @@ def _profile_once(
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     if dataset in REAL_DATASETS:
         tables = load_part(REAL_DATASETS[dataset], tier, "profiled", spark, cache_dir)
+        manifest = REAL_DATASETS[dataset].manifest(tier)
     else:
         # Ordinary catalog sample (not a privacy-parts split): byte-identical to pre-privacy-parts baselines.
         instance = materialize(dataset, tier, dataset_seed, root=cache_dir, sample_seed=dataset_seed)
@@ -146,23 +147,15 @@ def _profile_once(
             )
             for table in instance.manifest.tables
         }
+        manifest = instance.manifest
     for frame in tables.values():
         frame.count()
-    privacy_policy = PrivacyPolicy.model_validate(privacy) if privacy is not None else None
-    profile_tables(
-        tables,
-        features=features or None,
-        privacy=privacy_policy,
-        dp_key=os.urandom(32) if privacy_policy is not None and privacy_policy.is_dp else None,
-    )
+    privacy_config = _privacy_config(privacy, manifest)
+    privacy_policy = PrivacyPolicy.model_validate(privacy_config) if privacy_config is not None else None
+    _run_profiler(profile_tables, tables, features, privacy_policy)
     gc.collect()
     cpu_before, wall_before = time.process_time(), time.perf_counter()
-    profile = profile_tables(
-        tables,
-        features=features or None,
-        privacy=privacy_policy,
-        dp_key=os.urandom(32) if privacy_policy is not None and privacy_policy.is_dp else None,
-    )
+    profile = _run_profiler(profile_tables, tables, features, privacy_policy)
     wall_s, cpu_s = time.perf_counter() - wall_before, time.process_time() - cpu_before
     profile_obj = json.loads(dump_profile(profile))
     load_profile(profile_obj, strict=False)
@@ -178,6 +171,29 @@ def _profile_once(
         "profiler_module_file": str(sys.modules["dbldatagen_profiler"].__file__),
         "not_measured": policy.get("not_measured", []),
     }
+
+
+def _run_profiler(
+    profile_tables: Any, tables: Mapping[str, Any], features: frozenset[str], privacy_policy: Any | None
+) -> Any:
+    """Call old non-DP profiler signatures unchanged; add DP-only keywords only for a requested DP run."""
+    options: dict[str, Any] = {"features": features or None}
+    if privacy_policy is not None:
+        options.update(privacy=privacy_policy, dp_key=os.urandom(32))
+    return profile_tables(tables, **options)
+
+
+def _privacy_config(privacy: Mapping[str, Any] | None, manifest: Any) -> dict[str, Any] | None:
+    """Add the catalog's declared person-level contribution bounds to a requested DP policy."""
+    config = dict(privacy) if privacy is not None else None
+    if config is not None and manifest.dp_unit_columns:
+        config.update(
+            unit_columns=[
+                {"table": table, "column": column} for table, column in sorted(manifest.dp_unit_columns.items())
+            ],
+            max_rows_per_unit=manifest.max_rows_per_unit,
+        )
+    return config
 
 
 def _prepare_profiler_import(worktree: Path) -> None:

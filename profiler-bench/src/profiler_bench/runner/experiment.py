@@ -316,6 +316,7 @@ def run_experiment(config: ExperimentConfig) -> Path:
         real_root=real_root,
         baseline_features=baseline_features,
         candidate_features=candidate_features,
+        candidate_privacy=config.candidate_privacy,
     )
     _store_misses(cache_root, fidelity_keys, fidelity_hits, fidelity_records, config.experiment_id, speed_records)
 

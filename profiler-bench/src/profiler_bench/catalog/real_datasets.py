@@ -193,6 +193,12 @@ TPCDS = RealDataset(
         "web_sales": "7a32b4c9558c27ae68d0dc6aecd4b4f1c9674d92946dcda6f37953cf5d92ab18",
     },
     split_roots=("customer",),
+    dp_unit_columns={
+        "customer": "c_customer_sk",
+        "store_sales": "ss_customer_sk",
+        "web_sales": "ws_bill_customer_sk",
+    },
+    max_rows_per_unit=100,
 )
 
 _W = "samples.wanderbricks"
@@ -441,6 +447,16 @@ WANDERBRICKS = RealDataset(
         "users": "4eeeda6304efba4ee977842b9b534f5a605a5933f8817ce92691d028352b6aae",
     },
     split_roots=("users", "hosts"),
+    dp_unit_columns={
+        "booking_updates": "user_id",
+        "bookings": "user_id",
+        "clickstream": "user_id",
+        "customer_support_logs": "user_id",
+        "page_views": "user_id",
+        "reviews": "user_id",
+        "users": "user_id",
+    },
+    max_rows_per_unit=100,
 )
 
 NYCTAXI = RealDataset(
@@ -544,6 +560,8 @@ SIMULATED_RETAIL = RealDataset(
         "sales": "60a8c8d5a258f8fc5a844d8fdcac833bdb44f387539433f3a48d08cafa822666",
         "sales_orders": "b745f0f38c29ad8eb0c9075f6351bc3031f3156b9e723cb80c12e67055170c3f",
     },
+    dp_unit_columns={"customers": "customer_id", "sales": "customer_id", "sales_orders": "customer_id"},
+    max_rows_per_unit=100,
 )
 
 REAL_DATASETS: dict[str, RealDataset] = {d.name: d for d in (TPCDS, WANDERBRICKS, NYCTAXI, SIMULATED_RETAIL)}
