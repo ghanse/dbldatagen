@@ -249,7 +249,7 @@ def test_cache_round_trip(tmp_path: Path) -> None:
         ("policy_hash", "other"),
         ("metrics_config_hash", "other"),
         ("dataset_seed", 1),
-        ("features", ["numeric_fidelity"]),
+        ("features", ["text_composition"]),
         ("spark_hash", "other"),
         ("scorer_hash", "other"),
         ("sampler_seeds", [0, 2]),
@@ -663,11 +663,11 @@ def test_cli_feature_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
             "--experiment-id",
             "x",
             "--baseline-features",
-            "numeric_fidelity",
+            "text_composition",
             "--candidate-features",
-            "numeric_fidelity",
-            "identifier_statistics",
+            "text_composition",
+            "pii_precision",
         ]
     )
-    assert seen[0].baseline_features == frozenset({"numeric_fidelity"})
-    assert seen[0].candidate_features == frozenset({"numeric_fidelity", "identifier_statistics"})
+    assert seen[0].baseline_features == frozenset({"text_composition"})
+    assert seen[0].candidate_features == frozenset({"text_composition", "pii_precision"})

@@ -873,7 +873,7 @@ def test_k_safe_numeric_atoms_cover_integer_decimal_float_and_long_tail(spark: S
         "IF(id < 920, CAST(id % 4 AS DOUBLE) * 0.5, 1000.0 + id) AS fare_amount",
         "IF(id % 2 = 0, 0.12345678901234566D, 0.9876543210987654D) AS exact_float",
     )
-    columns = profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns
+    columns = profile_dataframe("atoms", frame, detect_pii=False).tables[0].columns
     numeric = [column.numeric for column in columns if column.numeric is not None]
 
     assert [len(stats.top_values or []) for stats in numeric] == [76, 8, 5, 4, 2]
@@ -883,30 +883,18 @@ def test_k_safe_numeric_atoms_cover_integer_decimal_float_and_long_tail(spark: S
     assert {entry.value for entry in numeric[3].top_values or []} == {0.0, 0.5, 1.0, 1.5}
     assert float(sum(entry.frequency for entry in numeric[3].top_values or [])) == pytest.approx(0.92)
     assert {entry.value for entry in numeric[4].top_values or []} == {0.12345678901234566, 0.9876543210987654}
-    load_profile(
-        dump_profile(profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"])), strict=True
-    )
+    load_profile(dump_profile(profile_dataframe("atoms", frame, detect_pii=False)), strict=True)
 
 
 def test_numeric_atoms_require_ninety_percent_coverage_and_respect_suppressed_extremes(
     spark: SparkSession,
 ) -> None:
     sparse = spark.range(1000).selectExpr("IF(id < 899, CAST(id % 4 AS DOUBLE), 1000.0 + id) AS x")
-    sparse_stats = (
-        profile_dataframe("sparse", sparse, detect_pii=False, features=["numeric_fidelity"])
-        .tables[0]
-        .columns[0]
-        .numeric
-    )
+    sparse_stats = profile_dataframe("sparse", sparse, detect_pii=False).tables[0].columns[0].numeric
     assert sparse_stats is not None and sparse_stats.top_values is None
 
     above_cap = spark.range(10_250).selectExpr("CAST(id % 1025 AS DOUBLE) AS x")
-    cap_stats = (
-        profile_dataframe("above_cap", above_cap, detect_pii=False, features=["numeric_fidelity"])
-        .tables[0]
-        .columns[0]
-        .numeric
-    )
+    cap_stats = profile_dataframe("above_cap", above_cap, detect_pii=False).tables[0].columns[0].numeric
     assert cap_stats is not None and cap_stats.top_values is None
 
     private = spark.range(1000).selectExpr(
@@ -918,7 +906,6 @@ def test_numeric_atoms_require_ninety_percent_coverage_and_respect_suppressed_ex
             private,
             privacy=PrivacyPolicy(extremes=ValueTreatment.SUPPRESSED),
             detect_pii=False,
-            features=["numeric_fidelity"],
         )
         .tables[0]
         .columns[0]
@@ -938,7 +925,7 @@ def test_numeric_atom_counting_adds_no_spark_job(spark: SparkSession, monkeypatc
         _patch_value_count_fold(monkeypatch, fold)
         return _spark_job_count(
             spark,
-            lambda: profile_dataframe("atoms", frame, detect_pii=False, features=["numeric_fidelity"]),
+            lambda: profile_dataframe("atoms", frame, detect_pii=False),
         )
 
     assert jobs(fold=True) == jobs(fold=False)
@@ -948,11 +935,7 @@ def test_pii_policy_removes_numeric_atoms(spark: SparkSession) -> None:
     frame = spark.range(1000).selectExpr("CAST(id % 4 AS DOUBLE) AS amount")
     policy = PiiPolicy(columns={"t.amount": PiiRule(action=PiiAction.SUBSTITUTE)})
 
-    column = (
-        profile_dataframe("t", frame, detect_pii=False, pii_policy=policy, features=["numeric_fidelity"])
-        .tables[0]
-        .columns[0]
-    )
+    column = profile_dataframe("t", frame, detect_pii=False, pii_policy=policy).tables[0].columns[0]
 
     assert column.numeric is not None
     assert column.numeric.top_values is None
@@ -967,7 +950,6 @@ def test_relationship_key_suppression_removes_numeric_atoms(spark: SparkSession)
             ),
         },
         detect_pii=False,
-        features=["numeric_fidelity"],
     )
     orders = next(table for table in profile.tables if table.name == "orders")
     product_id = next(column for column in orders.columns if column.name == "product_id")
@@ -979,20 +961,12 @@ def test_relationship_key_suppression_removes_numeric_atoms(spark: SparkSession)
     assert bucket.numeric.top_values is not None
 
 
-def test_nested_numeric_atoms_require_numeric_fidelity_feature(spark: SparkSession) -> None:
+def test_nested_numeric_atoms_are_published_by_default(spark: SparkSession) -> None:
     frame = spark.range(100).selectExpr(
         "array(CAST(id % 4 AS INT)) AS items",
         "named_struct('a', CAST(id % 3 AS INT)) AS pair",
     )
-    off = profile_dataframe("nested", frame, detect_pii=False)
-    on = profile_dataframe("nested", frame, detect_pii=False, features=["numeric_fidelity"])
-
-    assert off.tables[0].columns[0].children is not None
-    assert off.tables[0].columns[1].children is not None
-    assert off.tables[0].columns[0].children[0].numeric is not None
-    assert off.tables[0].columns[1].children[0].numeric is not None
-    assert off.tables[0].columns[0].children[0].numeric.top_values is None
-    assert off.tables[0].columns[1].children[0].numeric.top_values is None
+    on = profile_dataframe("nested", frame, detect_pii=False)
 
     assert on.tables[0].columns[0].children is not None
     assert on.tables[0].columns[1].children is not None
@@ -1191,16 +1165,12 @@ def _wide_decimals(scale: int, count: int) -> list[Decimal]:
 
 
 @pytest.mark.parametrize("scale", [0, 10])
-def test_numeric_fidelity_takes_exact_nearest_rank_decimal38_quantiles(spark: SparkSession, scale: int) -> None:
+def test_wide_decimals_take_exact_nearest_rank_quantiles(spark: SparkSession, scale: int) -> None:
     values = _wide_decimals(scale, 600)
     frame = spark.createDataFrame([(value,) for value in values], f"value decimal(38,{scale})").repartition(3)
 
-    baseline = profile_dataframe("wide", frame, detect_pii=False).tables[0].columns[0].numeric
-    stats = profile_dataframe("wide", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns[0]
-    assert baseline is not None and stats.numeric is not None
-    assert baseline.quantiles is None or any(
-        Decimal(item.value) not in set(values) for item in baseline.quantiles[1:-1]
-    )
+    stats = profile_dataframe("wide", frame, detect_pii=False).tables[0].columns[0]
+    assert stats.numeric is not None
     quantiles = stats.numeric.quantiles or []
     ordered = sorted(values)
     assert len(quantiles) > 50
@@ -1212,12 +1182,12 @@ def test_numeric_fidelity_takes_exact_nearest_rank_decimal38_quantiles(spark: Sp
     assert stats.numeric.max == format(ordered[-1], "f")
 
 
-def test_numeric_fidelity_exact_decimal_quantiles_keep_privacy_rules(spark: SparkSession) -> None:
+def test_exact_decimal_quantiles_keep_privacy_rules(spark: SparkSession) -> None:
     values = _wide_decimals(0, 600)
     frame = spark.createDataFrame([(value,) for value in values], "value decimal(38,0)")
     privacy = PrivacyPolicy(min_value_count=50, extremes=ValueTreatment.SUPPRESSED)
 
-    stats = profile_dataframe("wide", frame, privacy=privacy, detect_pii=False, features=["numeric_fidelity"])
+    stats = profile_dataframe("wide", frame, privacy=privacy, detect_pii=False)
     numeric = stats.tables[0].columns[0].numeric
 
     assert numeric is not None and numeric.quantiles is not None
@@ -1228,13 +1198,13 @@ def test_numeric_fidelity_exact_decimal_quantiles_keep_privacy_rules(spark: Spar
     assert all(right - left >= 50 / 600 - 1e-9 for left, right in pairwise(qs))
 
 
-def test_numeric_fidelity_exact_quantiles_cover_nested_decimals(spark: SparkSession) -> None:
+def test_exact_quantiles_cover_nested_decimals(spark: SparkSession) -> None:
     values = _wide_decimals(0, 600)
     frame = spark.createDataFrame(
         [(values[index : index + 3],) for index in range(0, len(values), 3)], "value array<decimal(38,0)>"
     )
 
-    column = profile_dataframe("wide", frame, detect_pii=False, features=["numeric_fidelity"]).tables[0].columns[0]
+    column = profile_dataframe("wide", frame, detect_pii=False).tables[0].columns[0]
 
     element = (column.children or [])[0]
     assert element.numeric is not None and element.numeric.quantiles is not None
@@ -1242,21 +1212,20 @@ def test_numeric_fidelity_exact_quantiles_cover_nested_decimals(spark: SparkSess
 
 
 @pytest.mark.parametrize(
-    ("data_type", "support", "enabled", "expected"),
+    ("data_type", "support", "expected"),
     [
-        (T.DecimalType(38, 10), 1_000_000, True, 1_000_000),
-        (T.DecimalType(16, 0), 10, True, 10),
-        (T.DecimalType(38, 10), 1_000_001, True, None),
-        (T.DecimalType(38, 10), 0, True, None),
-        (T.DecimalType(15, 2), 10, True, None),
-        (T.LongType(), 10, True, None),
-        (T.DecimalType(38, 10), 10, False, None),
+        (T.DecimalType(38, 10), 1_000_000, 1_000_000),
+        (T.DecimalType(16, 0), 10, 10),
+        (T.DecimalType(38, 10), 1_000_001, None),
+        (T.DecimalType(38, 10), 0, None),
+        (T.DecimalType(15, 2), 10, None),
+        (T.LongType(), 10, None),
     ],
 )
 def test_exact_quantiles_only_for_wide_decimals_on_the_deterministic_path(
-    data_type: T.DataType, support: int, enabled: bool, expected: int | None
+    data_type: T.DataType, support: int, expected: int | None
 ) -> None:
-    assert spark_engine._exact_quantile_support(data_type, support, enabled) == expected
+    assert spark_engine._exact_quantile_support(data_type, support) == expected
 
 
 def test_exact_quantile_ranks_are_nearest_ranks() -> None:
@@ -1452,8 +1421,8 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
     frame = spark.createDataFrame([(index, f"v{index}") for index in range(20)], "id long, label string")
     fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
     baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
-    others = sorted(FEATURE_GROUPS - {"identifier_statistics"})
-    for features in (None, [], others, ["numeric_fidelity"]):
+    others = sorted(FEATURE_GROUPS)
+    for features in (None, [], others):
         profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
             update={"created_at": fixed}
         )
@@ -1464,27 +1433,20 @@ def test_feature_flags_do_not_change_profiles(spark: SparkSession) -> None:
         profile_dataframe("t", frame, detect_pii=False, features=["not_a_group"])
 
 
-def test_numeric_atoms_require_numeric_fidelity_feature(spark: SparkSession) -> None:
+def test_numeric_atoms_are_published_by_default(spark: SparkSession) -> None:
     frame = spark.createDataFrame([(index % 4, f"v{index}") for index in range(100)], "x int, label string")
-    fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
-    baseline = profile_dataframe("t", frame, detect_pii=False).model_copy(update={"created_at": fixed})
     features: list[str] | None
-    for features in (None, []):
-        profile = profile_dataframe("t", frame, detect_pii=False, features=features).model_copy(
-            update={"created_at": fixed}
-        )
-        assert profile.model_dump_json() == baseline.model_dump_json()
-    for features in (None, sorted(FEATURE_GROUPS - {"numeric_fidelity"})):
+    for features in (None, [], sorted(FEATURE_GROUPS)):
         numeric = profile_dataframe("t", frame, detect_pii=False, features=features).tables[0].columns[0].numeric
         assert numeric is not None
-        assert numeric.top_values is None
-    enabled = profile_dataframe("t", frame, detect_pii=False, features=["numeric_fidelity"])
-    assert enabled.tables[0].columns[0].numeric is not None
-    assert enabled.tables[0].columns[0].numeric.top_values is not None
+        assert {entry.value for entry in numeric.top_values or []} == {0, 1, 2, 3}
+
+
+@pytest.mark.parametrize("retired", ["numeric_fidelity", "identifier_statistics"])
+def test_graduated_feature_names_are_rejected(spark: SparkSession, retired: str) -> None:
+    frame = spark.createDataFrame([(1,)], "x int")
     with pytest.raises(ValueError, match="unknown feature group"):
-        normalize_features(["not_a_group"])
-    with pytest.raises(ValueError, match="unknown feature group"):
-        profile_dataframe("t", frame, detect_pii=False, features=["not_a_group"])
+        profile_dataframe("t", frame, detect_pii=False, features=[retired])
 
 
 @pytest.mark.parametrize(
@@ -1542,19 +1504,15 @@ def _repetition_frame(spark: SparkSession) -> DataFrame:
     )
 
 
-def test_repetition_is_emitted_only_with_identifier_statistics(spark: SparkSession) -> None:
+def test_repetition_is_published_by_default(spark: SparkSession) -> None:
     frame = _repetition_frame(spark)
     fixed = datetime(2000, 1, 1, tzinfo=timezone.utc)
     privacy = PrivacyPolicy(min_value_count=5)
-    off = profile_dataframe("t", frame, privacy=privacy, detect_pii=False).model_copy(update={"created_at": fixed})
     on = [
-        profile_dataframe("t", frame, privacy=privacy, detect_pii=False, features=["identifier_statistics"]).model_copy(
-            update={"created_at": fixed}
-        )
+        profile_dataframe("t", frame, privacy=privacy, detect_pii=False).model_copy(update={"created_at": fixed})
         for _ in range(2)
     ]
 
-    assert all(column.repetition is None for column in off.tables[0].columns)
     assert on[0].model_dump_json() == on[1].model_dump_json()
     columns = {column.name: column for column in on[0].tables[0].columns}
     assert columns["id"].repetition is None
@@ -1565,18 +1523,6 @@ def test_repetition_is_emitted_only_with_identifier_statistics(spark: SparkSessi
     assert phone == [(1, 1, 40), (2, 2, 20)]
     assert [(b.min, b.max, b.distinct_count) for b in columns["secret"].repetition or []] == [(1, 2, 10), (3, 4, 20)]
     assert [(b.min, b.max, b.distinct_count) for b in columns["account"].repetition or []] == [(1, 1, 80)]
-    assert on[0].model_dump(exclude={"tables"}) == off.model_dump(exclude={"tables"})
-    stripped = on[0].model_copy(
-        update={
-            "tables": [
-                table.model_copy(
-                    update={"columns": [column.model_copy(update={"repetition": None}) for column in table.columns]}
-                )
-                for table in on[0].tables
-            ]
-        }
-    )
-    assert stripped.model_dump_json() == off.model_dump_json()
     Profile.model_validate(on[0].model_dump(), context={"strict": True})
 
 
@@ -1593,7 +1539,6 @@ def test_repetition_skips_pii_dropped_columns_and_foreign_keys(spark: SparkSessi
         privacy=PrivacyPolicy(min_value_count=5),
         detect_pii=False,
         pii_policy=policy,
-        features=["identifier_statistics"],
     )
     columns = {(table.name, column.name): column for table in profile.tables for column in table.columns}
 

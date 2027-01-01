@@ -111,11 +111,11 @@ def test_fidelity_samples_record_features(tmp_path: Path) -> None:
         policy={"fidelity_tier": "xs", "fidelity_seeds": 1},
         samples_dir=tmp_path,
         baseline_features=[],
-        candidate_features=["identifier_statistics", "numeric_fidelity"],
+        candidate_features=["pii_precision", "text_composition"],
     )
     by_role = {record["role"]: record for record in records}
     assert by_role["baseline"]["features"] == []
-    assert by_role["candidate"]["features"] == ["identifier_statistics", "numeric_fidelity"]
+    assert by_role["candidate"]["features"] == ["pii_precision", "text_composition"]
 
 
 def test_speed_samples_record_features(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -152,9 +152,9 @@ def test_speed_samples_record_features(monkeypatch: pytest.MonkeyPatch, tmp_path
         samples_dir=tmp_path,
         dataset_seed=0,
         cache_dir=None,
-        features=frozenset({"numeric_fidelity", "identifier_statistics"}),
+        features=frozenset({"text_composition", "pii_precision"}),
     )
-    assert record["features"] == ["identifier_statistics", "numeric_fidelity"]
+    assert record["features"] == ["pii_precision", "text_composition"]
 
 
 def test_missing_profile_has_error_class_per_seed(tmp_path: Path) -> None:
