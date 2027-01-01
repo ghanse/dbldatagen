@@ -25,7 +25,8 @@ from dbldatagen_profiler.dp import (
     selection_threshold,
 )
 from dbldatagen_profiler.dp.noise import _sigma2
-from dbldatagen_profiler.model import FamilyWeight, PrivacyPolicy, UnitColumn, load_profile
+from dbldatagen_profiler.model import DpUnit, FamilyWeight, PrivacyPolicy, UnitColumn, load_profile
+from dbldatagen_profiler.model.profile import dp_sensitivity
 
 
 _KEY = b"dp-unit-test-key".ljust(32, b"#")
@@ -195,14 +196,46 @@ def test_dp_policy_fields_are_validated() -> None:
         PrivacyPolicy(mode="dp", epsilon=1.0)
     with pytest.raises(ValidationError, match=r"require privacy\.mode='dp'"):
         PrivacyPolicy(epsilon=1.0, delta=1e-6)
-    with pytest.raises(ValidationError, match="given together"):
+    with pytest.raises(ValidationError, match=r"\['t'\] need max_rows_per_unit"):
         PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6, unit_columns=[UnitColumn(table="t", column="id")])
+    with pytest.raises(ValidationError, match=r"max_rows_per_unit requires privacy\.unit_columns"):
+        PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6, max_rows_per_unit=3)
+    with pytest.raises(ValidationError):
+        UnitColumn(table="t", column="id", max_rows_per_unit=0)
     with pytest.raises(ValidationError, match="unknown statistic families"):
         PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6, budget_weights=[FamilyWeight(family="bogus", weight=1.0)])
     with pytest.raises(ValidationError):
         PrivacyPolicy(mode="dp", epsilon=1.0, delta=1.5)
     with pytest.raises(ValidationError):
         PrivacyPolicy(mode="other", epsilon=1.0, delta=1e-6)
+
+
+def test_unit_caps_default_to_the_policy_cap() -> None:
+    caps = [UnitColumn(table="p", column="id", max_rows_per_unit=1), UnitColumn(table="c", column="id")]
+    policy = PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6, unit_columns=caps, max_rows_per_unit=100)
+    assert policy.unit_caps() == {"p": ("id", 1), "c": ("id", 100)}
+    own = [
+        UnitColumn(table="p", column="id", max_rows_per_unit=1),
+        UnitColumn(table="c", column="id", max_rows_per_unit=7),
+    ]
+    policy = PrivacyPolicy(mode="dp", epsilon=1.0, delta=1e-6, unit_columns=own)
+    assert policy.unit_caps() == {"p": ("id", 1), "c": ("id", 7)}
+
+
+def test_relationship_sensitivity_uses_both_tables_caps() -> None:
+    parent, child = DpUnit(table="p", column="id", max_rows=1), DpUnit(table="c", column="id", max_rows=100)
+    assert dp_sensitivity("rows", parent) == 1
+    assert dp_sensitivity("rows", child) == 100
+    assert dp_sensitivity("orphans", child, parent) == 101
+    assert dp_sensitivity("fan_out", child, parent) == pytest.approx(1 + 100 * math.sqrt(2))
+    assert dp_sensitivity("orphans", parent, child) == 101
+    assert dp_sensitivity("fan_out", parent, child) == pytest.approx(100 + math.sqrt(2))
+    # Without a shared unit a person is in only one of the tables: the larger term bounds the change.
+    rows = DpUnit(table="c", max_rows=1)
+    assert dp_sensitivity("orphans", rows, DpUnit(table="p", column="id", max_rows=5)) == 5
+    assert dp_sensitivity("fan_out", DpUnit(table="c", column="id", max_rows=5), DpUnit(table="p")) == pytest.approx(
+        5 * math.sqrt(2)
+    )
 
 
 def _dp_profile(minimal_profile: dict[str, Any]) -> dict[str, Any]:

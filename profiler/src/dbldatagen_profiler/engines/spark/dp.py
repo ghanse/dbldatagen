@@ -5,13 +5,17 @@ noisy, so the profile, and any data sampled from it, is `(epsilon, delta)`-diffe
 unit. Neighbouring datasets add or remove one unit: one row of a table without a unit column, or every row of one
 unit-column value across the tables that name a unit column.
 
-Contribution bounding: a table with a unit column keeps at most `max_rows_per_unit` rows per unit value, chosen
-by a hash of the whole row (ties broken by the row's JSON), before anything else runs. The choice depends only on
+Contribution bounding: a table with a unit column keeps at most its cap rows per unit value (the `unit_columns`
+entry's `max_rows_per_unit`, else the policy's `max_rows_per_unit`), chosen by a hash of the whole row (ties broken by the row's JSON), before anything else runs. The choice depends only on
 that unit's own rows, so removing a unit never changes another unit's kept rows. Rows whose unit value is null are
-each their own unit. Unit columns are identifiers: none of their literals is published.
+each their own unit. Unit columns are identifiers: none of their literals is published. Caps are public policy
+values, never derived from the data. Tables may have different caps (1 for a table with one row per person, 100 for
+its child table), and each release's sensitivity uses the caps of the tables it reads. Every release, whatever its
+table, is charged to the run's one accountant, so one unit's rows across all tables are covered by the whole-run
+`(epsilon, delta)`.
 
-Mechanisms by family. `m` is the most rows one unit adds to a table: `max_rows_per_unit` for a table with a unit
-column, else 1. Every count gets discrete Gaussian noise with `sigma = sensitivity / sqrt(2 * rho)`, at least 2
+Mechanisms by family. `m` is the most rows one unit adds to a table: that table's cap for a table with a unit column,
+else 1. Every count gets discrete Gaussian noise with `sigma = sensitivity / sqrt(2 * rho)`, at least 2
 (see `dbldatagen_profiler.dp.accounting`); everything after the noise is post-processing.
 
 - counts: table row count, column null count, boolean true count, and distinct count, each with sensitivity `m`;
@@ -314,23 +318,22 @@ def profile_tables_dp(
 
 def _units(tables: Mapping[str, DataFrame], privacy: PrivacyPolicy) -> dict[str, DpUnit]:
     """Returns each table's privacy unit, checking that unit columns exist and are scalar."""
-    columns = {item.table: item.column for item in privacy.unit_columns or []}
-    unknown = sorted(set(columns) - set(tables))
+    caps = privacy.unit_caps()
+    unknown = sorted(set(caps) - set(tables))
     if unknown:
         raise ValueError(f"privacy.unit_columns names unknown tables {unknown}")
     units: dict[str, DpUnit] = {}
     for name, frame in tables.items():
-        column = columns.get(name)
-        if column is None:
+        if name not in caps:
             units[name] = DpUnit(table=name)
             continue
+        column, cap = caps[name]
         types = {item.name: item.dataType for item in frame.schema.fields}
         if column not in types:
             raise ValueError(f"privacy.unit_columns[{name!r}] names unknown column {column!r}")
         if isinstance(types[column], (T.ArrayType, T.MapType, T.StructType)):
             raise ValueError(f"privacy.unit_columns[{name!r}] must be a scalar column")
-        assert privacy.max_rows_per_unit is not None
-        units[name] = DpUnit(table=name, column=column, max_rows=privacy.max_rows_per_unit)
+        units[name] = DpUnit(table=name, column=column, max_rows=cap)
     return units
 
 
