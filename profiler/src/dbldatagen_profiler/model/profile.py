@@ -1240,10 +1240,13 @@ class UnitColumn(_SpecModel):
     Attributes:
         table: Table name.
         column: Column name.
+        max_rows_per_unit: Most rows one unit may contribute to this table (default `privacy.max_rows_per_unit`).
+            A public cap chosen before looking at the data, such as 1 for a table with one row per person.
     """
 
     table: str = Field(min_length=1)
     column: str = Field(min_length=1)
+    max_rows_per_unit: Annotated[int, Field(ge=1)] | None = None
 
 
 class FamilyWeight(_SpecModel):
@@ -1408,8 +1411,10 @@ class PrivacyPolicy(_SpecModel):
         unit_columns: Optional column per table whose value identifies a privacy unit; tables without one use one
             row per unit. Tables that name a unit column share one unit domain (such as a customer id across
             FK-linked tables). dp mode only.
-        max_rows_per_unit: Most rows one unit may contribute to each table that names a unit column; required with
-            `unit_columns`. Extra rows are dropped deterministically before any statistic is computed.
+        max_rows_per_unit: Default most rows one unit may contribute to each table that names a unit column; a
+            `unit_columns` entry's own `max_rows_per_unit` overrides it. Required with `unit_columns` unless every
+            entry sets its own cap, and forbidden without `unit_columns`. Extra rows are dropped deterministically
+            before any statistic is computed.
         budget_weights: Optional budget weight per statistic family (default `dbldatagen_profiler.dp.DEFAULT_WEIGHTS`).
         accounting: zCDP accounting written by the producer; required in a dp-mode profile.
     """
@@ -1436,12 +1441,15 @@ class PrivacyPolicy(_SpecModel):
             return self
         if self.epsilon is None or self.delta is None:
             raise ValueError("privacy.mode='dp' requires both epsilon and delta")
-        if (self.unit_columns is None) != (self.max_rows_per_unit is None):
-            raise ValueError("privacy.unit_columns and privacy.max_rows_per_unit must be given together")
+        if self.unit_columns is None and self.max_rows_per_unit is not None:
+            raise ValueError("privacy.max_rows_per_unit requires privacy.unit_columns")
         if self.unit_columns is not None:
             tables = [item.table for item in self.unit_columns]
             if len(set(tables)) != len(tables):
                 raise ValueError("privacy.unit_columns names a table more than once")
+            uncapped = [item.table for item in self.unit_columns if item.max_rows_per_unit is None]
+            if uncapped and self.max_rows_per_unit is None:
+                raise ValueError(f"privacy.unit_columns {uncapped} need max_rows_per_unit or privacy.max_rows_per_unit")
         if self.budget_weights is not None:
             _check_family_weights(self.budget_weights, "privacy.budget_weights")
         if self.accounting is not None:
@@ -1452,6 +1460,15 @@ class PrivacyPolicy(_SpecModel):
     def is_dp(self) -> bool:
         """Whether the policy is differential-privacy mode."""
         return self.mode == "dp"
+
+    def unit_caps(self) -> dict[str, tuple[str, int]]:
+        """Returns `(unit column, max rows per unit)` for each table that names a unit column."""
+        caps = {}
+        for item in self.unit_columns or []:
+            cap = item.max_rows_per_unit if item.max_rows_per_unit is not None else self.max_rows_per_unit
+            assert cap is not None
+            caps[item.table] = (item.column, cap)
+        return caps
 
 
 def _check_family_weights(weights: list[FamilyWeight], where: str) -> None:
@@ -1495,12 +1512,13 @@ def _check_accounting(policy: PrivacyPolicy, accounting: DpAccounting) -> None:
     units = {unit.table: unit for unit in accounting.units}
     if len(units) != len(accounting.units):
         raise ValueError("privacy.accounting.units names a table more than once")
-    declared = {item.table: item.column for item in policy.unit_columns or []}
+    declared = policy.unit_caps()
     for unit in accounting.units:
-        if unit.column != declared.get(unit.table):
+        column, cap = declared.get(unit.table, (None, 1))
+        if unit.column != column:
             raise ValueError(f"privacy.accounting unit of {unit.table!r} does not match privacy.unit_columns")
-        if unit.max_rows != (policy.max_rows_per_unit if unit.column is not None else 1):
-            raise ValueError(f"privacy.accounting unit of {unit.table!r} does not match privacy.max_rows_per_unit")
+        if unit.max_rows != cap:
+            raise ValueError(f"privacy.accounting unit of {unit.table!r} does not match its max_rows_per_unit")
     _check_releases(accounting, families, units, log_term)
 
 

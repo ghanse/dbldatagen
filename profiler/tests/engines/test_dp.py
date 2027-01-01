@@ -257,6 +257,81 @@ def test_contribution_bounding_across_fk_tables(spark: SparkSession) -> None:
         assert "numeric" not in column or not {"min", "max", "quantiles", "histogram"} & set(column["numeric"])
 
 
+def _fk_tables(spark: SparkSession) -> dict[str, DataFrame]:
+    customers = spark.createDataFrame(
+        [(index, f"c{index % 3}") for index in range(300)], "customer_id long, tier string"
+    )
+    orders = spark.createDataFrame(
+        [(index, index % 300, float(index)) for index in range(1200)], "order_id long, customer_id long, amount double"
+    )
+    return {"customers": customers, "orders": orders}
+
+
+def _capped(epsilon: float, customers: int | None, orders: int | None, default: int | None = None) -> PrivacyPolicy:
+    return _dp(
+        epsilon,
+        unit_columns=[
+            UnitColumn(table="customers", column="customer_id", max_rows_per_unit=customers),
+            UnitColumn(table="orders", column="customer_id", max_rows_per_unit=orders),
+        ],
+        max_rows_per_unit=default,
+    )
+
+
+def test_per_table_caps_scale_each_tables_noise(spark: SparkSession) -> None:
+    """A parent with one row per person pays for m=1 while its child pays for m=100, under one accountant."""
+    profile = profile_tables(_fk_tables(spark), privacy=_capped(1e4, 1, 100), dp_key=_KEY)
+    loaded = load_profile(dump_profile(profile), strict=True)
+    accounting = loaded.privacy.accounting
+    assert accounting is not None
+    assert {unit.table: (unit.column, unit.max_rows) for unit in accounting.units} == {
+        "customers": ("customer_id", 1),
+        "orders": ("customer_id", 100),
+    }
+    by_name = {release.name: release for release in accounting.releases}
+    for table, cap in (("customers", 1), ("orders", 100)):
+        rows = by_name[f"{table}:rows"]
+        assert rows.sensitivity == cap
+        assert rows.sigma == pytest.approx(max(2.0, cap / math.sqrt(2 * rows.rho)))
+    assert by_name["customers.tier:top_values"].sensitivity == 1
+    assert by_name["orders.amount:shape"].sensitivity == 100
+    fk = "orders.customer_id->customers.customer_id"
+    assert by_name[f"{fk}:orphans"].sensitivity == 101
+    assert by_name[f"{fk}:fan_out"].sensitivity == pytest.approx(1 + 100 * math.sqrt(2))
+    assert loaded.relationships is not None and len(loaded.relationships) == 1
+    # Every release, whichever tables it reads, is charged to the one run budget.
+    assert accounting.realized.rho <= accounting.rho * (1 + 1e-9)
+
+
+def test_recorded_unit_cap_must_match_the_policy(spark: SparkSession) -> None:
+    profile = profile_tables(_fk_tables(spark), privacy=_capped(1e4, 1, 100), dp_key=_KEY)
+    data = json.loads(dump_profile(profile))
+    unit = next(item for item in data["privacy"]["accounting"]["units"] if item["table"] == "customers")
+    unit["max_rows"] = 100
+    with pytest.raises(ValueError, match="'customers' does not match its max_rows_per_unit"):
+        load_profile(json.dumps(data), strict=True)
+    data["privacy"]["unit_columns"][0]["max_rows_per_unit"] = 100
+    with pytest.raises(ValueError, match="sensitivity does not match"):
+        load_profile(json.dumps(data), strict=True)
+
+
+def test_single_cap_policies_keep_their_accounting(spark: SparkSession) -> None:
+    """A top-level cap and the same cap on every entry give the same accounting; an override changes only its table."""
+    tables = _fk_tables(spark)
+    single = profile_tables(tables, privacy=_capped(4.0, None, None, default=5), dp_key=_KEY)
+    explicit = profile_tables(tables, privacy=_capped(4.0, 5, 5), dp_key=_KEY)
+    assert single.privacy.accounting is not None and explicit.privacy.accounting is not None
+    assert single.privacy.accounting.model_dump() == explicit.privacy.accounting.model_dump()
+    assert [table.model_dump() for table in single.tables] == [table.model_dump() for table in explicit.tables]
+    mixed = profile_tables(tables, privacy=_capped(4.0, 1, None, default=5), dp_key=_KEY)
+    assert mixed.privacy.accounting is not None
+    base = {release.name: release.sensitivity for release in single.privacy.accounting.releases}
+    for release in mixed.privacy.accounting.releases:
+        if release.name in base:
+            reads_customers = "customers" in (release.table, release.parent_table)
+            assert (release.sensitivity != base[release.name]) == reads_customers, release.name
+
+
 def test_dp_mode_plans_and_releases_repetition_by_default(spark: SparkSession) -> None:
     """Repetition is on by default in both modes, so dp mode always plans and releases it for eligible columns."""
     # 400 codes, each on 2 or 3 of 1,000 rows: too rare for DP top values, so the column is eligible for repetition.
@@ -266,6 +341,24 @@ def test_dp_mode_plans_and_releases_repetition_by_default(spark: SparkSession) -
     assert accounting is not None
     assert "t.code:repetition" in {release.name for release in accounting.releases}
     assert profile.tables[0].columns[0].repetition
+
+
+def test_repetition_uses_each_tables_cap(spark: SparkSession) -> None:
+    """Repetition counts have sensitivity `sqrt(2) * m` with the cap of the table they describe."""
+    rows = [(index, f"c{index % 400:04d}") for index in range(1000)]
+    frames = {name: spark.createDataFrame(rows, "person long, code string") for name in ("people", "visits")}
+    privacy = _dp(
+        4.0,
+        unit_columns=[
+            UnitColumn(table="people", column="person", max_rows_per_unit=1),
+            UnitColumn(table="visits", column="person", max_rows_per_unit=7),
+        ],
+    )
+    profile = profile_tables(frames, privacy=privacy, dp_key=_KEY)
+    assert profile.privacy.accounting is not None
+    by_name = {release.name: release for release in profile.privacy.accounting.releases}
+    assert by_name["people.code:repetition"].sensitivity == pytest.approx(math.sqrt(2))
+    assert by_name["visits.code:repetition"].sensitivity == pytest.approx(7 * math.sqrt(2))
 
 
 def test_classification_and_plan_do_not_depend_on_data(spark: SparkSession) -> None:

@@ -1451,7 +1451,7 @@
       "type": "string"
     },
     "PrivacyPolicy": {
-      "description": "Privacy policy that the producer applied when writing the profile.\n\nAttributes:\n    min_value_count: Fewest rows a literal value must occur in before it may appear in `top_values` or an\n        enumeration constraint, and fewest rows a string pattern must match (default 10). Literals embedded in\n        regexes are checked by the benchmark's privacy guard, not by this model. Not applied in dp mode.\n    extremes: Treatment of data extremes (default \"exact\"). When \"suppressed\", numeric and temporal `min` and\n        `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set\n        `generalized_outer_edges`; composition summaries may not appear.\n    enumerations: Treatment of `top_values` and enumeration constraints (default \"exact\"). When \"suppressed\",\n        none of them may appear.\n    allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may\n        appear (default false).\n    mode: Optional \"dp\" for differential privacy. Every published statistic is then noisy and the profile as a\n        whole is `(epsilon, delta)`-differentially private for one privacy unit; the k-based rules tied to\n        `min_value_count` (k-thinning, the 90% top-value coverage rule, the pattern language floor, and the\n        pair-cell grid rules) are replaced by the DP mechanisms and are not applied. Structural rules (no\n        literals for direct identifiers, secrets, and free text; no key literals) still apply.\n    epsilon: Target epsilon; required in dp mode and forbidden otherwise.\n    delta: Target delta, in (0, 1); required in dp mode and forbidden otherwise.\n    unit_columns: Optional column per table whose value identifies a privacy unit; tables without one use one\n        row per unit. Tables that name a unit column share one unit domain (such as a customer id across\n        FK-linked tables). dp mode only.\n    max_rows_per_unit: Most rows one unit may contribute to each table that names a unit column; required with\n        `unit_columns`. Extra rows are dropped deterministically before any statistic is computed.\n    budget_weights: Optional budget weight per statistic family (default `dbldatagen_profiler.dp.DEFAULT_WEIGHTS`).\n    accounting: zCDP accounting written by the producer; required in a dp-mode profile.",
+      "description": "Privacy policy that the producer applied when writing the profile.\n\nAttributes:\n    min_value_count: Fewest rows a literal value must occur in before it may appear in `top_values` or an\n        enumeration constraint, and fewest rows a string pattern must match (default 10). Literals embedded in\n        regexes are checked by the benchmark's privacy guard, not by this model. Not applied in dp mode.\n    extremes: Treatment of data extremes (default \"exact\"). When \"suppressed\", numeric and temporal `min` and\n        `max`, quantiles at q=0 and q=1, and range constraint bounds may not appear, and histograms must set\n        `generalized_outer_edges`; composition summaries may not appear.\n    enumerations: Treatment of `top_values` and enumeration constraints (default \"exact\"). When \"suppressed\",\n        none of them may appear.\n    allow_expression_constraints: Whether SQL expression constraints, which may embed literal values, may\n        appear (default false).\n    mode: Optional \"dp\" for differential privacy. Every published statistic is then noisy and the profile as a\n        whole is `(epsilon, delta)`-differentially private for one privacy unit; the k-based rules tied to\n        `min_value_count` (k-thinning, the 90% top-value coverage rule, the pattern language floor, and the\n        pair-cell grid rules) are replaced by the DP mechanisms and are not applied. Structural rules (no\n        literals for direct identifiers, secrets, and free text; no key literals) still apply.\n    epsilon: Target epsilon; required in dp mode and forbidden otherwise.\n    delta: Target delta, in (0, 1); required in dp mode and forbidden otherwise.\n    unit_columns: Optional column per table whose value identifies a privacy unit; tables without one use one\n        row per unit. Tables that name a unit column share one unit domain (such as a customer id across\n        FK-linked tables). dp mode only.\n    max_rows_per_unit: Default most rows one unit may contribute to each table that names a unit column; a\n        `unit_columns` entry's own `max_rows_per_unit` overrides it. Required with `unit_columns` unless every\n        entry sets its own cap, and forbidden without `unit_columns`. Extra rows are dropped deterministically\n        before any statistic is computed.\n    budget_weights: Optional budget weight per statistic family (default `dbldatagen_profiler.dp.DEFAULT_WEIGHTS`).\n    accounting: zCDP accounting written by the producer; required in a dp-mode profile.",
       "properties": {
         "min_value_count": {
           "default": 10,
@@ -2432,7 +2432,7 @@
       "type": "object"
     },
     "UnitColumn": {
-      "description": "Column whose value identifies a privacy unit in one table (dp mode).\n\nAttributes:\n    table: Table name.\n    column: Column name.",
+      "description": "Column whose value identifies a privacy unit in one table (dp mode).\n\nAttributes:\n    table: Table name.\n    column: Column name.\n    max_rows_per_unit: Most rows one unit may contribute to this table (default `privacy.max_rows_per_unit`).\n        A public cap chosen before looking at the data, such as 1 for a table with one row per person.",
       "properties": {
         "table": {
           "minLength": 1,
@@ -2443,6 +2443,19 @@
           "minLength": 1,
           "title": "Column",
           "type": "string"
+        },
+        "max_rows_per_unit": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Rows Per Unit"
         }
       },
       "required": [

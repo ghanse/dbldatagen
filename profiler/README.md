@@ -606,7 +606,13 @@ profile = profile_tables({"customers": customers, "orders": orders}, privacy=pri
 **Privacy unit.** By default one row of each table. `unit_columns` names a column per table whose value is the unit
 (for example `[{"table": "customers", "column": "customer_id"}, {"table": "orders", "column": "customer_id"}]`);
 tables that name one share the unit, and
-`max_rows_per_unit` (required with it) bounds the rows a unit contributes to each of them. Extra rows are dropped
+`max_rows_per_unit` bounds the rows a unit contributes to each of them. An entry may carry its own
+`max_rows_per_unit` (for example 1 for `customers` and 100 for `orders`); the top-level value is the default and is
+required unless every entry sets one. Caps are public choices made before looking at the data, never derived from
+the observed fan-out. Each statistic's sensitivity uses the cap of the table it reads, and a relationship's uses
+both tables' caps (`m_parent + m_child` for orphans, `m_parent + sqrt(2) * m_child` for fan-out, when they share the
+unit). Every release is charged to the same accountant, so the guarantee for one unit across all tables is still
+the run's `(epsilon, delta)`. Extra rows are dropped
 before any statistic is computed, keeping the rows with the lowest `xxhash64` of the row (ties broken by the row's
 JSON), so the choice depends only on that unit's rows. Rows with a null unit value are single-row units. Unit columns
 publish no literals.
@@ -682,8 +688,8 @@ field into an enum. Profiles the profiler wrote under an earlier minor version s
 
 Spec changes:
 
-- **0.11.0**: adds the dp-mode privacy fields (`mode`, `epsilon`, `delta`, `unit_columns`, `max_rows_per_unit`,
-  `budget_weights`, and `accounting`). Only dp profiles use 0.11.0; other profiles keep their earlier versions.
+- **0.11.0**: adds the dp-mode privacy fields (`mode`, `epsilon`, `delta`, `unit_columns` with optional per-table
+  `max_rows_per_unit`, `max_rows_per_unit`, `budget_weights`, and `accounting`). Only dp profiles use 0.11.0; other profiles keep their earlier versions.
 - **0.3.0**: `semantic.evidence[].method` is the `EvidenceMethod` enum instead of a free string. Every method earlier
   profilers wrote is in the enum, so their profiles still load; an unknown method is rejected.
 - **0.2.0**: adds `semantic` and table quasi-identifier sets.
